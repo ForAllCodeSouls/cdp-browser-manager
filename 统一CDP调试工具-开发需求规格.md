@@ -2,6 +2,8 @@
 
 > 版本：v1.0（2026-11-29）｜状态：需求已与需求方确认，待开发
 
+> ⚠️ **最终决策（2026-11-29，需求方确认）**：文档第 ③ 条「自研 DevTools 面板」已**废弃**。需求方实测后确认自研面板功能完整度远不及原生 DevTools（缺元素编辑、断点、性能火焰图、内存堆快照等），最终改为**右侧内嵌原生 `inspector.html?ws=` DevTools**。同屏壳（左侧 CDP 抓屏、顶部标签栏、导航条、60/40 分栏）保留不变。本文档保留作为需求基线存档，第 ③ 条与第 4.3/4.4/5 节中关于自研面板的规格**不再作为开发依据**；以仓库 `README.md` 与 `app/templates/devtools.html` 的原生方案为当前实现基准。第 ① ② 条（统一 CDP 抓屏、标签页切换）已按本文实现并保留。
+
 > **落地适配说明（开发专家注）**：本工具在现有 `cdp-browser-manager` 仓库内实现，不作为独立 Electron 项目另起炉灶——被调试实例由该 manager 统一管理（含远程主机），且已有抓屏流、标签管理、多主机代理、鉴权全套能力。第 5 节技术栈"可按专家习惯调整"，故沿用 FastAPI + 原生 JS。第 4.1 节的 flat session + sessionId 路由调整为**每标签一条 WS 连 `/devtools/page/{tid}`**（page-level session，无需 sessionId），能力等价。CDP 命令通道复用已有 `/ws/inspect/{sid}/{tid}?domain=all`（已启用 Runtime/Log/Network/DOM/CSS/Page 等事件域，支持前端下发任意 CDP 命令按 id 回推 result）。
 
 ---
