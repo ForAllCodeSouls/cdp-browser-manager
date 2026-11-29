@@ -463,10 +463,26 @@ class IntegratedDevToolsPageTests(unittest.TestCase):
         self.assertIn("allow-clipboard-write", frame)
 
     def test_uses_native_inspector_ws(self):
-        # 内部仍用原生 inspector.html?ws=，不改 DevTools 本体。
-        self.assertIn('"/devtools/inspector.html?cdmp_bare=1&ws="', self.page)
+        # 内部仍用原生 inspector.html?ws=，不改 DevTools 本体；
+        # cdmp_lang 参与 URL，语言切换只重载右侧 iframe 不刷整页。
+        self.assertIn('"/devtools/inspector.html?cdmp_bare=1&cdmp_lang="', self.page)
         self.assertIn('"/devtools/page/" + targetTid', self.page)
         self.assertNotIn("location.assign(", self.page)
+
+    def test_language_hot_switch(self):
+        # 顶栏语言下拉 + 主应用 cdpLang 同源；切语言只改 devFrame src，不刷整页、不新窗口。
+        self.assertIn('id="langSelect"', self.page)
+        self.assertIn('LANG_STORAGE = "cdpLang"', self.page)
+        self.assertIn('$("langSelect").addEventListener("change"', self.page)
+        self.assertIn('cdmp_lang=', self.page)
+        self.assertNotIn("window.open", self.page)
+        self.assertNotIn("location.reload", self.page)
+        # 后端按 cdmp_lang 覆盖 navigator.language（本地 + 远端两处注入）。
+        self.assertIn("DEVTOOLS_LANG_SNIPPET", self.main)
+        self.assertIn("def inject_devtools_lang", self.main)
+        self.assertIn("navigator,'language'", self.main)
+        self.assertIn("inject_devtools_lang(injected)", self.main)  # 远端代理
+        self.assertIn("text = inject_devtools_lang(text)", self.main)  # 本地实例
 
     def test_all_modes_use_cast_not_novnc(self):
         # 有头/无头统一走 CDP 抓屏（/cast），同屏页不再接 noVNC 整窗。

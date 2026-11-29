@@ -3246,6 +3246,8 @@ async def remote_http_proxy(host_id: str, rest: str, request: Request):
     if raw and rest.endswith("/devtools/inspector.html"):
         text = raw.decode("utf-8", "replace")
         injected = relax_devtools_csp(text)
+        # 语言覆盖（同本地实例）：按 cdmp_lang 覆盖 navigator.language。
+        injected = inject_devtools_lang(injected)
         bare = (parse_qs(urlsplit(str(request.url)).query).get("cdmp_bare") or [""])[0] == "1"
         if not bare:
             injected = inject_devtools_tabbar(injected)
@@ -3571,6 +3573,37 @@ refresh();
 </script>"""
 
 
+# DevTools 界面语言热切换：DevTools 的 locale 只在 frontend 启动时确定一次
+# （devtools-frontend 源码 DevToolsLocale 注释：determined once during startup and
+# guaranteed to never change），默认取自 navigator.language。原生 Settings 里切
+# 语言必须 Reload DevTools 就是这个原因。我们在 inspector.html 主文档最前面注入
+# 这段脚本，按 URL 里的 cdmp_lang 覆盖 navigator.language / languages，于是下次
+# （重新）加载 DevTools 前端时就直接用目标语言，无需进 DevTools 设置里点 Reload。
+# 同屏页切换语言时只重载右侧 DevTools iframe，左侧抓屏/顶栏/主页面全不动。
+DEVTOOLS_LANG_SNIPPET = r"""<script id="__cdmpLang">/*__cdmpLang*/
+(function(){
+try{
+var lang=new URLSearchParams(location.search).get('cdmp_lang');
+if(!lang)return;
+var map={zh:'zh-CN',en:'en-US',ja:'ja',ko:'ko-KR',ru:'ru',de:'de-DE',fr:'fr-FR',es:'es-ES'};
+var lv=map[lang]||lang;
+Object.defineProperty(navigator,'language',{get:function(){return lv},configurable:true});
+Object.defineProperty(navigator,'languages',{get:function(){return [lv]},configurable:true});
+}catch(e){}
+})();
+</script>"""
+
+
+def inject_devtools_lang(text: str) -> str:
+    """在 inspector.html 的 <title> 后注入语言覆盖脚本（幂等）。"""
+    if not text or "__cdmpLang" in text:
+        return text
+    m = re.search(r"</title\s*>", text, flags=re.I)
+    if not m:
+        return text
+    return text[: m.end()] + DEVTOOLS_LANG_SNIPPET + text[m.end() :]
+
+
 def inject_devtools_tabbar(text: str) -> str:
     """在 inspector.html 的 <title> 后注入顶部标签栏脚本（幂等）。"""
     if not text or "__cdmpTabbar" in text:
@@ -3631,6 +3664,10 @@ async def cdp_devtools_http(port: int, rest: str, request: Request):
                 pass
         text = raw.decode("utf-8", "replace")
         text = relax_devtools_csp(text)
+        # 语言覆盖：按 URL 里的 cdmp_lang 覆盖 navigator.language，让 DevTools
+        # 前端启动时直接用目标语言（免进设置点 Reload；同屏页切换只重载右侧 iframe）。
+        if rest == "inspector.html":
+            text = inject_devtools_lang(text)
         # 顶部注入标签栏：切换/新建/关闭标签，直链打开也能用（幂等）。
         # cdmp_bare=1：同屏整合页 /devtools 内嵌时跳过，让它内部是纯净原生 DevTools
         # （标签栏由整合页顶部统一提供，避免两层标签栏重复、更贴近按 F12 的原生外观）。

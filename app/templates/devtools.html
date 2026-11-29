@@ -42,6 +42,11 @@
     button:disabled { opacity: .4; cursor: default; }
     button.on { background: var(--on); border-color: var(--accent); color: var(--accent); }
     button.icon { min-width: 26px; padding: 3px 6px; text-align: center; }
+    header select {
+        font: inherit; font-size: 11px; padding: 2px 4px; cursor: pointer;
+        background: var(--bar); color: var(--text);
+        border: 1px solid var(--border); border-radius: 4px;
+    }
     /* 标签栏：像浏览器标签 */
     .tabrow {
         display: flex; align-items: center; gap: 4px; min-width: 0; max-width: 62vw;
@@ -84,6 +89,11 @@
     <div class="tabrow" id="tabRow"></div>
     <button class="icon" id="btnNew" title="新建标签页">+</button>
     <span class="spacer"></span>
+    <select id="langSelect" title="DevTools 界面语言（切换只重载右侧 DevTools，画面不中断）">
+        <option value="zh">中文</option>
+        <option value="en">English</option>
+        <option value="ja">日本語</option>
+    </select>
     <button class="icon" id="btnDock" title="切换停靠方向（右 / 下）">⇄</button>
     <button class="icon" id="btnFoldStage" title="折叠/展开画面">◧</button>
     <button class="icon" id="btnFoldDev" title="折叠/展开开发者工具">◨</button>
@@ -111,7 +121,15 @@
     const SID = QS.get("sid") || "";
     const TID_HINT = QS.get("tid") || "";
     const KEY_STORAGE = "cdpManagerApiKey";
+    const LANG_STORAGE = "cdpLang";
     let apiKey = QS.get("key") || "";
+    // DevTools 界面语言：跟随主应用 cdpLang；切语言只重载右侧 DevTools iframe，
+    // 左侧抓屏画面、顶部标签栏、主页面全都不动，也不新开窗口。
+    let uiLang = "zh";
+    try {
+        const saved = localStorage.getItem(LANG_STORAGE);
+        if (saved === "zh" || saved === "en" || saved === "ja") uiLang = saved;
+    } catch (e) {}
     try { if (!apiKey) apiKey = localStorage.getItem(KEY_STORAGE) || ""; } catch (e) {}
     if (QS.get("key")) { try { localStorage.setItem(KEY_STORAGE, apiKey); } catch (e) {} }
 
@@ -187,7 +205,8 @@
         // cdmp_bare=1：告诉后端不要往这个 iframe 里注入标签栏（顶部由本页统一提供），
         // 让 iframe 内是纯净原生 DevTools，外观与按 F12 一致。
         return location.origin + prefix + "/" + port +
-            "/devtools/inspector.html?cdmp_bare=1&ws=" + encodeURIComponent(wsPath);
+            "/devtools/inspector.html?cdmp_bare=1&cdmp_lang=" + encodeURIComponent(uiLang) +
+            "&ws=" + encodeURIComponent(wsPath);
     }
 
     /* 切换目标：先激活标签（避免后台冻结导致 Network 抓不到请求），
@@ -325,6 +344,18 @@
         applySplit();
     });
     $("btnNew").addEventListener("click", newTab);
+    // 语言切换：写回 cdpLang（与主应用同步），只重载右侧 DevTools iframe。
+    // DevTools 的 locale 在前端启动时定死，换语言必须重载前端；这里把重载
+    // 限制在右侧 iframe，左侧画面/标签栏/主页面完全不动，用户无感。
+    $("langSelect").value = uiLang;
+    $("langSelect").addEventListener("change", function () {
+        const next = this.value;
+        if (next === uiLang) return;
+        uiLang = next;
+        try { localStorage.setItem(LANG_STORAGE, uiLang); } catch (e) {}
+        const dUrl = devUrl(tid);
+        if (dUrl) $("devFrame").setAttribute("src", dUrl);
+    });
     $("stageFrame").addEventListener("load", function () {
         $("stageOverlay").classList.add("hide");
     });

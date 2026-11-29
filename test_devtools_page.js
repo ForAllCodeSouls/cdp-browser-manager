@@ -96,7 +96,7 @@ function makeEnv(opts) {
   ok(e.calls.some(c => c.clean.endsWith('/api/list')), '读取实例列表');
   ok(e.calls.some(c => /\/targets\/[^/]+\/activate$/.test(c.clean)), '初始化 activate 目标标签');
   const devSrc0 = w.document.getElementById('devFrame').getAttribute('src') || '';
-  ok(devSrc0.includes('/devtools/inspector.html?cdmp_bare=1&ws='), 'DevTools 用 inspector.html?cdmp_bare=1&ws=');
+  ok(devSrc0.includes('/devtools/inspector.html?cdmp_bare=1&cdmp_lang=zh&ws='), 'DevTools 用 inspector.html?cdmp_bare=1&cdmp_lang=zh&ws=');
   ok(devSrc0.includes(encodeURIComponent('156.233.226.94:8001/9223/devtools/page/' + TARGETS[0].id + '?key=testkey')), 'DevTools ws 指向当前标签');
   ok(devSrc0.includes('ws=' + encodeURIComponent('156.233.226.94:8001/9223/devtools/page/' + TARGETS[0].id + '?key=testkey')),
     'ws 参数只给 host:port/path + key，无协议前缀');
@@ -126,6 +126,27 @@ function makeEnv(opts) {
 
   // 5. 不再有独立窗口入口（点击后不会多开窗口）
   ok(e.opened.length === 0, '同屏页不打开任何额外窗口');
+
+  // 5b. 语言热切换：下拉切换只改右侧 DevTools src（带 cdmp_lang），左侧画面不动、不新窗口
+  ok(html.includes('id="langSelect"'), '顶栏存在语言下拉');
+  const langSel = w.document.getElementById('langSelect');
+  ok(langSel && langSel.value === 'zh', '语言下拉默认中文');
+  const stageBefore = w.stageSrc;
+  langSel.value = 'en';
+  langSel.dispatchEvent(new w.Event('change', { bubbles: true }));
+  const devSrcEn = w.document.getElementById('devFrame').getAttribute('src') || '';
+  ok(devSrcEn.includes('cdmp_lang=en'), '切英文：右侧 DevTools URL 带 cdmp_lang=en');
+  ok(langSel.value === 'en', '下拉值同步为英文');
+  ok(w.stageSrc === stageBefore, '切语言时左侧抓屏画面 src 不变（不中断）');
+  ok(e.opened.length === 0, '切语言不新开窗口');
+  langSel.value = 'ja';
+  langSel.dispatchEvent(new w.Event('change', { bubbles: true }));
+  ok((w.document.getElementById('devFrame').getAttribute('src') || '').includes('cdmp_lang=ja'),
+    '再切日文：右侧 DevTools URL 带 cdmp_lang=ja');
+  // 后端注入：cdmp_lang 覆盖 navigator.language（幂等，所有 inspector.html 注入）
+  ok(/cdmp_lang/.test(js), '前端 devUrl 传 cdmp_lang 参数');
+  ok(html.includes('LANG_STORAGE = "cdpLang"'), '语言偏好与主应用 cdpLang 同源');
+  ok(!/location\.reload|window\.location\s*=/.test(js), '切语言不整页刷新（只改 iframe src）');
 
   // 6. 新建标签
   const before = e.calls.filter(c => c.method === 'POST' && /\/api\/devtools\/\d+\/tabs$/.test(c.clean)).length;
