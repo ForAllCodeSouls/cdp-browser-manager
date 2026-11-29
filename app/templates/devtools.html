@@ -361,10 +361,31 @@
     });
     /* DevTools 前端加载完成后再兜底激活一次：切标签期间若有别的标签抢占前台，
        这里把当前 tid 重新置前，避免 Network 停在「此标签页不活跃」。 */
+    /* ---- DevTools 断线自动重连 ----
+       右侧原生前端通过注入的 WS 包装把连接状态 postMessage 给本页。回前台时若
+       发现已断线（原生会弹「调试连接已关闭」），自动重载右侧 iframe 重新建连，
+       减少手动点「重新连接 DevTools」。重载是 Chrome 换目标的固有行为，配合
+       后端 CDP 事件补发，列表数据会尽量恢复。 */
+    let devWsState = "connecting"; // connecting | open | closed
     $("devFrame").addEventListener("load", function () {
         if (!tid) return;
+        devWsState = "connecting";
         api("/api/instance/" + encodeURIComponent(SID) +
             "/targets/" + encodeURIComponent(tid) + "/activate", { method: "POST" }).catch(function () {});
+    });
+    window.addEventListener("message", function (e) {
+        const d = e.data;
+        if (!d || (d.__cdmpWs !== "open" && d.__cdmpWs !== "close")) return;
+        if (e.source !== $("devFrame").contentWindow) return;
+        devWsState = d.__cdmpWs === "open" ? "open" : "closed";
+    });
+    document.addEventListener("visibilitychange", function () {
+        if (document.visibilityState !== "visible") return;
+        // 回前台：若右侧已断线则自动重载 iframe（重连）。刚加载时 connecting 不算断。
+        if (devWsState === "closed" && tid) {
+            const dUrl = devUrl(tid);
+            if (dUrl) $("devFrame").setAttribute("src", dUrl);
+        }
     });
 
     let dragging = false;

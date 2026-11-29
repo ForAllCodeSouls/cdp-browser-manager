@@ -3265,6 +3265,8 @@ async def remote_http_proxy(host_id: str, rest: str, request: Request):
         injected = inject_devtools_lang(injected)
         # 标头页长值横向滚动（同本地实例）。
         injected = inject_devtools_headers_scroll(injected)
+        # WS 状态上报，供父页面自动重连（同本地实例）。
+        injected = inject_devtools_ws_watch(injected)
         bare = (parse_qs(urlsplit(str(request.url)).query).get("cdmp_bare") or [""])[0] == "1"
         if not bare:
             injected = inject_devtools_tabbar(injected)
@@ -3653,6 +3655,114 @@ def inject_devtools_headers_scroll(text: str) -> str:
     return text[: m.end()] + DEVTOOLS_HEADER_SCROLL_SNIPPET + text[m.end() :]
 
 
+# ---------- CDP 事件回放缓存（DevTools 断线/切标签后恢复 Network/Console 数据）----------
+# 原生 DevTools 的数据存在前端内存中，WS 一断、iframe 一重载（切标签必然重载）
+# 数据即清空。这里在 cdp_devtools_ws 透传路径上「边收边缓存」可回放事件，新连接
+# 建立且前端发出 Network.enable 后补发，让前端按标准事件流程重建请求/日志列表。
+# 无法回放响应体（Chrome 可能已释放），但列表不再为空——核心诉求是「连上别空」。
+DT_EVENT_REPLAY_ENABLED = os.environ.get("DT_EVENT_REPLAY", "1") != "0"
+DT_EVENT_CACHE_MAX = int(os.environ.get("DT_EVENT_CACHE_MAX", "400"))  # 每目标事件数
+DT_WS_HEARTBEAT_ENABLED = os.environ.get("DT_WS_HEARTBEAT", "1") != "0"
+DT_WS_HEARTBEAT_INTERVAL = int(os.environ.get("DT_WS_HEARTBEAT_INTERVAL", "20"))  # 秒
+# 只缓存能重建列表的事件；体积大的（如 requestWillBeSentExtraInfo 含全部 header）
+# 按需保留，默认纳入以还原完整请求信息。
+DT_REPLAY_METHODS = frozenset({
+    "Network.requestWillBeSent",
+    "Network.responseReceived",
+    "Network.loadingFinished",
+    "Network.loadingFailed",
+    "Network.dataReceived",
+    "Network.requestWillBeSentExtraInfo",
+    "Network.responseReceivedExtraInfo",
+    "Runtime.consoleAPICalled",
+    "Runtime.exceptionThrown",
+    "Log.entryAdded",
+})
+_dt_event_cache: "dict[tuple, deque]" = {}
+_dt_event_lock = threading.Lock()
+
+
+def _dt_event_key(port: int, tid: str) -> tuple:
+    return (port, tid)
+
+
+def _dt_event_put(key: tuple, raw: str) -> None:
+    """缓存一条可回放的 CDP 事件帧（原始 JSON 文本）。"""
+    with _dt_event_lock:
+        d = _dt_event_cache.get(key)
+        if d is None:
+            d = deque(maxlen=DT_EVENT_CACHE_MAX)
+            _dt_event_cache[key] = d
+        d.append(raw)
+
+
+def _dt_event_replay(key: tuple) -> list:
+    """取出当前快照用于补发（不清空——同目标多次重连仍可恢复）。"""
+    with _dt_event_lock:
+        return list(_dt_event_cache.get(key) or ())
+
+
+def _dt_event_clear(key: tuple) -> None:
+    with _dt_event_lock:
+        _dt_event_cache.pop(key, None)
+
+
+def _dt_event_is_replayable(raw: str) -> bool:
+    """判断一帧是否为可回放事件（文本帧 + method 在白名单）。"""
+    try:
+        msg = json.loads(raw)
+    except Exception:
+        return False
+    return isinstance(msg, dict) and msg.get("method") in DT_REPLAY_METHODS
+
+
+# DevTools 前端 WS 状态上报：原生前端自己 new WebSocket 连 CDP，父页面（同屏壳）
+# 无从得知连接死活。这里在 inspector.html 里轻量包装 window.WebSocket（继承原生，
+# 保持 instanceof / 行为一致），把 open/close 通过 postMessage 报给父窗口。
+# 父窗口据此在「回前台且已断线」时自动重载右侧 iframe 重新建连，消除断线弹窗。
+DT_WS_WATCH_ENABLED = os.environ.get("DT_WS_WATCH", "1") != "0"
+DEVTOOLS_WS_WATCH_SNIPPET = r"""<script id="__cdmpWsWatch">/*__cdmpWsWatch*/
+(function(){
+try{
+if(parent===window)return;  // 只在 iframe 内上报，直链顶层无需
+var Base=window.WebSocket;
+var tracked=[];
+function report(state){try{parent.postMessage({__cdmpWs:state},'*')}catch(e){}}
+var Watched=function(url,protocols){
+  var ws=arguments.length>1?new Base(url,protocols):new Base(url);
+  try{
+    tracked.push(ws);
+    ws.addEventListener('open',function(){report('open')});
+    ws.addEventListener('close',function(){report('close')});
+  }catch(e){}
+  return ws;
+};
+Watched.prototype=Base.prototype;
+Watched.CONNECTING=Base.CONNECTING;Watched.OPEN=Base.OPEN;
+Watched.CLOSING=Base.CLOSING;Watched.CLOSED=Base.CLOSED;
+window.WebSocket=Watched;
+// 浏览器冻结标签页时不会发 close 事件，回前台时主动核验 readyState 补报。
+document.addEventListener('visibilitychange',function(){
+  if(document.visibilityState!=='visible')return;
+  for(var i=0;i<tracked.length;i++){
+    try{if(tracked[i].readyState===Base.CLOSED){report('close');break}}catch(e){}
+  }
+});
+}catch(e){}
+})();
+</script>"""
+
+
+def inject_devtools_ws_watch(text: str) -> str:
+    """在 inspector.html 的 <title> 后注入 WS 状态上报脚本（幂等、可关闭）。"""
+    if not DT_WS_WATCH_ENABLED or not text or "__cdmpWsWatch" in text:
+        return text
+    m = re.search(r"</title\s*>", text, flags=re.I)
+    if not m:
+        return text
+    return text[: m.end()] + DEVTOOLS_WS_WATCH_SNIPPET + text[m.end() :]
+
+
 def inject_devtools_tabbar(text: str) -> str:
     """在 inspector.html 的 <title> 后注入顶部标签栏脚本（幂等）。"""
     if not text or "__cdmpTabbar" in text:
@@ -3720,6 +3830,7 @@ def _dt_prepare(raw: bytes, ctype: str, rest: str, bare: bool) -> tuple:
         if rest == "inspector.html":
             text = inject_devtools_lang(text)
             text = inject_devtools_headers_scroll(text)
+            text = inject_devtools_ws_watch(text)
         if not bare:
             text = inject_devtools_tabbar(text)
         final = text.encode("utf-8")
@@ -3932,6 +4043,15 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
     await websocket.accept()
     stop = threading.Event()
     loop = asyncio.get_running_loop()
+    # rest 形如 "page/<tid>" 或 "browser"；page 级才做事件回放缓存。
+    m_tid = re.search(r"(?:^|/)page/([0-9a-fA-F]{32})", rest)
+    tid = m_tid.group(1) if m_tid else ""
+    event_key = _dt_event_key(port, tid) if (DT_EVENT_REPLAY_ENABLED and tid) else None
+    # 连接建立瞬间抓快照：此刻缓存里只有「上次连接的历史」，不会混入本次
+    # 新连上后 pump 刚收到的实时事件，避免补发与实时流重复。
+    replay_snapshot = _dt_event_replay(event_key) if event_key is not None else []
+    replayed = [False]  # 本次连接是否已补发缓存，避免重复
+    heartbeat_task = None
 
     def pump():
         while not stop.is_set():
@@ -3946,6 +4066,9 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
                 break
             if raw is None:
                 continue
+            # 边收边缓存可回放事件（在转发给前端之前），供重连/切标签后恢复数据。
+            if event_key is not None and isinstance(raw, str) and _dt_event_is_replayable(raw):
+                _dt_event_put(event_key, raw)
             try:
                 # CDP 几乎全是文本帧（JSON），但截图/二进制响应按协议可能以
                 # 二进制帧送达；按类型转发避免 send_text 收到 bytes 抛错断连。
@@ -3957,11 +4080,47 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
             except Exception:
                 break
 
+    async def heartbeat():
+        """定期发 WebSocket ping 帧，维持链路活跃，减少被中间层空闲超时掐断。
+
+        注意：浏览器冻结标签页时 JS 层不再收发，ping 对「浏览器主动冻结」无效，
+        只对「反代/网络层空闲超时」有效。真正的兜底在前端回前台自动重连。
+        """
+        while not stop.is_set():
+            try:
+                await asyncio.sleep(DT_WS_HEARTBEAT_INTERVAL)
+                # starlette 的 send() 只放行 websocket.send/close，ping 必须走
+                # 底层 _send（ASGI 扩展，uvicorn 支持发 ping 帧）。不支持时
+                # 抛异常由下方吞掉，心跳静默失效，不影响主转发。
+                await websocket._send({"type": "websocket.ping"})
+            except Exception:
+                break
+
+    async def replay_cached():
+        """前端 enable 后延迟补发缓存事件，让 Network/Console 列表重建。"""
+        try:
+            await asyncio.sleep(0.4)  # 等前端 SDK 注册完事件监听
+            if event_key is None or replayed[0] or stop.is_set():
+                return
+            events = replay_snapshot
+            if not events:
+                return
+            for raw in events:
+                if stop.is_set():
+                    break
+                await websocket.send_text(raw)
+            replayed[0] = True
+            audit("devtools.replay", "", detail=("tid=" + tid + " events=" + str(len(events))))
+        except Exception:
+            pass
+
     try:
         # 上游已在 accept 前建好；这里只调整读超时并启动转发。
         # 1 秒短超时便于及时响应停止信号，超时由 pump 放行，不当作断连。
         upstream.settimeout(1)
         threading.Thread(target=pump, daemon=True).start()
+        if DT_WS_HEARTBEAT_ENABLED:
+            heartbeat_task = asyncio.create_task(heartbeat())
         while True:
             try:
                 msg = await websocket.receive()
@@ -3972,6 +4131,14 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
             data = msg.get("bytes") if msg.get("bytes") is not None else msg.get("text")
             if data is None:
                 continue
+            # 前端发出 Network.enable 时触发一次缓存补发（重连/切标签后恢复数据）。
+            if (event_key is not None and not replayed[0] and isinstance(data, str)):
+                try:
+                    cmd = json.loads(data)
+                    if isinstance(cmd, dict) and cmd.get("method") == "Network.enable":
+                        asyncio.create_task(replay_cached())
+                except Exception:
+                    pass
             # 与 noVNC/远端代理同理：二进制帧显式 BINARY opcode，文本帧走默认 TEXT。
             try:
                 if isinstance(data, (bytes, bytearray)):
@@ -3989,6 +4156,8 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
             pass
     finally:
         stop.set()
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
         if upstream is not None:
             try:
                 upstream.close()

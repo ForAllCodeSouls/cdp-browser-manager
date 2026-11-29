@@ -173,6 +173,18 @@ class DevToolsE2ETests(unittest.TestCase):
             self.assertIn(b"white-space:nowrap!important", resp.content)
             self.assertIn(b"<style", resp.content)
 
+    def test_ws_watch_in_real_route(self):
+        # WS 状态上报脚本经真实 ASGI 路由注入（两种变体都有），供父页面自动重连
+        counts = []
+        with mock.patch("urllib.request.urlopen", side_effect=self.mock_urlopen(counts)), \
+                mock.patch.object(main, "cdp_http", return_value=None):
+            bare = self.client.get(self.url("inspector.html", cdmp_bare=1))
+            full = self.client.get(self.url("inspector.html", cdmp_bare=0))
+        for resp in (bare, full):
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn(b"__cdmpWsWatch", resp.content)
+            self.assertIn(b"visibilitychange", resp.content)
+
     def test_lang_swap_reuses_same_html_variant(self):
         # cdmp_lang 变化不改注入字节，仍命中同一个 (bare,) 缓存，零回源
         counts = []

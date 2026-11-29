@@ -144,6 +144,59 @@ class DevToolsCacheContractTests(unittest.TestCase):
         finally:
             self.m.DT_HEADER_SCROLL_ENABLED = old
 
+    # ---- 2c. CDP 事件回放缓存 + WS 状态上报 ----
+    def test_event_replay_method_whitelist(self):
+        import json as _json
+        m = self.m
+        self.assertTrue(m._dt_event_is_replayable(_json.dumps({"method": "Network.requestWillBeSent"})))
+        self.assertTrue(m._dt_event_is_replayable(_json.dumps({"method": "Runtime.consoleAPICalled"})))
+        self.assertTrue(m._dt_event_is_replayable(_json.dumps({"method": "Log.entryAdded"})))
+        self.assertFalse(m._dt_event_is_replayable(_json.dumps({"method": "Page.frameNavigated"})))
+        self.assertFalse(m._dt_event_is_replayable(_json.dumps({"id": 5, "result": {}})))
+        self.assertFalse(m._dt_event_is_replayable("not json"))
+
+    def test_event_cache_put_replay_clear(self):
+        import json as _json
+        m = self.m
+        k = m._dt_event_key(9223, "A" * 32)
+        m._dt_event_clear(k)
+        for i in range(5):
+            m._dt_event_put(k, _json.dumps({"method": "Network.requestWillBeSent", "params": {"n": i}}))
+        self.assertEqual(len(m._dt_event_replay(k)), 5)
+        m._dt_event_clear(k)
+        self.assertEqual(len(m._dt_event_replay(k)), 0)
+
+    def test_event_cache_bounded(self):
+        import json as _json
+        m = self.m
+        k = m._dt_event_key(9224, "B" * 32)
+        m._dt_event_clear(k)
+        old_max = m.DT_EVENT_CACHE_MAX
+        try:
+            m.DT_EVENT_CACHE_MAX = 3
+            for i in range(10):
+                m._dt_event_put(k, _json.dumps({"method": "Network.responseReceived", "params": {"n": i}}))
+            replay = m._dt_event_replay(k)
+            self.assertEqual(len(replay), 3)
+            self.assertIn('"n": 9', replay[-1])  # 保留最新的
+        finally:
+            m.DT_EVENT_CACHE_MAX = old_max
+            m._dt_event_clear(k)
+
+    def test_ws_watch_injected_into_inspector(self):
+        raw = b"<html><head><title>T</title></head><body>x</body></html>"
+        final, _, _, _ = self.m._dt_prepare(raw, "text/html", "inspector.html", True)
+        self.assertIn(b"__cdmpWsWatch", final)
+        self.assertIn(b"visibilitychange", final)
+        self.assertIn(b"readyState", final)
+
+    def test_heartbeat_and_replay_hooks_in_source(self):
+        src = self.src
+        self.assertIn("websocket.ping", src)              # 心跳帧
+        self.assertIn("DT_WS_HEARTBEAT_ENABLED", src)     # 心跳开关
+        self.assertIn("replay_cached", src)               # 补发逻辑
+        self.assertIn('cmd.get("method") == "Network.enable"', src)  # 补发触发点
+
     def test_header_scroll_is_pure_css_no_dom_hook(self):
         # 纯样式覆盖：不注入 <script>、不 hook DOM，与废弃的自研增强面板划界
         h = "<html><title>T</title></html>"

@@ -275,7 +275,9 @@ class BinaryFrameForwardingTests(unittest.TestCase):
         with open(os.path.join(ROOT, "app", "main.py"), encoding="utf-8") as f:
             src = f.read()
         i = src.index("async def cdp_devtools_ws")
-        seg = src[i:i + 3000]
+        # 截到下一个顶层路由装饰器，而非固定长度（函数内新增心跳/回放代码会变长）
+        j = src.find("\n@app.", i)
+        seg = src[i:j if j > i else len(src)]
         self.assertIn("send_bytes", seg)
         self.assertIn("ws_client.ABNF.OPCODE_BINARY", seg)
         self.assertNotIn("receive_text()", seg)
