@@ -119,13 +119,13 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 
 面板顶栏「工具」下拉与实例详情栏「开发者工具」入口提供以下能力（均为本机管理功能，配置持久化到 `DATA_DIR`）：
 
-- **开发者工具（同屏整合页 `/devtools`，内部仍是浏览器原生 DevTools）**：点击详情栏「开发者工具」或按 `D`，打开**同屏整合页**——左侧浏览器画面、右侧原生 DevTools 并排，视觉与有头模式按 F12 一致。这是一层**套皮壳**：DevTools 本体一字不改，仍是 Chrome 自带 `inspector.html` + CDP WS（F12 同款，元素/控制台/源码/网络/性能/内存/应用/安全/设备各面板全都在）；自研九面板中文复刻已彻底移除。右侧抽屉只承载运行日志
-  - **同屏实现**：整合页 `/devtools?sid=&tid=&key=` 是免鉴权页面壳（同 `/cast`），数据各自鉴权。左侧画面：**有头/无头统一走 CDP 抓屏**（`/cast`，仅当前标签的网页视口，与右侧 DevTools 调试目标一一对应，不接 noVNC 整窗、不会出现 VNC 连接栏）；切标签时画面跟着 `tid` 一起切。右侧 `<iframe>` 内嵌原生 `inspector.html?cdmp_bare=1&ws=...`，sandbox 保留脚本/同源/剪贴板但不给 `allow-top-navigation`（防跳出顶层），也不给 `allow-popups`（点 DevTools 内按钮不会再多开一个窗口）；`cdmp_bare=1` 让后端跳过向 iframe 内注入标签栏，保持原生纯净外观。顶栏可切 dock 方向（右/下）、折叠任一侧、拖拽分栏（默认**网页 60% / DevTools 40%**，贴近 F12 手感，比例随拖拽调整）；**不提供「独立窗口」按钮**，避免多开窗口。`?ws=` 只传 `主机:端口/路径`、不传协议前缀（Chrome 158+ frontend 自行补 `ws://`）。切换调试目标只能重新加载前端指向新 `ws`，这是 Chrome 原生固有限制
+- **统一 CDP 调试工具（`/devtools`）**：点击详情栏「开发者工具」或按 `D`，打开**统一调试窗口**——左侧 CDP 抓屏画面、右侧**自研 DevTools 面板**并排。无论有头/无头实例，画面一律走 CDP 抓屏、面板走同一套自研 UI，按钮直接映射 CDP 命令，让无头浏览器也能获得接近有头 DevTools 的操作体验。完整需求见仓库根目录《统一CDP调试工具-开发需求规格.md》。右侧抽屉只承载运行日志
+  - **实现**：`/devtools?sid=&tid=&key=` 是免鉴权页面壳（同 `/cast`），数据各自鉴权。**左侧画面**：有头/无头统一走 CDP 抓屏（`/cast`，仅当前标签网页视口，不接 noVNC 整窗），切标签跟着 `tid` 切。**右侧自研面板**：第一版 Console（执行 JS / 日志 / 异常）、Network（请求列表 / 状态码 / 响应体）、Elements（DOM 树 + 匹配样式，只读）、导航条（前进/后退/刷新/地址栏/截图）、模式开关——**无头时为抓屏开关（默认开），有头时为设备仿真**（Emulation 分辨率/UA/触摸）；面板 CDP 命令经 `/ws/inspect/{sid}/{tid}?domain=all` 代理下发，事件域由后端统一启用。顶栏可切 dock 方向（右/下）、折叠任一侧、拖拽分栏（默认**网页 60% / 面板 40%**）；不提供「独立窗口」按钮，避免多开窗口。规格里的 flat session + sessionId 路由在本仓库落地为每标签一条 WS 连 `/devtools/page/{tid}`（page-level session，能力等价）
   - **顶部标签栏（切换 / 新建 / 关闭标签）**：整合页顶栏列出实例所有页面标签，点标签先 POST `/api/instance/{sid}/targets/{tid}/activate` 并等待目标真正切到前台（约 300ms，带切换竞态保护），DevTools 前端加载完成后再兜底激活一次，彻底避免连到后台冻结标签显示「此标签页不活跃」、Network 抓不到请求；激活完成后同时更新画面与 DevTools 两侧；`+` 输入网址回车新建、`×` 关闭（后端复用按 sid 实现，含关闭最后一个标签前补保底空白页防退出）。走后端 `/api/devtools/{port}/tabs`，远端自动加 `/remote/<主机ID>` 前缀。**直接贴 `inspector.html?ws=...` 直链**（不经过整合页）时，后端仍会注入一条同款标签栏（同样切/建/关、鉴权读 localStorage、语言热切换），保证直链也可用
   - **原生右键「复制为 Python」（中文）**：原生 Network 面板没有 Python。manager 同源代理 `panels/network/network.js` 时用唯一源码锚点注入「复制为 Python (requests)」与「复制为 Python (httpx)」两个中文菜单，调用内部 `NetworkRequest` 读取 URL/方法/头/体生成代码。幂等注入，锚点消失则静默跳过。该增强依赖 Chrome 前端内部结构，版本升级后需重新确认锚点。抓包（Network 面板）、复制 cURL、请求编辑重放等均使用原生功能
   - 自检：`node test_devtools_ui.js`、`node test_capture_panel.js`、`node test_devtools_full.js`、`node test_devtools_tabs.js`、`node test_devtools_page.js`（需 jsdom）验证整合页双栏/标签栏联动/dock 折叠/有头无头画面、原生 URL/语言热切换、直链标签栏切换/新建/关闭，以及自研面板确已移除
 - **多语言（中 / 英 / 日，即时切换）**：顶栏工具栏「语言」下拉可切换界面语言，当前页**即时生效、无需刷新或重开窗口**，选择持久化到 localStorage（`cdpLang`）。采用 DOM 文本节点翻译 + MutationObserver 覆盖动态内容，切换后所有可见文案即时更新，不 reload 页面、不打断抓包或调试。
-- **主题与快捷键**：顶栏工具菜单切换深色/浅色主题（存 localStorage）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
+- **主题与快捷键**：顶栏工具菜单切换深色/浅色主题（存 localStorage）；`L` 锁屏、`D` 打开统一 CDP 调试工具页（抓屏画面 + 自研面板）、`Esc` 关闭弹窗
 - **批量执行 JavaScript**：对所有实例当前标签页并发生发同一段 `Runtime.evaluate`，逐条显示成功值与错误
 - **脚本片段库**：保存常用 JS 片段，一键载入到批量执行或 CDP 控制台
 - **实例配置模板**：把内核、目录模式、画质、代理等保存成模板，一键回填到新建弹窗
@@ -135,9 +135,9 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 - **操作录制回放**：录制画面上的点击与按键序列，保存后选实例回放（点击通过 `elementFromPoint` 近似还原到页面对应位置）
 - **每实例独立代理**：新建弹窗填 `http://` / `https://` / `socks5://` / `socks4://` 代理地址，仅对当前实例生效；需重建浏览器镜像才能加载新参数
 - **只读分享水印**：分享观看页大画面叠加时间戳水印，防止截屏转播无法追溯
-- **主题与快捷键**：顶栏工具菜单切换深色/浅色主题（存 localStorage）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
+- **主题与快捷键**：顶栏工具菜单切换深色/浅色主题（存 localStorage）；`L` 锁屏、`D` 打开统一 CDP 调试工具页（抓屏画面 + 自研面板）、`Esc` 关闭弹窗
 
-新增 API（均需 API_KEY）：`/api/audit`、`/api/tags`、`/api/snippets`、`/api/templates`、`/api/recordings`、`/api/schedules`、`/api/batch/exec`、`/api/metrics`，以及 WS `/ws/inspect/{sid}/{tid}?domain=network|console|performance|all`（保留给脚本注入/批量执行等主应用功能；开发者工具本身走原生 DevTools 的同源代理）。
+新增 API（均需 API_KEY）：`/api/audit`、`/api/tags`、`/api/snippets`、`/api/templates`、`/api/recordings`、`/api/schedules`、`/api/batch/exec`、`/api/metrics`，以及 WS `/ws/inspect/{sid}/{tid}?domain=network|console|performance|all`（供自研调试面板与脚本注入/批量执行共用）。
 
 ### CDP 脚本注入
 
@@ -264,7 +264,7 @@ curl http://你的IP:8000/api/instance/{sid}/diag
 
 > 面板顶栏的「运行日志」是滑动开关：打开后日志抽屉从右侧滑出，与画面并排显示；
 > 关上后抽屉收起、画面占满。日志为 manager 全局记录，每 10 秒自动刷新，不再有单实例来源切换。
-> 抽屉只承载运行日志；点详情栏「开发者工具」或按 `D` 会打开同屏整合页 `/devtools`（左侧画面 + 右侧原生 DevTools，F12 同款）。
+> 抽屉只承载运行日志；点详情栏「开发者工具」或按 `D` 会打开统一 CDP 调试页 `/devtools`（左侧抓屏画面 + 右侧自研 DevTools 面板）。
 > 打开前会自动把目标标签切到前台，避免连到后台冻结标签显示「此标签页不活跃」、Network 抓不到请求。
 
 ## 部署（推荐 Docker Compose）
@@ -485,7 +485,8 @@ python test_multihost.py                          # 多主机/鉴权自测（纯
 python -m unittest test_inject -v                 # 脚本注入静态自检
 python -m unittest test_inject_api -v             # 脚本注入 API 层测试（需 fastapi+httpx，不依赖 Docker）
 python -m unittest test_ui -v                     # UI 信息架构与主题兼容自检
-node test_devtools_ui.js                          # 原生 DevTools 入口/URL/语言热切换自检（需 npm i jsdom）
+node test_devtools_ui.js                          # 开发者工具入口/URL 自检（需 npm i jsdom）
+node test_devtools_page.js                        # 统一 CDP 调试页端到端自检（需 npm i jsdom）
 node test_capture_panel.js                        # 自研抓包面板已移除验证（需 jsdom）
 node test_devtools_full.js                        # 自研九面板已移除验证（需 jsdom）
 bash -n start.sh upgrade.sh                       # 启动/升级脚本

@@ -441,7 +441,7 @@ class SelfBuiltPanelsRemovedTests(unittest.TestCase):
 
 
 class IntegratedDevToolsPageTests(unittest.TestCase):
-    """同屏开发者工具页 /devtools：套皮壳，内部仍是 CDP 原生 DevTools。"""
+    """统一 CDP 调试工具页 /devtools：画面走 CDP 抓屏，右侧为自研 DevTools 面板。"""
 
     @classmethod
     def setUpClass(cls):
@@ -449,31 +449,49 @@ class IntegratedDevToolsPageTests(unittest.TestCase):
         cls.main = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
 
     def test_page_has_dual_panes(self):
-        # 左侧画面 + 右侧 DevTools 两个 iframe，无自研面板。
+        # 左侧画面 iframe + 右侧自研面板，无原生 inspector iframe。
         self.assertIn('id="stageFrame"', self.page)
-        self.assertIn('id="devFrame"', self.page)
+        self.assertIn('id="devPane"', self.page)
         self.assertIn('id="splitter"', self.page)
         self.assertIn('id="tabRow"', self.page)
+        self.assertNotIn('id="devFrame"', self.page)
 
-    def test_devtools_iframe_sandbox_no_top_nav(self):
-        frame = self.page.split('id="devFrame"')[1].split(">")[0]
-        self.assertIn("sandbox=", frame)
-        self.assertNotIn("allow-top-navigation", frame)
-        self.assertIn("allow-same-origin", frame)
-        self.assertIn("allow-clipboard-write", frame)
+    def test_self_built_panels_present(self):
+        # Console / Network / Elements 三个面板与模式开关、导航条齐备。
+        for token in ('data-view="console"', 'data-view="network"', 'data-view="elements"',
+                      'id="consoleLog"', 'id="netList"', 'id="domTree"',
+                      'id="btnMode"', 'id="navUrl"', 'id="btnSnap"'):
+            self.assertIn(token, self.page)
 
-    def test_uses_native_inspector_ws(self):
-        # 内部仍用原生 inspector.html?ws=，不改 DevTools 本体。
-        self.assertIn('"/devtools/inspector.html?cdmp_bare=1&ws="', self.page)
-        self.assertIn('"/devtools/page/" + targetTid', self.page)
-        self.assertNotIn("location.assign(", self.page)
+    def test_cdp_commands_mapped(self):
+        # 功能→CDP 命令映射（规格 4.4 第一版范围）。
+        for cmd in ('Runtime.evaluate', 'Runtime.consoleAPICalled', 'Runtime.exceptionThrown',
+                    'Network.requestWillBeSent', 'Network.responseReceived',
+                    'Network.getResponseBody', 'DOM.getDocument', 'CSS.getMatchedStylesForNode',
+                    'Emulation.setDeviceMetricsOverride', 'Page.navigate', 'Page.reload',
+                    'Page.captureScreenshot'):
+            self.assertIn(cmd, self.page)
+        # 事件域由后端 /ws/inspect?domain=all 统一启用，前端不重复调用。
+        for domain in ('Runtime.enable', 'Network.enable', 'DOM.enable', 'CSS.enable', 'Page.enable'):
+            self.assertIn(domain, self.main)
+
+    def test_cdp_via_ws_inspect(self):
+        # 自研面板走 /ws/inspect?domain=all，不再内嵌原生 inspector.html。
+        self.assertIn('/ws/inspect/', self.page)
+        self.assertIn('domain=all', self.page)
+        self.assertNotIn('/devtools/inspector.html', self.page)
 
     def test_all_modes_use_cast_not_novnc(self):
-        # 有头/无头统一走 CDP 抓屏（/cast），同屏页不再接 noVNC 整窗。
+        # 有头/无头统一走 CDP 抓屏（/cast），无 noVNC 整窗。
         self.assertIn('location.origin + "/cast?sid="', self.page)
         self.assertNotIn("vnc_lite.html", self.page)
         self.assertNotIn("novnc_url_proxy", self.page)
-        self.assertNotIn("if (isHeadless(inst))", self.page)
+
+    def test_mode_switch_defaults(self):
+        # 无头：抓屏开关默认开；有头：设备仿真。
+        self.assertIn('modeOn = isHeadless(inst)', self.page)
+        self.assertIn('Emulation.setTouchEmulationEnabled', self.page)
+        self.assertIn('Emulation.clearDeviceMetricsOverride', self.page)
 
     def test_activates_target_before_switch(self):
         self.assertIn("/targets/\" + encodeURIComponent(targetTid) + \"/activate", self.page)
