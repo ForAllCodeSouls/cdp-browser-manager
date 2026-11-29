@@ -3263,6 +3263,8 @@ async def remote_http_proxy(host_id: str, rest: str, request: Request):
         injected = relax_devtools_csp(text)
         # 语言覆盖（同本地实例）：按 cdmp_lang 覆盖 navigator.language。
         injected = inject_devtools_lang(injected)
+        # 标头页长值横向滚动（同本地实例）。
+        injected = inject_devtools_headers_scroll(injected)
         bare = (parse_qs(urlsplit(str(request.url)).query).get("cdmp_bare") or [""])[0] == "1"
         if not bare:
             injected = inject_devtools_tabbar(injected)
@@ -3619,6 +3621,38 @@ def inject_devtools_lang(text: str) -> str:
     return text[: m.end()] + DEVTOOLS_LANG_SNIPPET + text[m.end() :]
 
 
+# 标头（Headers）页长值横向滚动：Chrome 原生 DevTools 的 .header-value 用
+# word-break:break-all + white-space:pre-wrap，长 URL 会折成十几行。载荷页用
+# DataGrid 天生带横向滚动条，观感不一致。这里注入 CSS（!important 覆盖前端
+# 运行时内联的 <style>）把标头行改成 flex + nowrap，让超长值出横向滚动条。
+# 该样式由 network.js 在渲染时以内联 <style> 注入（无 !important、非 Shadow
+# DOM），故文档级 <style> + !important 即可稳定覆盖。不改写 DOM、不 hook 原生
+# 方法，纯样式覆盖，与已废弃的自研增强面板划清界限。
+DT_HEADER_SCROLL_ENABLED = os.environ.get("DT_HEADER_SCROLL", "1") != "0"
+DEVTOOLS_HEADER_SCROLL_CSS = (
+    ".tree-outline .row{display:flex!important;align-items:flex-start!important;"
+    "overflow-x:auto!important;overflow-y:hidden!important}"
+    ".tree-outline .header-name{flex:0 0 auto!important;white-space:nowrap!important}"
+    ".tree-outline .header-value{flex:1 1 auto!important;min-width:0!important;"
+    "white-space:nowrap!important;word-break:normal!important;overflow-wrap:normal!important}"
+)
+DEVTOOLS_HEADER_SCROLL_SNIPPET = (
+    '<style id="__cdmpHeaderScroll">/*__cdmpHeaderScroll*/'
+    + DEVTOOLS_HEADER_SCROLL_CSS
+    + "</style>"
+)
+
+
+def inject_devtools_headers_scroll(text: str) -> str:
+    """在 inspector.html 的 <title> 后注入标头横向滚动样式（幂等、可关闭）。"""
+    if not DT_HEADER_SCROLL_ENABLED or not text or "__cdmpHeaderScroll" in text:
+        return text
+    m = re.search(r"</title\s*>", text, flags=re.I)
+    if not m:
+        return text
+    return text[: m.end()] + DEVTOOLS_HEADER_SCROLL_SNIPPET + text[m.end() :]
+
+
 def inject_devtools_tabbar(text: str) -> str:
     """在 inspector.html 的 <title> 后注入顶部标签栏脚本（幂等）。"""
     if not text or "__cdmpTabbar" in text:
@@ -3685,6 +3719,7 @@ def _dt_prepare(raw: bytes, ctype: str, rest: str, bare: bool) -> tuple:
         text = relax_devtools_csp(text)
         if rest == "inspector.html":
             text = inject_devtools_lang(text)
+            text = inject_devtools_headers_scroll(text)
         if not bare:
             text = inject_devtools_tabbar(text)
         final = text.encode("utf-8")

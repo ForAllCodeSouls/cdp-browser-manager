@@ -160,6 +160,19 @@ class DevToolsE2ETests(unittest.TestCase):
         self.assertNotIn("Content-Security-Policy", bare.content.decode())  # CSP 已移除
         self.assertEqual(counts, ["inspector.html", "inspector.html"])  # 两个变体各回源一次
 
+    def test_header_scroll_css_in_real_route(self):
+        # 标头横向滚动 CSS 经真实 ASGI 路由注入到 inspector.html（两种变体都有）
+        counts = []
+        with mock.patch("urllib.request.urlopen", side_effect=self.mock_urlopen(counts)), \
+                mock.patch.object(main, "cdp_http", return_value=None):
+            bare = self.client.get(self.url("inspector.html", cdmp_bare=1))
+            full = self.client.get(self.url("inspector.html", cdmp_bare=0))
+        for resp in (bare, full):
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn(b"__cdmpHeaderScroll", resp.content)
+            self.assertIn(b"white-space:nowrap!important", resp.content)
+            self.assertIn(b"<style", resp.content)
+
     def test_lang_swap_reuses_same_html_variant(self):
         # cdmp_lang 变化不改注入字节，仍命中同一个 (bare,) 缓存，零回源
         counts = []

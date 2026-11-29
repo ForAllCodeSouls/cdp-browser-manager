@@ -108,6 +108,50 @@ class DevToolsCacheContractTests(unittest.TestCase):
         self.assertEqual(etag, self.m._dt_asset_etag(final))
         self.assertIn("html", ctype)
 
+    # ---- 2b. 标头页长值横向滚动注入 ----
+    def test_header_scroll_injected_into_inspector(self):
+        raw = b"<html><head><title>T</title></head><body>x</body></html>"
+        final, _, _, _ = self.m._dt_prepare(raw, "text/html", "inspector.html", True)
+        self.assertIn(b"__cdmpHeaderScroll", final)
+        self.assertIn(b"white-space:nowrap!important", final)
+        self.assertIn(b"<style", final)
+
+    def test_header_scroll_not_injected_into_non_inspector_html(self):
+        raw = b"<html><title>T</title></html>"
+        final, _, _, _ = self.m._dt_prepare(raw, "text/html", "other.html", True)
+        self.assertNotIn(b"__cdmpHeaderScroll", final)
+
+    def test_header_scroll_is_idempotent(self):
+        h = "<html><title>T</title></html>"
+        once = self.m.inject_devtools_headers_scroll(h)
+        twice = self.m.inject_devtools_headers_scroll(once)
+        self.assertEqual(once, twice)
+        self.assertEqual(once.count("__cdmpHeaderScroll\">"), 1)
+
+    def test_header_scroll_targets_header_value_not_payload(self):
+        css = self.m.DEVTOOLS_HEADER_SCROLL_CSS
+        self.assertIn(".header-value", css)
+        self.assertIn(".header-name", css)
+        self.assertIn(".row", css)
+        self.assertNotIn(".payload-value", css)  # 不改载荷页，避免误伤
+
+    def test_header_scroll_can_be_disabled(self):
+        h = "<html><title>T</title></html>"
+        old = self.m.DT_HEADER_SCROLL_ENABLED
+        try:
+            self.m.DT_HEADER_SCROLL_ENABLED = False
+            self.assertEqual(self.m.inject_devtools_headers_scroll(h), h)
+        finally:
+            self.m.DT_HEADER_SCROLL_ENABLED = old
+
+    def test_header_scroll_is_pure_css_no_dom_hook(self):
+        # 纯样式覆盖：不注入 <script>、不 hook DOM，与废弃的自研增强面板划界
+        h = "<html><title>T</title></html>"
+        snippet = self.m.DEVTOOLS_HEADER_SCROLL_SNIPPET
+        self.assertIn("<style", snippet)
+        self.assertNotIn("<script", snippet)
+        self.assertNotIn("attachShadow", snippet)
+
     # ---- 3. 依赖图递归发现与预热 ----
     def test_import_regex_matches_es_modules(self):
         pat = self.m._IMPORT_RE
