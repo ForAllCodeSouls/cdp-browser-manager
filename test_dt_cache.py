@@ -1,11 +1,18 @@
-"""DevTools 静态资源缓存 / gzip / ETag / 预热 的契约测试。
+"""DevTools 静态资源缓存 / 预压缩 / ETag / 依赖图预热 的契约测试。
 
 运行：python -m unittest test_dt_cache -v
 这些测试只读 main.py 源码 + 直接调用纯函数，不连 Docker、不连真实浏览器，
 因此在任何环境都能稳定跑；行为正确性由源码契约 + 函数级断言共同锁定。
+
+v2 重构要点（本测试锁定）：
+  - 缓存 value = (final, gz, ctype, etag)，命中直接返回预压缩字节，零 CPU。
+  - HTML 按 (bare,) 变体缓存；静态资源 variant=()。
+  - gzip / 注入 / sha256 全部在 _dt_prepare（工作线程）完成，不在请求路径。
+  - 预热改 BFS 递归发现整棵依赖树（_IMPORT_RE + posixpath 归一）。
 """
 
 import os
+import gzip
 import sys
 import tempfile
 import unittest
@@ -31,33 +38,38 @@ class DevToolsCacheContractTests(unittest.TestCase):
         with self.m._dt_asset_lock:
             self.m._dt_asset_cache.clear()
 
-    # ---- 1. 缓存键必须带容器 ID ----
+    # ---- 1. 缓存键：容器隔离 + 变体隔离 ----
     def test_cache_key_binds_container_id(self):
         self.assertNotEqual(
-            self.m._dt_asset_key(9223, "cid-A", "shell.js"),
-            self.m._dt_asset_key(9223, "cid-B", "shell.js"),
+            self.m._dt_asset_key(9223, "cid-A", "shell.js", ()),
+            self.m._dt_asset_key(9223, "cid-B", "shell.js", ()),
             "实例重建后同端口不同容器必须视为不同缓存，避免旧内核资源串味",
         )
 
+    def test_cache_key_binds_variant(self):
+        # HTML 的 cdmp_bare 0/1 注入字节不同，必须分键存储。
+        self.assertNotEqual(
+            self.m._dt_asset_key(9223, "c", "inspector.html", (True,)),
+            self.m._dt_asset_key(9223, "c", "inspector.html", (False,)),
+        )
+
     def test_cache_get_put(self):
-        self.assertIsNone(self.m._dt_asset_get(9223, "cid-A", "shell.js"))
-        self.m._dt_asset_put(9223, "cid-A", "shell.js", b"abc", "text/javascript", '"etag1"')
-        got = self.m._dt_asset_get(9223, "cid-A", "shell.js")
-        self.assertEqual(got[0], b"abc")
-        self.assertEqual(got[1], "text/javascript")
-        self.assertEqual(got[2], '"etag1"')
+        self.assertIsNone(self.m._dt_asset_get(9223, "cid-A", "shell.js", ()))
+        entry = (b"final", b"gz", "text/javascript", '"etag1"')
+        self.m._dt_asset_put(9223, "cid-A", "shell.js", (), entry)
+        self.assertEqual(self.m._dt_asset_get(9223, "cid-A", "shell.js", ()), entry)
 
     def test_cache_lru_evicts_oldest(self):
         old_max = self.m.DT_ASSET_CACHE_MAX
         self.m.DT_ASSET_CACHE_MAX = 2
         try:
-            self.m._dt_asset_put(9223, "c", "a.js", b"a", "t", "e1")
-            self.m._dt_asset_put(9223, "c", "b.js", b"b", "t", "e2")
-            self.m._dt_asset_get(9223, "c", "a.js")  # a 变最近使用
-            self.m._dt_asset_put(9223, "c", "c.js", b"c", "t", "e3")  # 淘汰 b
-            self.assertIsNone(self.m._dt_asset_get(9223, "c", "b.js"))
-            self.assertIsNotNone(self.m._dt_asset_get(9223, "c", "a.js"))
-            self.assertIsNotNone(self.m._dt_asset_get(9223, "c", "c.js"))
+            self.m._dt_asset_put(9223, "c", "a.js", (), (b"a", None, "t", "e1"))
+            self.m._dt_asset_put(9223, "c", "b.js", (), (b"b", None, "t", "e2"))
+            self.m._dt_asset_get(9223, "c", "a.js", ())  # a 变最近使用
+            self.m._dt_asset_put(9223, "c", "c.js", (), (b"c", None, "t", "e3"))  # 淘汰 b
+            self.assertIsNone(self.m._dt_asset_get(9223, "c", "b.js", ()))
+            self.assertIsNotNone(self.m._dt_asset_get(9223, "c", "a.js", ()))
+            self.assertIsNotNone(self.m._dt_asset_get(9223, "c", "c.js", ()))
         finally:
             self.m.DT_ASSET_CACHE_MAX = old_max
 
@@ -68,56 +80,114 @@ class DevToolsCacheContractTests(unittest.TestCase):
         self.assertTrue(e1.startswith('"') and e1.endswith('"'))
         self.assertNotEqual(e1, self.m._dt_asset_etag(b"world"))
 
-    # ---- 2. 预热清单覆盖入口链与高频大模块 ----
-    def test_prewarm_covers_entry_chain(self):
-        core = set(self.m.DT_PRECORE)
-        self.assertIn("inspector.html", core)
-        self.assertIn("entrypoints/inspector/inspector.js", core)
-        self.assertIn("entrypoints/devtools_app/devtools_app.js", core)
-        self.assertIn("core/sdk/sdk.js", core)
-        self.assertIn("panels/elements/elements.js", core)
+    # ---- 2. _dt_prepare：注入 + 预压缩 + ETag 一次完成 ----
+    def test_prepare_precompresses_large_js(self):
+        raw = b"var x = 1;\n" * 200  # > 512 字节
+        final, gz, ctype, etag = self.m._dt_prepare(raw, "text/javascript", "app.js", False)
+        self.assertEqual(final, raw)
+        self.assertIsNotNone(gz, "大 JS 必须在prepare阶段就预压缩")
+        self.assertEqual(gzip.decompress(gz), raw)
+        self.assertEqual(etag, self.m._dt_asset_etag(final))
 
-    def test_prewarm_writes_cache_and_swallows_errors(self):
+    def test_prepare_skips_gzip_for_small(self):
+        final, gz, _, _ = self.m._dt_prepare(b"x", "text/javascript", "a.js", False)
+        self.assertIsNone(gz, "小文件不值得压缩")
+
+    def test_prepare_html_injects_lang_and_bare_variant(self):
+        raw = b"<html><head><title>T</title></head><body>x</body></html>"
+        bare_final, _, _, _ = self.m._dt_prepare(raw, "text/html", "inspector.html", True)
+        full_final, _, _, _ = self.m._dt_prepare(raw, "text/html", "inspector.html", False)
+        self.assertIn(b"__cdmpLang", bare_final)      # 语言脚本两种变体都注入
+        self.assertIn(b"__cdmpTabbar", full_final)    # 非 bare 注入标签栏
+        self.assertNotIn(b"__cdmpTabbar", bare_final) # bare 不注入标签栏
+        self.assertNotEqual(bare_final, full_final)
+
+    def test_prepare_html_etag_matches_final(self):
+        raw = b"<html><title>T</title></html>"
+        final, _, ctype, etag = self.m._dt_prepare(raw, "text/html", "inspector.html", True)
+        self.assertEqual(etag, self.m._dt_asset_etag(final))
+        self.assertIn("html", ctype)
+
+    # ---- 3. 依赖图递归发现与预热 ----
+    def test_import_regex_matches_es_modules(self):
+        pat = self.m._IMPORT_RE
+        self.assertEqual(pat.search('import"../devtools_app/devtools_app.js"').group(1),
+                         "../devtools_app/devtools_app.js")
+        self.assertIsNotNone(pat.search('import*as t from"../../core/root/root.js"'))
+        self.assertIsNotNone(pat.search('import("../../panels/elements/elements.js")'))
+
+    def test_prewarm_bfs_discovers_transitive_deps(self):
+        # 构造一个三级依赖链：a.js -> b.js -> c.css，验证 BFS 递归入队。
+        modules = {
+            "entry.js": (b'import"./sub/b.js";', "text/javascript"),
+            "sub/b.js": (b'import"../c.css";', "text/javascript"),
+            "c.css": (b"body{}", "text/css"),
+        }
         def fake_fetch(ip, rest):
-            if rest == "bad.js":
-                return None
-            return (b"data-" + rest.encode(), "text/javascript")
-        with mock.patch.object(self.m, "_dt_fetch_one", side_effect=fake_fetch):
-            self.m._dt_prewarm(9223, "cid-A", "127.0.0.1")
-        for rest in self.m.DT_PRECORE:
-            self.assertIsNotNone(self.m._dt_asset_get(9223, "cid-A", rest), rest)
+            return modules.get(rest)
+        with mock.patch.object(self.m, "DT_PRECORE", ("entry.js",)), \
+                mock.patch.object(self.m, "_dt_fetch", side_effect=fake_fetch):
+            n = self.m._dt_discover(9223, "cid-A", "127.0.0.1", bare=True)
+        for rest in ("entry.js", "sub/b.js", "c.css"):
+            self.assertIsNotNone(self.m._dt_asset_get(9223, "cid-A", rest, ()), rest)
+        self.assertEqual(n, 3)
 
-    # ---- 3. 代理层契约：缓存 / gzip / ETag / 304 ----
+    def test_prewarm_swallows_fetch_errors(self):
+        with mock.patch.object(self.m, "DT_PRECORE", ("bad.js",)), \
+                mock.patch.object(self.m, "_dt_fetch", return_value=None):
+            n = self.m._dt_discover(9223, "c", "127.0.0.1", bare=True)
+        self.assertEqual(n, 0)
+        self.assertIsNone(self.m._dt_asset_get(9223, "c", "bad.js", ()))
+
+    def test_prewarm_writes_precompressed_entry(self):
+        modules = {"inspector.html": (b"<html><title>T</title></html>", "text/html")}
+        with mock.patch.object(self.m, "DT_PRECORE", ("inspector.html",)), \
+                mock.patch.object(self.m, "_dt_fetch", side_effect=lambda ip, r: modules.get(r)):
+            self.m._dt_discover(9223, "cid-A", "127.0.0.1", bare=True)
+        entry = self.m._dt_asset_get(9223, "cid-A", "inspector.html", (True,))
+        self.assertIsNotNone(entry)
+        self.assertIn(b"__cdmpLang", entry[0])
+
+    # ---- 4. 代理层契约：命中零 CPU / 预压缩直返 / 304 ----
     def test_proxy_checks_cache_before_fetch(self):
-        self.assertIn("cached = _dt_asset_get(port, cid, rest)", self.src)
+        self.assertIn("cached = _dt_asset_get(port, cid, rest, variant)", self.src)
         self.assertIn("if cached is None:", self.src)
-        self.assertIn("_dt_asset_put(port, cid, rest, raw, ctype, _dt_asset_etag(raw))", self.src)
+
+    def test_proxy_returns_precompressed_bytes_on_hit(self):
+        # 命中路径只允许选择字节，不得出现 gzip.compress / sha256 调用。
+        proxy = self.src.split("async def cdp_devtools_http", 1)[1].split("@app.websocket", 1)[0]
+        self.assertIn("final, gz, ctype, etag = cached", proxy)
+        self.assertIn("body = gz if (gz and \"gzip\" in accept) else final", proxy)
+        self.assertNotIn("gzip.compress(", proxy, "命中路径不得再压缩")
+        self.assertNotIn("hashlib.sha256(", proxy, "命中路径不得再算 ETag")
 
     def test_proxy_adds_cache_headers(self):
         self.assertIn('"Cache-Control": "public, max-age=86400, immutable"', self.src)
-        self.assertIn('"ETag": raw_etag', self.src)
         self.assertIn('"Vary": "Accept-Encoding"', self.src)
 
     def test_proxy_returns_304_on_etag_match(self):
-        self.assertIn('request.headers.get("if-none-match") == raw_etag', self.src)
-        self.assertIn("status_code=304", self.src)
+        proxy = self.src.split("async def cdp_devtools_http", 1)[1].split("@app.websocket", 1)[0]
+        self.assertIn('request.headers.get("if-none-match") == etag', proxy)
+        self.assertIn("status_code=304", proxy)
 
-    def test_proxy_gzips_large_text(self):
-        self.assertIn("gzip.compress(raw, compresslevel=6)", self.src)
-        self.assertIn('resp_headers["Content-Encoding"] = "gzip"', self.src)
-        self.assertIn('"gzip" in accept', self.src)
+    def test_html_not_browser_cached_but_served_from_memory(self):
+        proxy = self.src.split("async def cdp_devtools_http", 1)[1].split("@app.websocket", 1)[0]
+        # HTML no-store（activate 副作用每次触达后端），但字节来自缓存。
+        self.assertIn('"Cache-Control": "no-store"', proxy)
+        self.assertIn("content=final", proxy)
 
-    def test_html_not_browser_cached(self):
-        # HTML 注入随 query 变化，必须 no-store，避免不同 cdmp_lang/cdmp_bare 串味。
-        self.assertIn('"Cache-Control": "no-store"', self.src)
+    def test_injection_and_gzip_off_event_loop(self):
+        proxy = self.src.split("async def cdp_devtools_http", 1)[1].split("@app.websocket", 1)[0]
+        self.assertIn("entry = await run_in_threadpool(_dt_prepare, raw, ctype, rest, bare)", proxy)
 
-    def test_injection_uses_original_raw_from_cache(self):
-        # 缓存命中后 raw 是注入前字节，注入仍每次现做。
-        self.assertIn("raw, ctype, _ = cached", self.src)
-        self.assertIn("text = relax_devtools_csp(text)", self.src)
-        self.assertIn("text = inject_devtools_lang(text)", self.src)
+    def test_activate_side_effect_not_cached(self):
+        proxy = self.src.split("async def cdp_devtools_http", 1)[1].split("@app.websocket", 1)[0]
+        # activate 在缓存查找之前，保证命中缓存时也执行。
+        act_pos = proxy.find("/json/activate/")
+        cache_pos = proxy.find("cached = _dt_asset_get")
+        self.assertGreater(cache_pos, act_pos, "activate 必须在缓存查找前，避免被缓存跳过")
 
-    # ---- 4. devtools_page 打开时触发预热 ----
+    # ---- 5. devtools_page 打开时触发预热 ----
     def test_devtools_page_triggers_prewarm(self):
         devtools_route = self.src.split("async def devtools_page", 1)[1].split("@app.", 1)[0]
         self.assertIn("INSTANCES.get(sid)", devtools_route)

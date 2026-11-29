@@ -3634,19 +3634,28 @@ def inject_devtools_tabbar(text: str) -> str:
 # 首次加载需经 manager → 容器内网逐文件拉取（大模块 400~800KB，几十个），
 # 单文件 0.1~0.7s 累加成明显等待。这里做进程内 LRU 缓存 + gzip + ETag，
 # 并在打开同屏页时后台预热入口链，让二次打开与切标签几乎瞬时。
-DT_ASSET_CACHE_MAX = int(os.environ.get("DT_ASSET_CACHE_MAX", "512"))  # 缓存文件数
+DT_ASSET_CACHE_MAX = int(os.environ.get("DT_ASSET_CACHE_MAX", "768"))  # 缓存文件数（首屏约 184）
 DT_ASSET_GZIP_MIN = 512  # 小于此值不压缩
-_dt_asset_cache: "OrderedDict[tuple, tuple]" = OrderedDict()  # (port, cid, rest) -> (raw, ctype, etag)
+DT_PRECORE_MAX = 400  # 预热依赖图上限，防止异常入口无限展开
+# value = (final_bytes, gz_bytes | None, ctype, etag)
+#   final_bytes：已完成注入、可直接返回的字节（命中时零 CPU）
+#   gz_bytes：预压缩版本，命中且客户端接受 gzip 时直接返回（不在请求路径压缩）
+#   HTML 按 (bare,) 变体缓存：注入随 cdmp_bare 变化，cdmp_lang 由前端脚本读 URL，
+#   不影响注入字节；静态资源 variant=()。
+_dt_asset_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
 _dt_asset_lock = threading.Lock()
+_IMPORT_RE = re.compile(
+    r'(?:from|import)\s*["\']([^"\']+)["\']|import\s*\(\s*["\']([^"\']+)["\']\s*\)'
+)
 
 
-def _dt_asset_key(port: int, cid: str, rest: str) -> tuple:
+def _dt_asset_key(port: int, cid: str, rest: str, variant: tuple) -> tuple:
     # 带容器 ID：实例重建后同端口不会命中旧内核版本的资源。
-    return (port, cid, rest)
+    return (port, cid, rest, variant)
 
 
-def _dt_asset_get(port: int, cid: str, rest: str):
-    key = _dt_asset_key(port, cid, rest)
+def _dt_asset_get(port: int, cid: str, rest: str, variant: tuple):
+    key = _dt_asset_key(port, cid, rest, variant)
     with _dt_asset_lock:
         val = _dt_asset_cache.get(key)
         if val is None:
@@ -3655,10 +3664,10 @@ def _dt_asset_get(port: int, cid: str, rest: str):
         return val
 
 
-def _dt_asset_put(port: int, cid: str, rest: str, raw: bytes, ctype: str, etag: str) -> None:
-    key = _dt_asset_key(port, cid, rest)
+def _dt_asset_put(port: int, cid: str, rest: str, variant: tuple, entry: tuple) -> None:
+    key = _dt_asset_key(port, cid, rest, variant)
     with _dt_asset_lock:
-        _dt_asset_cache[key] = (raw, ctype, etag)
+        _dt_asset_cache[key] = entry
         _dt_asset_cache.move_to_end(key)
         while len(_dt_asset_cache) > DT_ASSET_CACHE_MAX:
             _dt_asset_cache.popitem(last=False)
@@ -3668,24 +3677,33 @@ def _dt_asset_etag(raw: bytes) -> str:
     return '"' + hashlib.sha256(raw).hexdigest()[:24] + '"'
 
 
-# 预热清单：入口 HTML + 入口 JS + 高频大模块（覆盖 Elements/Console/Network 首屏）。
-# 其余模块在浏览器实际请求时按同样路径回源并缓存，属按需补充。
-DT_PRECORE = (
-    "inspector.html",
-    "entrypoints/inspector/inspector.js",
-    "entrypoints/devtools_app/devtools_app.js",
-    "panels/screencast/screencast-meta.js",
-    "application_tokens.css",
-    "design_system_tokens.css",
-    "shell.js",
-    "core/sdk/sdk.js",
-    "ui/legacy/legacy.js",
-    "panels/elements/elements.js",
-)
+def _dt_prepare(raw: bytes, ctype: str, rest: str, bare: bool) -> tuple:
+    """回源字节 → (final, gz, ctype, etag)。同步函数，只在工作线程调用。"""
+    final = raw
+    if raw and "html" in ctype.lower():
+        text = raw.decode("utf-8", "replace")
+        text = relax_devtools_csp(text)
+        if rest == "inspector.html":
+            text = inject_devtools_lang(text)
+        if not bare:
+            text = inject_devtools_tabbar(text)
+        final = text.encode("utf-8")
+    elif raw and (rest.endswith("/network.js") or rest == "network.js"):
+        text = raw.decode("utf-8", "replace")
+        injected = inject_devtools_python_menu(text)
+        if injected != text:
+            final = injected.encode("utf-8")
+    etag = _dt_asset_etag(final) if final else ""
+    gz = None
+    if final and len(final) >= DT_ASSET_GZIP_MIN and ctype.lower().startswith(
+        ("text/", "application/javascript", "application/json")
+    ):
+        gz = gzip.compress(final, compresslevel=6)
+    return (final, gz, ctype, etag)
 
 
-def _dt_fetch_one(ip: str, rest: str):
-    """回源拉一个 DevTools 静态资源，返回 (raw, ctype)；失败返回 None。"""
+def _dt_fetch(ip: str, rest: str):
+    """回源拉一个 DevTools 资源，返回 (raw, ctype)；失败返回 None。"""
     import urllib.request
 
     try:
@@ -3693,22 +3711,72 @@ def _dt_fetch_one(ip: str, rest: str):
         with urllib.request.urlopen(req, timeout=15) as resp:
             return resp.read(), resp.headers.get("Content-Type", "application/octet-stream")
     except Exception as e:
-        log.debug("DevTools 预热回源失败 %s: %s", rest, e)
+        log.debug("DevTools 回源失败 %s: %s", rest, e)
         return None
 
 
-def _dt_prewarm(port: int, cid: str, ip: str) -> None:
-    """后台预热：并发拉取核心模块进缓存，失败静默，不影响页面可用。"""
-    def one(rest):
-        got = _dt_fetch_one(ip, rest)
-        if got:
-            raw, ctype = got
-            _dt_asset_put(port, cid, rest, raw, ctype, _dt_asset_etag(raw))
+# 预热入口：从 inspector.js 出发 BFS 解析 ES module 的 import/export 相对路径，
+# 动态发现整棵依赖树（实测约 184 个模块，覆盖首屏全部面板）。旧版仅预热 10 个
+# 固定文件，其余靠浏览器请求时逐个回源，是首次打开慢的主因。
+DT_PRECORE = ("entrypoints/inspector/inspector.js", "inspector.html")
 
+
+def _dt_discover(port: int, cid: str, ip: str, bare: bool) -> int:
+    """BFS 发现并预热整棵模块依赖树，返回成功缓存的文件数。失败静默。
+
+    注意：seen 在主线程维护、one() 在工作线程只读，deps 合并回主线程后再入队，
+    避免并发改 set 导致竞态；同一批次内可能有重复引用，put 幂等覆盖即可。
+    """
+    seen = set()
+    queue = list(DT_PRECORE)
+    ok = 0
+
+    def one(rest: str):
+        got = _dt_fetch(ip, rest)
+        if not got:
+            return False, []
+        raw, ctype = got
+        variant = (bare,) if "html" in ctype.lower() else ()
+        _dt_asset_put(port, cid, rest, variant, _dt_prepare(raw, ctype, rest, bare))
+        deps = []
+        if rest.endswith(".js") or "javascript" in ctype.lower():
+            text = raw.decode("utf-8", "replace")
+            for m in _IMPORT_RE.finditer(text):
+                ref = m.group(1) or m.group(2)
+                if not ref or not ref.endswith((".js", ".css")):
+                    continue
+                dep = posixpath.normpath(
+                    posixpath.join(posixpath.dirname(rest), ref)
+                )
+                if not dep.startswith("..") and dep not in seen:
+                    deps.append(dep)
+        return True, deps
+
+    while queue and len(seen) < DT_PRECORE_MAX:
+        batch = []
+        for rest in queue:
+            if rest not in seen:
+                seen.add(rest)
+                batch.append(rest)
+        if not batch:
+            break
+        queue = []
+        try:
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                for fetched, deps in pool.map(one, batch):
+                    queue.extend(deps)
+                    ok += 1 if fetched else 0
+        except Exception as e:
+            log.debug("DevTools 预热批次跳过: %s", e)
+            break
+    return ok
+
+
+def _dt_prewarm(port: int, cid: str, ip: str) -> None:
+    """后台预热整棵依赖树：实例打开同屏页时触发，不阻塞页面返回。"""
     try:
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            list(pool.map(one, DT_PRECORE))
-        log.info("DevTools 静态资源预热完成: 端口=%s 文件数=%d", port, len(DT_PRECORE))
+        n = _dt_discover(port, cid, ip, bare=True)
+        log.info("DevTools 静态资源预热完成: 端口=%s 模块数=%d", port, n)
     except Exception as e:
         log.debug("DevTools 预热跳过: %s", e)
 
@@ -3728,19 +3796,39 @@ async def cdp_devtools_http(port: int, rest: str, request: Request):
     if not ip:
         raise HTTPException(status_code=502, detail="容器网络未就绪")
 
-    path = "/devtools/" + rest
-    if request.url.query:
-        path += "?" + request.url.query
+    from urllib.parse import parse_qs, urlsplit
 
-    # 缓存命中：静态资源内容与 query 无关（注入类改写每次现做），直接复用回源字节。
-    # ETag 基于注入前的原始字节，保证带不同 cdmp_bare/cdmp_lang 的 URL 也能正确区分。
+    qs = parse_qs(urlsplit(str(request.url)).query)
+    bare = (qs.get("cdmp_bare") or [""])[0] == "1"
     cid = item.get("container_id") or ""
-    cached = _dt_asset_get(port, cid, rest)
+    is_html = "html" in rest.lower()
+
+    # 直接贴 inspector.html?ws=... 打开时目标标签可能在后台冻结，需后端兜底激活。
+    # 这是副作用，必须每次执行（不能随 HTML 缓存跳过），因此在查缓存前做；失败静默。
+    if rest == "inspector.html":
+        try:
+            ws_val = (qs.get("ws") or [""])[0]
+            m = re.search(r"/devtools/page/([0-9A-Fa-f]{32})", ws_val)
+            if m and item.get("sid"):
+                await run_in_threadpool(
+                    cdp_http, item["sid"], "/json/activate/" + m.group(1)
+                )
+        except Exception:
+            pass
+
+    # 变体：HTML 的注入字节随 cdmp_bare 变化（cdmp_lang 由前端脚本读 URL，不改字节）；
+    # 静态资源注入固定，variant=()。预热已按 bare=True 填好同屏页所需 HTML。
+    variant = (bare,) if is_html else ()
+    cached = _dt_asset_get(port, cid, rest, variant)
+
     if cached is None:
+        # 未命中：回源 + 注入 + 预压缩全部在工作线程完成，不阻塞事件循环。
+        path = "/devtools/" + rest
+
         def do():
             import urllib.request
 
-            req = urllib.request.Request(f"http://{ip}:9222{path}", method=request.method)
+            req = urllib.request.Request(f"http://{ip}:9222{path}", method="GET")
             with urllib.request.urlopen(req, timeout=10) as resp:
                 return resp.read(), resp.headers.get("Content-Type", "application/octet-stream")
 
@@ -3748,70 +3836,31 @@ async def cdp_devtools_http(port: int, rest: str, request: Request):
             raw, ctype = await run_in_threadpool(do)
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"DevTools 资源请求失败: {e}")
-        # 只缓存成功返回的静态资源；HTML 存注入前 raw，query 相关改写下面现做。
-        if raw is not None:
-            _dt_asset_put(port, cid, rest, raw, ctype, _dt_asset_etag(raw))
-    else:
-        raw, ctype, _ = cached
-    # 上层缓存变量仅用于 ETag 计算，最终 ETag 以注入后字节为准。
-    raw_etag = _dt_asset_etag(raw) if raw else ""
+        entry = await run_in_threadpool(_dt_prepare, raw, ctype, rest, bare)
+        _dt_asset_put(port, cid, rest, variant, entry)
+        cached = entry
 
-    if "html" in ctype.lower() and raw:
-        # 直接贴 inspector.html?ws=... URL（不经过主应用）打开时，目标标签可能
-        # 处于后台冻结状态，页面显示「此标签页不活跃」、Network 面板抓不到请求。
-        # 主应用 openDev 已在前端 activate，但直链场景需后端兜底：解析 ws= 里
-        # 的 page/<tid> 并激活。仅在 inspector.html 主文档执行（子资源不带 ws），
-        # 激活失败静默忽略，不影响前端资源返回。
-        if rest == "inspector.html":
-            try:
-                from urllib.parse import parse_qs, urlsplit
-                ws_val = (parse_qs(urlsplit(str(request.url)).query).get("ws") or [""])[0]
-                m = re.search(r"/devtools/page/([0-9A-Fa-f]{32})", ws_val)
-                if m and item.get("sid"):
-                    await run_in_threadpool(
-                        cdp_http, item["sid"], "/json/activate/" + m.group(1)
-                    )
-            except Exception:
-                pass
-        text = raw.decode("utf-8", "replace")
-        text = relax_devtools_csp(text)
-        # 语言覆盖：按 URL 里的 cdmp_lang 覆盖 navigator.language，让 DevTools
-        # 前端启动时直接用目标语言（免进设置点 Reload；同屏页切换只重载右侧 iframe）。
-        if rest == "inspector.html":
-            text = inject_devtools_lang(text)
-        # 顶部注入标签栏：切换/新建/关闭标签，直链打开也能用（幂等）。
-        # cdmp_bare=1：同屏整合页 /devtools 内嵌时跳过，让它内部是纯净原生 DevTools
-        # （标签栏由整合页顶部统一提供，避免两层标签栏重复、更贴近按 F12 的原生外观）。
-        bare = (parse_qs(urlsplit(str(request.url)).query).get("cdmp_bare") or [""])[0] == "1"
-        if not bare:
-            text = inject_devtools_tabbar(text)
-        # HTML 每次按 query 现注入，注入后字节随 cdmp_bare/cdmp_lang 变化；
-        # 禁用浏览器缓存，避免不同 URL 参数的版本互相污染。
-        return Response(content=text, media_type="text/html; charset=utf-8",
+    final, gz, ctype, etag = cached
+
+    if is_html:
+        # HTML 保留 no-store：ws= 参数逐标签不同，且 activate 副作用需每次触达后端；
+        # 但字节来自内存缓存（零回源、零注入 CPU），7KB 传输可忽略。
+        return Response(content=final, media_type="text/html; charset=utf-8",
                         headers={"Cache-Control": "no-store"})
-    # 给 Network 面板注入中文「复制为 Python」菜单项；非 JS 或锚点缺失时原样返回。
-    # 注入依赖 —— 用注入后的字节算 ETag，保证缓存键与内容一致。
-    if raw and (rest.endswith("/network.js") or rest == "network.js"):
-        text = raw.decode("utf-8", "replace")
-        injected = inject_devtools_python_menu(text)
-        if injected != text:
-            raw = injected.encode("utf-8")
-            raw_etag = '"' + hashlib.sha256(raw).hexdigest()[:24] + '"'
 
-    # 协商缓存：ETag 基于注入后的最终字节，命中返回 304（无 body）。
-    if raw and request.headers.get("if-none-match") == raw_etag:
-        return Response(status_code=304, headers={"ETag": raw_etag,
-                        "Cache-Control": "public, max-age=86400, immutable"})
+    # 协商缓存：ETag 基于注入后的最终字节。
+    if etag and request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={
+            "ETag": etag, "Cache-Control": "public, max-age=86400, immutable"})
 
-    resp_headers = {"ETag": raw_etag, "Cache-Control": "public, max-age=86400, immutable",
+    resp_headers = {"ETag": etag, "Cache-Control": "public, max-age=86400, immutable",
                     "Vary": "Accept-Encoding"}
-    # gzip：JS/CSS 等大文本资源压缩后体积常见减半，显著降低传输时间。
     accept = request.headers.get("accept-encoding", "").lower()
-    if (raw and len(raw) >= DT_ASSET_GZIP_MIN and "gzip" in accept
-            and ctype.lower().startswith(("text/", "application/javascript", "application/json"))):
-        raw = gzip.compress(raw, compresslevel=6)
+    # 命中路径零 CPU：gz 是预热/首次回源时预压缩好的，这里只做字节选择。
+    body = gz if (gz and "gzip" in accept) else final
+    if gz and "gzip" in accept:
         resp_headers["Content-Encoding"] = "gzip"
-    return Response(content=raw, media_type=ctype, headers=resp_headers)
+    return Response(content=body, media_type=ctype, headers=resp_headers)
 
 
 @app.websocket("/{port:int}/devtools/{rest:path}")
