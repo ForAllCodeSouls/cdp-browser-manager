@@ -1,9 +1,12 @@
 import asyncio
+import gzip
+import hashlib
 import hmac
 import io
 import json
 import logging
 import os
+import posixpath
 import re
 import secrets
 import socket
@@ -11,7 +14,8 @@ import tarfile
 import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict
@@ -2368,7 +2372,18 @@ async def devtools_page(request: Request):
 
     这是套皮壳：内部仍是 CDP 原生 DevTools（inspector.html?ws=），左侧并排画面。
     页面本身免鉴权（同 /cast），实例数据 / CDP 命令 / 画面 WS 各自按 API_KEY 鉴权。
+    打开页面时后台预热该实例的 DevTools 静态资源，缩短右侧面板首屏等待。
     """
+    # 后台预热：从 query 的 sid 解析实例端口/容器，异步拉取核心模块进缓存。
+    # 不阻塞页面返回；无 sid / 实例未就绪 / 非本机实例时静默跳过。
+    sid = (request.query_params.get("sid") or "").strip()
+    item = INSTANCES.get(sid)
+    if item and item.get("status") == "running" and item.get("debug_port"):
+        port = int(item["debug_port"])
+        cid = item.get("container_id") or ""
+        ip = container_ip_by_id(cid) if cid else ""
+        if ip:
+            asyncio.create_task(run_in_threadpool(_dt_prewarm, port, cid, ip))
     return templates.TemplateResponse(request, "devtools.html", {})
 
 
@@ -3614,6 +3629,90 @@ def inject_devtools_tabbar(text: str) -> str:
     return text[: m.end()] + DEVTOOLS_TAB_SNIPPET + text[m.end() :]
 
 
+# ---------- DevTools 前端静态资源缓存 ----------
+# DevTools frontend 的资源内容由 Chrome 内核版本决定，同一实例生命周期内不变。
+# 首次加载需经 manager → 容器内网逐文件拉取（大模块 400~800KB，几十个），
+# 单文件 0.1~0.7s 累加成明显等待。这里做进程内 LRU 缓存 + gzip + ETag，
+# 并在打开同屏页时后台预热入口链，让二次打开与切标签几乎瞬时。
+DT_ASSET_CACHE_MAX = int(os.environ.get("DT_ASSET_CACHE_MAX", "512"))  # 缓存文件数
+DT_ASSET_GZIP_MIN = 512  # 小于此值不压缩
+_dt_asset_cache: "OrderedDict[tuple, tuple]" = OrderedDict()  # (port, cid, rest) -> (raw, ctype, etag)
+_dt_asset_lock = threading.Lock()
+
+
+def _dt_asset_key(port: int, cid: str, rest: str) -> tuple:
+    # 带容器 ID：实例重建后同端口不会命中旧内核版本的资源。
+    return (port, cid, rest)
+
+
+def _dt_asset_get(port: int, cid: str, rest: str):
+    key = _dt_asset_key(port, cid, rest)
+    with _dt_asset_lock:
+        val = _dt_asset_cache.get(key)
+        if val is None:
+            return None
+        _dt_asset_cache.move_to_end(key)
+        return val
+
+
+def _dt_asset_put(port: int, cid: str, rest: str, raw: bytes, ctype: str, etag: str) -> None:
+    key = _dt_asset_key(port, cid, rest)
+    with _dt_asset_lock:
+        _dt_asset_cache[key] = (raw, ctype, etag)
+        _dt_asset_cache.move_to_end(key)
+        while len(_dt_asset_cache) > DT_ASSET_CACHE_MAX:
+            _dt_asset_cache.popitem(last=False)
+
+
+def _dt_asset_etag(raw: bytes) -> str:
+    return '"' + hashlib.sha256(raw).hexdigest()[:24] + '"'
+
+
+# 预热清单：入口 HTML + 入口 JS + 高频大模块（覆盖 Elements/Console/Network 首屏）。
+# 其余模块在浏览器实际请求时按同样路径回源并缓存，属按需补充。
+DT_PRECORE = (
+    "inspector.html",
+    "entrypoints/inspector/inspector.js",
+    "entrypoints/devtools_app/devtools_app.js",
+    "panels/screencast/screencast-meta.js",
+    "application_tokens.css",
+    "design_system_tokens.css",
+    "shell.js",
+    "core/sdk/sdk.js",
+    "ui/legacy/legacy.js",
+    "panels/elements/elements.js",
+)
+
+
+def _dt_fetch_one(ip: str, rest: str):
+    """回源拉一个 DevTools 静态资源，返回 (raw, ctype)；失败返回 None。"""
+    import urllib.request
+
+    try:
+        req = urllib.request.Request(f"http://{ip}:9222/devtools/{rest}", method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.read(), resp.headers.get("Content-Type", "application/octet-stream")
+    except Exception as e:
+        log.debug("DevTools 预热回源失败 %s: %s", rest, e)
+        return None
+
+
+def _dt_prewarm(port: int, cid: str, ip: str) -> None:
+    """后台预热：并发拉取核心模块进缓存，失败静默，不影响页面可用。"""
+    def one(rest):
+        got = _dt_fetch_one(ip, rest)
+        if got:
+            raw, ctype = got
+            _dt_asset_put(port, cid, rest, raw, ctype, _dt_asset_etag(raw))
+
+    try:
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            list(pool.map(one, DT_PRECORE))
+        log.info("DevTools 静态资源预热完成: 端口=%s 文件数=%d", port, len(DT_PRECORE))
+    except Exception as e:
+        log.debug("DevTools 预热跳过: %s", e)
+
+
 @app.api_route("/{port:int}/devtools/{rest:path}", methods=["GET", "HEAD"])
 async def cdp_devtools_http(port: int, rest: str, request: Request):
     """DevTools frontend 静态资源同源代理：/<port>/devtools/inspector.html。
@@ -3633,17 +3732,29 @@ async def cdp_devtools_http(port: int, rest: str, request: Request):
     if request.url.query:
         path += "?" + request.url.query
 
-    def do():
-        import urllib.request
+    # 缓存命中：静态资源内容与 query 无关（注入类改写每次现做），直接复用回源字节。
+    # ETag 基于注入前的原始字节，保证带不同 cdmp_bare/cdmp_lang 的 URL 也能正确区分。
+    cid = item.get("container_id") or ""
+    cached = _dt_asset_get(port, cid, rest)
+    if cached is None:
+        def do():
+            import urllib.request
 
-        req = urllib.request.Request(f"http://{ip}:9222{path}", method=request.method)
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.read(), resp.headers.get("Content-Type", "application/octet-stream")
+            req = urllib.request.Request(f"http://{ip}:9222{path}", method=request.method)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.read(), resp.headers.get("Content-Type", "application/octet-stream")
 
-    try:
-        raw, ctype = await run_in_threadpool(do)
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"DevTools 资源请求失败: {e}")
+        try:
+            raw, ctype = await run_in_threadpool(do)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"DevTools 资源请求失败: {e}")
+        # 只缓存成功返回的静态资源；HTML 存注入前 raw，query 相关改写下面现做。
+        if raw is not None:
+            _dt_asset_put(port, cid, rest, raw, ctype, _dt_asset_etag(raw))
+    else:
+        raw, ctype, _ = cached
+    # 上层缓存变量仅用于 ETag 计算，最终 ETag 以注入后字节为准。
+    raw_etag = _dt_asset_etag(raw) if raw else ""
 
     if "html" in ctype.lower() and raw:
         # 直接贴 inspector.html?ws=... URL（不经过主应用）打开时，目标标签可能
@@ -3674,15 +3785,33 @@ async def cdp_devtools_http(port: int, rest: str, request: Request):
         bare = (parse_qs(urlsplit(str(request.url)).query).get("cdmp_bare") or [""])[0] == "1"
         if not bare:
             text = inject_devtools_tabbar(text)
-        # 让页面内相对路径资源与 WS 均走 manager 同源；URL 里的 ws= 由前端构造时给定。
-        return Response(content=text, media_type="text/html; charset=utf-8")
+        # HTML 每次按 query 现注入，注入后字节随 cdmp_bare/cdmp_lang 变化；
+        # 禁用浏览器缓存，避免不同 URL 参数的版本互相污染。
+        return Response(content=text, media_type="text/html; charset=utf-8",
+                        headers={"Cache-Control": "no-store"})
     # 给 Network 面板注入中文「复制为 Python」菜单项；非 JS 或锚点缺失时原样返回。
+    # 注入依赖 —— 用注入后的字节算 ETag，保证缓存键与内容一致。
     if raw and (rest.endswith("/network.js") or rest == "network.js"):
         text = raw.decode("utf-8", "replace")
         injected = inject_devtools_python_menu(text)
         if injected != text:
             raw = injected.encode("utf-8")
-    return Response(content=raw, media_type=ctype)
+            raw_etag = '"' + hashlib.sha256(raw).hexdigest()[:24] + '"'
+
+    # 协商缓存：ETag 基于注入后的最终字节，命中返回 304（无 body）。
+    if raw and request.headers.get("if-none-match") == raw_etag:
+        return Response(status_code=304, headers={"ETag": raw_etag,
+                        "Cache-Control": "public, max-age=86400, immutable"})
+
+    resp_headers = {"ETag": raw_etag, "Cache-Control": "public, max-age=86400, immutable",
+                    "Vary": "Accept-Encoding"}
+    # gzip：JS/CSS 等大文本资源压缩后体积常见减半，显著降低传输时间。
+    accept = request.headers.get("accept-encoding", "").lower()
+    if (raw and len(raw) >= DT_ASSET_GZIP_MIN and "gzip" in accept
+            and ctype.lower().startswith(("text/", "application/javascript", "application/json"))):
+        raw = gzip.compress(raw, compresslevel=6)
+        resp_headers["Content-Encoding"] = "gzip"
+    return Response(content=raw, media_type=ctype, headers=resp_headers)
 
 
 @app.websocket("/{port:int}/devtools/{rest:path}")
