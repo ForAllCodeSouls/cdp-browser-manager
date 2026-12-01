@@ -6,7 +6,7 @@ ENV BROWSER_MODE=headless
 
 # Chrome for Testing：与完整镜像同版本，只改这里即可单独升级无头内核。
 # 若两个内核要一起升级，请同步修改 Dockerfile.browser 的 CHROME_VERSION。
-ARG CHROME_VERSION=158.0.8127.88
+ARG CHROME_VERSION=158.0.8127.91
 
 # 精简策略与 Dockerfile.browser 一致（见该文件顶部注释）：
 # locales 只留中英、删 WidevineCdm、字体换文泉驿微米黑；
