@@ -11,6 +11,7 @@
 const fs = require("fs");
 const path = require("path");
 const { JSDOM, VirtualConsole } = require("jsdom");
+const { loadPanelScripts } = require("./test_support");
 
 const html = fs.readFileSync(path.join(__dirname, "app", "templates", "index.html"), "utf8");
 
@@ -43,6 +44,7 @@ function makeDom() {
     }
   });
   const w = dom.window;
+  loadPanelScripts(w);
   w.sessionStorage.setItem("tabs_sid1", JSON.stringify([{ id: "tid123", type: "page" }]));
   w.eval(`
     instances = { sid1: { sid:"sid1", status:"running", debug_port:9333, host:"local" } };

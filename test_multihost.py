@@ -15,6 +15,8 @@ import tempfile
 import threading
 import time
 import unittest
+
+from test_support import read_main_source, read_index_source
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -134,8 +136,7 @@ class AddressBarJsTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        with open(os.path.join(ROOT, "app", "templates", "index.html"), encoding="utf-8") as f:
-            cls.src = f.read()
+        cls.src = read_index_source()  # index.html + app/static/js/*.js 拼接视图
 
     def test_onmessage_handles_url(self):
         self.assertIn('msg.type === "url"', self.src)
@@ -159,8 +160,7 @@ class QualityToggleJsTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        with open(os.path.join(ROOT, "app", "templates", "index.html"), encoding="utf-8") as f:
-            cls.src = f.read()
+        cls.src = read_index_source()  # index.html + app/static/js/*.js 拼接视图
 
     def test_no_quality_dropdown_in_settings(self):
         # 设置弹窗里不应再有画质下拉（id=setQuality）。
@@ -351,8 +351,7 @@ class VncRefreshTests(unittest.TestCase):
         self.assertIn("vnc_refresh or get_global_vnc_refresh()", src)
 
     def test_js_global_dropdown_no_create_option(self):
-        with open(os.path.join(ROOT, "app", "templates", "index.html"), encoding="utf-8") as f:
-            src = f.read()
+        src = read_index_source()  # index.html + app/static/js/*.js 拼接视图
         self.assertIn('class="vnc-sel"', src)
         self.assertIn("onchange=\"setVncRefresh(this.value)\"", src)
         self.assertIn("async function setVncRefresh(key)", src)
@@ -415,8 +414,7 @@ class CaptureModeTests(unittest.TestCase):
     def setUp(self):
         with open(os.path.join(ROOT, "app", "main.py"), encoding="utf-8") as f:
             self.src = f.read()
-        with open(os.path.join(ROOT, "app", "templates", "index.html"), encoding="utf-8") as f:
-            self.js = f.read()
+        self.js = read_index_source()  # index.html + app/static/js/*.js 拼接视图
 
     def test_snap_interval_profiles(self):
         self.assertAlmostEqual(main.SNAP_INTERVALS["fast"], 0.2)
@@ -504,8 +502,7 @@ class MonitorPanelJsTests(unittest.TestCase):
     """监控主面板：独立视图 + 实例列表预览按钮 + 抓屏监控档。"""
 
     def setUp(self):
-        with open(os.path.join(ROOT, "app", "templates", "index.html"), encoding="utf-8") as f:
-            self.src = f.read()
+        self.src = read_index_source()  # index.html + app/static/js/*.js 拼接视图
 
     def test_view_and_toggle_button(self):
         self.assertIn('id="monitorView"', self.src)
@@ -592,8 +589,7 @@ class HostFilterJsTests(unittest.TestCase):
     """实例列表按主机筛选 + 远程面板跳转 + 令牌生成后立即刷新。"""
 
     def setUp(self):
-        with open(os.path.join(ROOT, "app", "templates", "index.html"), encoding="utf-8") as f:
-            self.src = f.read()
+        self.src = read_index_source()  # index.html + app/static/js/*.js 拼接视图
 
     def test_host_filter_ui_and_state(self):
         self.assertIn('id="hostFilter"', self.src)
@@ -1085,8 +1081,7 @@ class RemotePanelJsTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        with open(os.path.join(ROOT, "app", "templates", "index.html"), encoding="utf-8") as f:
-            cls.src = f.read()
+        cls.src = read_index_source()  # index.html + app/static/js/*.js 拼接视图
 
     def test_modal_and_toolbar_button_exist(self):
         self.assertIn('id="remoteMask"', self.src)
@@ -1129,8 +1124,7 @@ class PanelUiStateTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        with open(os.path.join(ROOT, "app", "templates", "index.html"), encoding="utf-8") as f:
-            cls.src = f.read()
+        cls.src = read_index_source()  # index.html + app/static/js/*.js 拼接视图
 
     def test_api_key_button_hidden_until_required(self):
         self.assertIn('id="btnKey"', self.src)
@@ -1232,14 +1226,12 @@ class PanelEcoAndShareTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        with open(os.path.join(ROOT, "app", "templates", "index.html"), encoding="utf-8") as f:
-            cls.src = f.read()
+        cls.src = read_index_source()  # index.html + app/static/js/*.js 拼接视图
         with open(os.path.join(ROOT, "app", "templates", "share.html"), encoding="utf-8") as f:
             cls.share_src = f.read()
         with open(os.path.join(ROOT, "app", "templates", "cast.html"), encoding="utf-8") as f:
             cls.cast_src = f.read()
-        with open(os.path.join(ROOT, "app", "main.py"), encoding="utf-8") as f:
-            cls.main_src = f.read()
+        cls.main_src = read_main_source()
 
     def test_remote_panel_refresh_button_removed_and_auto_poll(self):
         i = self.src.index('id="remoteMask"')
@@ -1775,7 +1767,7 @@ class WebConfirmAndRemoteUsageTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.src = Path(ROOT, "app", "templates", "index.html").read_text(encoding="utf-8")
+        cls.src = read_index_source()  # index.html + app/static/js/*.js 拼接视图
 
     def test_native_confirm_fully_replaced(self):
         s = self.src
@@ -1826,8 +1818,8 @@ class ProfileSafetyAndMigrationTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.src = Path(ROOT, "app", "templates", "index.html").read_text(encoding="utf-8")
-        cls.main_src = Path(ROOT, "app", "main.py").read_text(encoding="utf-8")
+        cls.src = read_index_source()  # index.html + app/static/js/*.js 拼接视图
+        cls.main_src = read_main_source()
 
     def test_create_rejects_reusing_busy_profile_backend(self):
         m = self.main_src
@@ -2015,9 +2007,9 @@ class ExtendedFeaturesTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.src = Path(ROOT, "app", "templates", "index.html").read_text(encoding="utf-8")
+        cls.src = read_index_source()  # index.html + app/static/js/*.js 拼接视图
         cls.share_src = Path(ROOT, "app", "templates", "share.html").read_text(encoding="utf-8")
-        cls.main_src = Path(ROOT, "app", "main.py").read_text(encoding="utf-8")
+        cls.main_src = read_main_source()
         cls.start_sh = Path(ROOT, "start.sh").read_text(encoding="utf-8")
 
     def test_cdp_command_whitelist_extended(self):
@@ -2033,7 +2025,7 @@ class ExtendedFeaturesTests(unittest.TestCase):
         self.assertIn("INSPECT_DOMAINS = {", m)
         for d in ("network", "console", "performance", "all"):
             self.assertIn('"' + d + '":', m)
-        self.assertIn('key_ok(websocket.query_params.get("key", ""))', m)
+        self.assertIn('query_key_ok(websocket.query_params)', m)
         # all 域：启用全功能 CDP 域并转发所有事件；负数 enable id 避免与前端命令 id 冲突。
         self.assertIn('if domain == "all":', m)
         self.assertIn('enable_id = [-1]', m)
@@ -2047,8 +2039,11 @@ class ExtendedFeaturesTests(unittest.TestCase):
         self.assertIn('"audit": DATA_DIR / "audit_log.json"', m)
         self.assertIn('"tags": DATA_DIR / "instance_tags.json"', m)
         self.assertIn("def audit(action: str", m)
-        self.assertIn('@app.get("/api/audit")', m)
-        self.assertIn('@app.get("/api/tags")', m)
+        # 路由已拆到 store_core.py，由 register(app) 注册；源码视图里两种形式都接受。
+        self.assertTrue('@app.get("/api/audit")' in m
+                        or 'add_api_route("/api/audit"' in m)
+        self.assertTrue('@app.get("/api/tags")' in m
+                        or 'add_api_route("/api/tags"' in m)
 
     def test_batch_monitor_schedule_apis(self):
         m = self.main_src

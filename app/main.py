@@ -23,7 +23,7 @@ from urllib.parse import quote, urlencode, urlsplit
 
 import docker
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 from starlette.concurrency import run_in_threadpool
 
@@ -87,7 +87,58 @@ def key_ok(supplied: str) -> bool:
     for tok in tokens:
         if hmac.compare_digest(supplied, tok):
             return True
-    return False
+    return ticket_ok(supplied)
+
+
+# ---------- 一次性短期票据（URL 不再携带长期密钥） ----------
+# 密钥拼在 WS / iframe 的 ?key= 查询串里会泄漏到浏览器历史、服务器访问日志和
+# Referer。改为：面板用密钥 POST /api/ticket 换一张短期票据（默认 60 秒、
+# TTL 内可重用以支持 WS 重连），URL 只带票据。票据在内存里，manager 重启即
+# 全部失效，泄漏窗口被压到 TTL 以内。key_ok 末尾接受有效票据，因此所有
+# HTTP 中间件与 WS 校验点零改动即可支持。
+UI_TICKET_TTL = int(os.environ.get("UI_TICKET_TTL", "60"))  # 秒
+UI_TICKET_MAX = 200  # 未过期票据数量上限，防御性兜底
+_TICKETS: "dict[str, float]" = {}  # ticket -> 过期时刻（time.monotonic）
+_TICKETS_LOCK = threading.Lock()
+
+
+def ticket_create() -> str:
+    """签发一张新票据，顺手清理过期与超量。"""
+    tok = secrets.token_urlsafe(24)
+    now = time.monotonic()
+    with _TICKETS_LOCK:
+        for k in [k for k, exp in _TICKETS.items() if exp <= now]:
+            _TICKETS.pop(k, None)
+        while len(_TICKETS) >= UI_TICKET_MAX:
+            _TICKETS.pop(next(iter(_TICKETS)))
+        _TICKETS[tok] = now + UI_TICKET_TTL
+    return tok
+
+
+def ticket_ok(supplied: str) -> bool:
+    """校验票据是否有效（TTL 内可重用，供 WS 断线重连）。"""
+    supplied = str(supplied or "")
+    if not supplied:
+        return False
+    now = time.monotonic()
+    with _TICKETS_LOCK:
+        exp = _TICKETS.get(supplied)
+        if exp is None:
+            return False
+        if exp <= now:
+            _TICKETS.pop(supplied, None)
+            return False
+        return True
+
+
+def query_key_ok(query_params) -> bool:
+    """HTTP 查询串 / WS 查询参数鉴权：key 与 ticket 都接受。
+
+    前端 URL 现在优先带短期票据（ticket=），只在换不到票据时回退 key；
+    所有 WS 与页面入口统一走这里，避免某条通道漏认票据。
+    """
+    supplied = query_params.get("ticket", "") or query_params.get("key", "")
+    return key_ok(supplied)
 
 
 # ---------- 多主机聚合（后端代理，浏览器只连本机） ----------
@@ -363,14 +414,94 @@ def auth_exempt(path: str, method: str) -> bool:
 app = FastAPI(title="CDP Browser Manager")
 
 
-@app.middleware("http")
-async def api_key_guard(request: Request, call_next):
-    path = request.url.path
-    if API_KEY and not auth_exempt(path, request.method):
-        supplied = request.headers.get("x-api-key") or request.query_params.get("key", "")
-        if not key_ok(supplied):
-            return JSONResponse(status_code=401, content={"detail": "API 密钥无效或缺失"})
-    return await call_next(request)
+class ApiKeyGuardMiddleware:
+    """API 密钥鉴权中间件（纯 ASGI）。
+
+    不用 @app.middleware("http") 的 BaseHTTPMiddleware 包装：那会把端点放到
+    独立 task 里执行，端点内 ContextVar.set()（如 AUDIT_DONE）无法传播回
+    外层中间件。纯 ASGI 与端点同处一个协程链，鉴权行为与拆分前完全一致。
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            if API_KEY and not auth_exempt(path, scope.get("method", "")):
+                from starlette.datastructures import Headers
+                from urllib.parse import parse_qsl
+                supplied = Headers(scope=scope).get("x-api-key", "")
+                if not supplied:
+                    qs = dict(parse_qsl(scope.get("query_string", b"").decode("latin-1")))
+                    supplied = qs.get("ticket", "") or qs.get("key", "")
+                if not key_ok(supplied):
+                    resp = JSONResponse(status_code=401,
+                                        content={"detail": "API 密钥无效或缺失"})
+                    await resp(scope, receive, send)
+                    return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(ApiKeyGuardMiddleware)
+
+
+@app.post("/api/ticket")
+async def api_ticket_create():
+    """用密钥换一张短期票据（鉴权由 ApiKeyGuardMiddleware 把关）。"""
+    return {"ticket": ticket_create(), "ttl": UI_TICKET_TTL}
+
+
+# 写操作统一审计：所有 POST/PUT/DELETE 由中间件自动落一条（http.<method> +
+# 路径 + 状态码），此前没有手动审计的 hosts / 令牌 / 分享 / 注入 / 定时任务 /
+# 实例启停 / 批量执行等约 30 个写路由由此一次覆盖。
+# - 处理器里已手动 audit() 过的请求由 AUDIT_DONE 标记去重（见 store_core.py），
+#   不产生"语义化 + http"两条重复记录。
+# - 高频同步类路由跳过：监控勾选 / 面板偏好是多面板互推（每次勾选 N×M 次写入）、
+#   票据是每页面打开都要换的一次性凭据、审计自身是读写通道，记进审计只有刷屏价值。
+AUDIT_SKIP_PATHS = ("/api/audit", "/api/monitor/sids", "/api/prefs", "/api/ticket")
+
+
+class AuditWriteMiddleware:
+    """纯 ASGI 中间件（不用 @app.middleware 的 BaseHTTPMiddleware 包装）。
+
+    BaseHTTPMiddleware 会把端点放到独立 task 里执行，端点内 ContextVar.set()
+    无法传播回中间件，AUDIT_DONE 去重会失效；纯 ASGI 与端点同处一个协程链，
+    标记可见，行为正确。
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] not in ("POST", "PUT", "DELETE"):
+            return await self.app(scope, receive, send)
+        path = scope.get("path", "")
+        if any(path == p or path.startswith(p + "/") for p in AUDIT_SKIP_PATHS):
+            return await self.app(scope, receive, send)
+        # /remote/<host>/... 代理写操作归属到对应远端主机，便于按主机追责。
+        parts = path.split("/", 3)
+        host = parts[2] if len(parts) > 3 and parts[1] == "remote" else "local"
+        status = {"code": 0}
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                status["code"] = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            # 审计绝不影响主操作；即使请求处理抛异常也留痕。
+            try:
+                if not AUDIT_DONE.get():
+                    audit(f"http.{scope['method'].lower()}", host=host,
+                          detail=f"{scope['method']} {path} -> {status['code'] or 'ERR'}")
+            except Exception as e:
+                log.warning("审计中间件写入失败: %s", e)
+
+
+app.add_middleware(AuditWriteMiddleware)
 
 
 # 用绝对路径定位模板，避免从别的目录启动 uvicorn 时找不到 templates。
@@ -1986,9 +2117,8 @@ def cdp_command(sid: str, target_id: str, method: str, params: dict) -> dict:
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
-    # 主页面内联了全部 JS（含原生 DevTools 的 ?ws= URL 构造）。浏览器若缓存
-    # 旧 HTML，升级后会继续用旧逻辑，典型症状是原生 DevTools 仍传完整 ws://
-    # 前缀而一开就断。强制 no-store，确保每次刷新都拿到当前版本。
+    # 主页面 JS/CSS 已拆到 /static/js/*.js 与 /static/panel.css（模板只剩壳），
+    # 但 HTML 本身仍强制 no-store：防止浏览器缓存旧 HTML 引用已改名的静态文件。
     return templates.TemplateResponse(
         request,
         "index.html",
@@ -1996,6 +2126,20 @@ async def index(request: Request):
         headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
                  "Pragma": "no-cache", "Expires": "0"},
     )
+
+
+# 拆分出的前端静态资源（panel.css + js/*.js）。no-cache + ETag：每次刷新向
+# 服务端校验，内容没变走 304，升级后绝不会用到旧版脚本（历史上有旧 HTML
+# 缓存导致 DevTools 断连的教训）。
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+@app.get("/static/{fname:path}")
+async def serve_static(fname: str):
+    f = (STATIC_DIR / fname).resolve()
+    if not str(f).startswith(str(STATIC_DIR.resolve())) or not f.is_file():
+        raise HTTPException(status_code=404, detail="静态资源不存在")
+    return FileResponse(f, headers={"Cache-Control": "no-cache, must-revalidate"})
 
 
 @app.get("/api/vnc-refresh")
@@ -2022,177 +2166,15 @@ async def api_set_vnc_refresh(request: Request):
     return JSONResponse(result)
 
 
-@app.get("/api/hosts")
-async def api_hosts(request: Request):
-    """主机列表（免鉴权，供面板在输入密钥前判断是否需要鉴权）。
-
-    未通过本机鉴权时不泄露远端主机信息，只返回 needs_key。
-    removable=True 表示是面板里添加的，可在界面删除；
-    环境变量 REMOTE_HOSTS 配置的主机需在服务端修改。
-    """
-    needs_key = bool(API_KEY) and not key_ok(
-        request.headers.get("x-api-key") or request.query_params.get("key", "")
-    )
-    with _STORE_LOCK:
-        ui_ids = {h["id"] for h in UI_REMOTE_HOSTS}
-    return {
-        "auth_required": bool(API_KEY),
-        "needs_key": needs_key,
-        "hosts": [] if needs_key else [
-            {"id": "local", "name": "本机", "base": "", "removable": False}
-        ] + [
-            {"id": h["id"], "name": h["name"], "base": h["base"],
-             "removable": h["id"] in ui_ids}
-            for h in REMOTE_HOSTS
-        ],
-    }
-
-
-def _derive_host_id(base: str) -> str:
-    """从地址推导一个不冲突的主机标识，如 b.example.com -> b-example-com。"""
-    host = (urlsplit(base).hostname or "").lower()
-    slug = re.sub(r"[^a-z0-9_-]+", "-", host).strip("-")[:24] or "host"
-    with _STORE_LOCK:
-        existing = {h["id"] for h in REMOTE_HOSTS} | {"local"}
-    hid, n = slug, 2
-    while hid in existing:
-        hid = f"{slug}-{n}"
-        n += 1
-    return hid
-
-
-def _probe_remote(base: str, key: str):
-    """添加前先试连远端 /api/list，验证地址可达且密钥正确。"""
-    probe = {"id": "probe", "name": "probe", "base": base, "key": key}
-    status, raw, _ = remote_request(probe, "/api/list", "GET", None, 10.0)
-    body = json.loads(raw.decode("utf-8", "replace"))
-    if status != 200 or not isinstance(body, dict) or "instances" not in body:
-        raise ValueError(f"远端返回异常（HTTP {status}）")
-
-
-@app.post("/api/hosts")
-async def api_hosts_add(request: Request):
-    """面板添加远程主机：粘贴对方面板「远程接入」生成的连接串（地址|令牌）。"""
-    try:
-        payload = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="请求体必须是 JSON")
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
-    link = str(payload.get("link") or "").strip()
-    if link:
-        # 连接串格式：地址|令牌（令牌可为空，对方未启用鉴权时允许）
-        if "|" not in link:
-            raise HTTPException(
-                status_code=400,
-                detail="连接串格式应为：地址|令牌，例如 https://b.example.com|令牌",
-            )
-        base, key = link.split("|", 1)
-        payload = {"base": base.strip(), "key": key.strip()}
-    base = str(payload.get("base") or "").strip().rstrip("/")
-    key = str(payload.get("key") or "").strip()
-    name = str(payload.get("name") or "").strip()
-    if not base.startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="地址必须以 http:// 或 https:// 开头")
-    try:
-        await run_in_threadpool(_probe_remote, base, key)
-    except Exception as e:
-        text = str(e)
-        if "401" in text or "Unauthorized" in text:
-            raise HTTPException(
-                status_code=400,
-                detail="远端开启了 API_KEY 鉴权，但连接串里的令牌无效",
-            )
-        raise HTTPException(
-            status_code=400, detail="无法连接远端面板，请确认地址与网络可达：" + text
-        )
-    hid = str(payload.get("id") or "").strip() or _derive_host_id(base)
-    try:
-        entry = valid_host_entry({
-            "id": hid, "name": name or (urlsplit(base).hostname or hid), "base": base, "key": key,
-        })
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    with _STORE_LOCK:
-        UI_REMOTE_HOSTS[:] = [h for h in UI_REMOTE_HOSTS if h["id"] != entry["id"]]
-        UI_REMOTE_HOSTS.append(entry)
-        saved = save_ui_hosts()
-        reload_hosts()
-    if not saved:
-        log.warning("远程主机 %s 已加入内存但未能写入 %s（检查 DATA_DIR 挂载）", entry["id"], UI_HOSTS_FILE)
-    log.info("面板添加远程主机 %s -> %s", entry["id"], entry["base"])
-    return {"ok": True, "host": {"id": entry["id"], "name": entry["name"], "base": entry["base"]}}
-
-
-@app.delete("/api/hosts/{host_id}")
-async def api_hosts_delete(host_id: str, request: Request):
-    """删除面板添加的远程主机（只移除接入关系，远端实例不受影响）。"""
-    with _STORE_LOCK:
-        before = len(UI_REMOTE_HOSTS)
-        UI_REMOTE_HOSTS[:] = [h for h in UI_REMOTE_HOSTS if h["id"] != host_id]
-        if len(UI_REMOTE_HOSTS) == before:
-            raise HTTPException(
-                status_code=400,
-                detail="该主机不是面板添加的（环境变量 REMOTE_HOSTS 配置的需在服务端修改）",
-            )
-        save_ui_hosts()
-        reload_hosts()
-    log.info("面板删除远程主机 %s", host_id)
-    return {"ok": True}
-
-
-@app.get("/api/link/token")
-async def api_link_tokens(request: Request):
-    """列出本机接入令牌（被控端）。已生成令牌的掩码摘要不回传完整值。"""
-    if API_KEY and not key_ok(
-        request.headers.get("x-api-key") or request.query_params.get("key", "")
-    ):
-        raise HTTPException(status_code=401, detail="API 密钥无效或缺失")
-    with _STORE_LOCK:
-        tokens = [
-            {"masked": t[:10] + "…" + t[-6:], "created": int((m or {}).get("created", 0)), "token": t}
-            for t, m in LINK_TOKENS.items()
-        ]
-    return {"auth_required": bool(API_KEY), "tokens": tokens}
-
-
-@app.post("/api/link/token")
-async def api_link_token_create(request: Request):
-    """生成本机接入令牌：给其他主机的面板粘贴连接串（本机地址|令牌）用。"""
-    if API_KEY and not key_ok(
-        request.headers.get("x-api-key") or request.query_params.get("key", "")
-    ):
-        raise HTTPException(status_code=401, detail="API 密钥无效或缺失")
-    token = secrets.token_hex(24)
-    with _STORE_LOCK:
-        LINK_TOKENS[token] = {"created": int(time.time())}
-        saved = save_link_tokens()
-    if not saved:
-        raise HTTPException(
-            status_code=500,
-            detail="令牌保存失败（数据目录不可写），请检查 DATA_DIR 挂载",
-        )
-    log.info("生成新的本机接入令牌（当前共 %d 个）", len(LINK_TOKENS))
-    return {"ok": True, "token": token, "created": int(time.time())}
-
-
-@app.delete("/api/link/token")
-async def api_link_token_revoke(request: Request, token: str = ""):
-    """吊销接入令牌：token 为空时吊销全部。吊销后旧连接串立即失效。"""
-    if API_KEY and not key_ok(
-        request.headers.get("x-api-key") or request.query_params.get("key", "")
-    ):
-        raise HTTPException(status_code=401, detail="API 密钥无效或缺失")
-    with _STORE_LOCK:
-        if token:
-            if token not in LINK_TOKENS:
-                raise HTTPException(status_code=404, detail="令牌不存在或已吊销")
-            del LINK_TOKENS[token]
-        else:
-            LINK_TOKENS.clear()
-        save_link_tokens()
-    log.info("吊销接入令牌%s（剩余 %d 个）", "全部" if not token else " " + token[:10] + "…", len(LINK_TOKENS))
-    return {"ok": True}
+# 多主机管理 API（主机清单 / 接入令牌）已拆到 app/hosts_core.py。
+# 底层工具仍留在 main 供多域共用；路由由 register 注册，依赖走 _m() 保证 patch 生效。
+try:
+    from hosts_core import *  # noqa: F401,F403
+    from hosts_core import register as _register_hosts_core, _derive_host_id, _probe_remote
+except ImportError:
+    from .hosts_core import *  # noqa: F401,F403
+    from .hosts_core import register as _register_hosts_core, _derive_host_id, _probe_remote
+_register_hosts_core(app)
 
 
 async def build_list_payload(request: Request) -> dict:
@@ -2234,74 +2216,320 @@ async def api_list(request: Request):
     return await build_list_payload(request)
 
 
-# ---------- 只读分享 API ----------
-def require_manager_key(request: Request):
-    if API_KEY and not key_ok(
-        request.headers.get("x-api-key") or request.query_params.get("key", "")
-    ):
-        raise HTTPException(status_code=401, detail="API 密钥无效或缺失")
+# 只读分享 API 已拆到 app/share_core.py；路由由 register 注册，
+# require_manager_key / share_payload 等共用符号由重导出保持 main 命名空间不变。
+try:
+    from share_core import *  # noqa: F401,F403
+    from share_core import register as _register_share_core
+except ImportError:
+    from .share_core import *  # noqa: F401,F403
+    from .share_core import register as _register_share_core
+_register_share_core(app)
 
 
-def share_payload(request: Request) -> dict:
+# ---------- 监控主面板预览勾选：跨主机双向同步 ----------
+# monitorSids 原本只存浏览器 localStorage，多主机下各端不一致。这里把它提升到
+# 服务端：一份持久化的 sid 清单 + 单调递增的 rev（逻辑时钟）。任一端勾选时把
+# 清单 POST 到本机及所有已连接远端；各端周期性 GET 所有主机，取 rev 最大者为准。
+# sid 是 uuid4、远端聚合不加前缀，因此一份清单即可跨主机标识，不需要 host 前缀。
+MONITOR_SIDS_FILE = DATA_DIR / "monitor_sids.json"
+# sids: 当前勾选清单；rev: 全局逻辑时钟；ops: 每个 sid 最后操作的 rev（并发合并用）。
+MONITOR_SIDS_STATE = {"sids": [], "rev": 0, "ops": {}}
+
+# ---------- 面板偏好跨主机同步 ----------
+# 主题 / 语言 / 主机筛选 / 分组折叠等 UI 偏好，原本只在各面板的 localStorage，
+# 多主机下割裂。提升到服务端一份 JSON，用独立 rev 做 last-write-wins；
+# 与 monitor sids 共用 /ws/state 广播通道与 5 秒 pull 兜底。
+UI_PREFS_FILE = DATA_DIR / "ui_prefs.json"
+UI_PREFS_STATE = {"prefs": {}, "rev": 0}
+
+
+def load_ui_prefs():
+    raw = _load_json(UI_PREFS_FILE, {})
+    if not isinstance(raw, dict):
+        return
+    prefs = raw.get("prefs")
+    UI_PREFS_STATE["prefs"] = {str(k): v for k, v in prefs.items()} if isinstance(prefs, dict) else {}
+    try:
+        UI_PREFS_STATE["rev"] = max(0, int(raw.get("rev") or 0))
+    except Exception:
+        UI_PREFS_STATE["rev"] = 0
+
+
+def save_ui_prefs() -> bool:
+    return _save_json(UI_PREFS_FILE, UI_PREFS_STATE)
+
+
+def ui_prefs_payload() -> dict:
     with _STORE_LOCK:
-        data = dict(SHARE_STATE)
-        data["sids"] = list(SHARE_STATE["sids"])
-    data["active"] = bool(data["token"]) and data["expires"] > time.time()
-    data["url"] = (
-        str(external_base(request)).rstrip("/") + "/share?token=" + data["token"]
-        if data["token"] else ""
-    )
-    return data
+        return {"prefs": dict(UI_PREFS_STATE["prefs"]), "rev": int(UI_PREFS_STATE["rev"])}
 
 
-@app.get("/api/share")
-async def api_share_get(request: Request):
+def load_monitor_sids():
+    raw = _load_json(MONITOR_SIDS_FILE, {})
+    if not isinstance(raw, dict):
+        return
+    try:
+        rev = int(raw.get("rev") or 0)
+    except Exception:
+        rev = 0
+    MONITOR_SIDS_STATE["rev"] = max(0, rev)
+    MONITOR_SIDS_STATE["sids"] = [str(x) for x in (raw.get("sids") or []) if x]
+    # 老数据没有 ops：把当前清单当作同一批写入，ops 全记为当前 rev，向后兼容。
+    ops = raw.get("ops")
+    if isinstance(ops, dict):
+        MONITOR_SIDS_STATE["ops"] = {str(k): int(v) for k, v in ops.items()
+                                     if isinstance(k, str) and isinstance(v, (int, float))}
+    else:
+        MONITOR_SIDS_STATE["ops"] = {s: int(rev) for s in MONITOR_SIDS_STATE["sids"]}
+
+
+def save_monitor_sids() -> bool:
+    return _save_json(MONITOR_SIDS_FILE, MONITOR_SIDS_STATE)
+
+
+def monitor_sids_payload() -> dict:
+    with _STORE_LOCK:
+        return {"sids": list(MONITOR_SIDS_STATE["sids"]), "rev": int(MONITOR_SIDS_STATE["rev"])}
+
+
+load_monitor_sids()
+load_ui_prefs()
+
+
+# ---------- 监控勾选实时广播 ----------
+# 面板打开时连一条 /ws/state；任一台 manager 的清单发生有效写入后，立即把新
+# 清单推给连在它自己身上的所有面板。多主机场景下，A 勾选会 push 到 B，B 的
+# manager 收到写入后广播给 B 面板，因此另一端不再需要等 5 秒轮询。
+# 5 秒 pull 保留作为 WS 断开/错过消息时的兜底。
+STATE_WS_CLIENTS = set()
+STATE_WS_LOCK = asyncio.Lock()
+# 心跳：服务端每 HEARTBEAT 秒发一次应用层 ping，前端回 pong。客户端静默断连
+# （网络切换/系统休眠）时 TCP 不会立刻报错，靠 receive 超时计数探测，连续
+# MISSED_MAX 次未收到任何消息才判定死亡并清理，避免误杀偶发延迟的链接。
+STATE_WS_HEARTBEAT_SEC = max(5, int(os.environ.get("STATE_WS_HEARTBEAT_SEC", "25")))
+STATE_WS_MISSED_MAX = max(2, int(os.environ.get("STATE_WS_MISSED_MAX", "3")))
+STATE_WS_PING = json.dumps({"type": "ping"}, ensure_ascii=False)
+
+
+def state_event_payload() -> dict:
+    # 同一条 WS 通道承载两类状态：监控勾选（细粒度 sid 合并）与 UI 偏好（整份 LWW）。
+    # 保留 type="monitor_sids" 与原有字段，老面板只消费 sids 不受影响；
+    # 新面板额外读 prefs/prefsRev。
+    payload = monitor_sids_payload()
+    payload["type"] = "monitor_sids"
+    prefs = ui_prefs_payload()
+    payload["prefs"] = prefs["prefs"]
+    payload["prefsRev"] = prefs["rev"]
+    return payload
+
+
+async def broadcast_state_event():
+    """向所有已连接的面板广播当前监控清单（逐个发送，失败者交由下一轮 pull 兜底）。"""
+    async with STATE_WS_LOCK:
+        clients = list(STATE_WS_CLIENTS)
+    if not clients:
+        return
+    payload = json.dumps(state_event_payload(), ensure_ascii=False)
+    dead = []
+    for ws in clients:
+        try:
+            await ws.send_text(payload)
+        except Exception:
+            dead.append(ws)
+    if dead:
+        async with STATE_WS_LOCK:
+            for ws in dead:
+                STATE_WS_CLIENTS.discard(ws)
+
+
+@app.websocket("/ws/state")
+async def ws_state(websocket: WebSocket):
+    """面板状态广播通道。WS 不走 HTTP 中间件，单独校验密钥。"""
+    if not query_key_ok(websocket.query_params):
+        await websocket.close(code=4401)
+        return
+    await websocket.accept()
+    async with STATE_WS_LOCK:
+        STATE_WS_CLIENTS.add(websocket)
+    try:
+        # 连上后立即补发一份当前状态，避免"连接建立到首次广播之间"的空窗。
+        await websocket.send_text(json.dumps(state_event_payload(), ensure_ascii=False))
+        missed = 0
+        while True:
+            try:
+                msg = await asyncio.wait_for(websocket.receive_text(),
+                                             timeout=STATE_WS_HEARTBEAT_SEC)
+                missed = 0  # 收到任何消息（含 pong）都说明链路存活
+                # 前端回 pong 时顺便携带最新本地 rev：服务端可据此补发状态，
+                # 覆盖"广播发出时断线、重连后状态已变"的空窗。
+                if msg:
+                    try:
+                        pong = json.loads(msg)
+                        if isinstance(pong, dict) and pong.get("type") == "pong":
+                            continue
+                    except Exception:
+                        pass
+            except asyncio.TimeoutError:
+                # 超时先发 ping 探活；连续多次无响应才判死，避免误杀慢网络。
+                missed += 1
+                if missed >= STATE_WS_MISSED_MAX:
+                    log.info("状态通道心跳超时，清理僵尸连接")
+                    break
+                try:
+                    await websocket.send_text(STATE_WS_PING)
+                except Exception:
+                    break
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        async with STATE_WS_LOCK:
+            STATE_WS_CLIENTS.discard(websocket)
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+
+
+@app.get("/api/prefs")
+async def api_ui_prefs_get(request: Request, rev: int = 0):
+    """面板偏好快照（主题/语言/主机筛选/分组折叠），供跨主机同步与断线恢复。
+
+    带 rev 时做增量查询：服务端 rev 未前进则只回 {"unchanged":true, rev}，
+    省去多主机轮询时反复传输整份偏好。
+    """
     require_manager_key(request)
-    return share_payload(request)
+    payload = ui_prefs_payload()
+    if rev > 0 and payload["rev"] <= rev:
+        return {"unchanged": True, "rev": payload["rev"]}
+    return payload
 
 
-@app.post("/api/share")
-async def api_share_update(request: Request):
-    """更新分享实例列表与有效期；已有链接地址不变，只续期。"""
+@app.post("/api/prefs")
+async def api_ui_prefs_set(request: Request):
+    """更新面板偏好（整份 LWW）。
+
+    rev 是逻辑时钟：仅当传入 rev >= 当前 rev 才接受写入并递增，避免多端互推时
+    旧偏好覆盖新偏好。偏好是整份字典（不像 monitor sids 需要按 sid 合并），
+    因为各字段由同一次用户操作批量产生，整份写入语义更清晰。
+    """
     require_manager_key(request)
     try:
         body = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="请求体不是合法 JSON")
-    sids = body.get("sids") or []
-    if not isinstance(sids, list):
-        raise HTTPException(status_code=400, detail="sids 必须是数组")
-    sids = [str(x) for x in sids if x][:100]
+    prefs = body.get("prefs")
+    if not isinstance(prefs, dict):
+        raise HTTPException(status_code=400, detail="prefs 必须是对象")
+    # 只保留白名单字段与可控大小，避免前端被诱导写入任意结构。
+    allowed = ("theme", "lang", "hostFilter", "groupsCollapsed")
+    clean = {}
+    for k in allowed:
+        if k in prefs:
+            v = prefs[k]
+            if k == "groupsCollapsed":
+                # 内层同样白名单，避免前端被诱导写入任意键。
+                clean[k] = {str(a): bool(b) for a, b in v.items()
+                            if a in ("temp", "persist", "profiles")} if isinstance(v, dict) else {}
+            else:
+                clean[k] = str(v)[:120]
     try:
-        ttl = int(body.get("ttl") or 86400)
+        incoming_rev = int(body.get("rev") or 0)
     except Exception:
-        ttl = 86400
-    if ttl not in SHARE_TTLS:
-        raise HTTPException(status_code=400, detail="有效期只能是 1 小时 / 6 小时 / 24 小时 / 7 天")
+        incoming_rev = 0
     with _STORE_LOCK:
-        SHARE_STATE["sids"] = sids
-        SHARE_STATE["ttl"] = ttl
-        SHARE_STATE["expires"] = int(time.time()) + ttl
-        if not SHARE_STATE["token"]:
-            SHARE_STATE["token"] = secrets.token_hex(24)
-        saved = save_share()
+        current = int(UI_PREFS_STATE["rev"])
+        if incoming_rev < current:
+            # 旧写入被拒，返回当前状态让调用方收敛时钟。
+            return ui_prefs_payload()
+        UI_PREFS_STATE["prefs"] = clean
+        UI_PREFS_STATE["rev"] = max(current, incoming_rev) + 1
+        saved = save_ui_prefs()
+        payload = ui_prefs_payload()
     if not saved:
-        raise HTTPException(status_code=500, detail="分享配置保存失败（数据目录不可写）")
-    log.info("更新分享配置：%d 个实例，有效期 %d 秒", len(sids), ttl)
-    return share_payload(request)
+        raise HTTPException(status_code=500, detail="面板偏好保存失败（数据目录不可写）")
+    await broadcast_state_event()
+    return payload
 
 
-@app.post("/api/share/renew")
-async def api_share_renew(request: Request):
-    """重置分享令牌：旧链接立即失效，生成新链接。"""
+@app.get("/api/monitor/sids")
+async def api_monitor_sids_get(request: Request, rev: int = 0):
     require_manager_key(request)
+    payload = monitor_sids_payload()
+    if rev > 0 and payload["rev"] <= rev:
+        # 增量查询：无变化只回标记，避免多主机 N×M 轮询反复传整份清单。
+        return {"unchanged": True, "rev": payload["rev"]}
+    return payload
+
+
+@app.post("/api/monitor/sids")
+async def api_monitor_sids_set(request: Request):
+    """更新监控预览勾选清单。
+
+    rev 是逻辑时钟：只有当传入 rev >= 当前 rev 才接受写入，并递增 rev。
+    这样多端互相 push 时，旧状态不会覆盖新状态（last-write-wins），
+    回复里带回最新 rev，调用方据此收敛本地时钟。
+    """
+    require_manager_key(request)
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="请求体不是合法 JSON")
+    try:
+        incoming_rev = int(body.get("rev") or 0)
+    except Exception:
+        incoming_rev = 0
+    # 细粒度操作：{op:"add"|"remove", sid:"...", rev:N}。按 sid 独立版本合并，
+    # 两人同时勾选不同 sid 时互不覆盖（旧版整清单 LWW 会丢掉先写的那个）。
+    op = body.get("op")
+    sid = str(body.get("sid") or "") if op in ("add", "remove") else ""
+    if op in ("add", "remove") and not sid:
+        raise HTTPException(status_code=400, detail="细粒度操作必须带 sid")
+    sids = None
+    if op not in ("add", "remove"):
+        sids = body.get("sids")
+        if not isinstance(sids, list):
+            raise HTTPException(status_code=400, detail="sids 必须是数组")
+        sids = [str(x) for x in sids if x][:1000]
     with _STORE_LOCK:
-        SHARE_STATE["token"] = secrets.token_hex(24)
-        SHARE_STATE["expires"] = int(time.time()) + SHARE_STATE["ttl"]
-        saved = save_share()
+        current = int(MONITOR_SIDS_STATE["rev"])
+        if incoming_rev < current:
+            # 全局时钟更旧：整清单写入直接拒绝。细粒度操作还要看 sid 级时钟，
+            # 因为另一台主机的全局时钟可能更高，但没操作过这个 sid。
+            if op not in ("add", "remove"):
+                return monitor_sids_payload()
+        ops = MONITOR_SIDS_STATE.setdefault("ops", {})
+        new_rev = max(current, incoming_rev) + 1
+        if op == "add" or op == "remove":
+            sid_rev = int(ops.get(sid) or 0)
+            # sid 级时钟更旧说明是迟到的操作，忽略，避免取消勾选被旧勾选复活。
+            if incoming_rev < sid_rev:
+                return monitor_sids_payload()
+            ops[sid] = new_rev
+            cur = list(MONITOR_SIDS_STATE["sids"])
+            if op == "add" and sid not in cur:
+                cur.append(sid)
+            elif op == "remove" and sid in cur:
+                cur.remove(sid)
+            MONITOR_SIDS_STATE["sids"] = cur
+        else:
+            # 整清单写入（首启种子/兼容旧客户端）：作为权威快照覆盖。
+            MONITOR_SIDS_STATE["sids"] = sids
+            for old_sid in list(ops.keys()):
+                if old_sid not in sids:
+                    ops[old_sid] = new_rev
+            for new_sid in sids:
+                ops.setdefault(new_sid, new_rev)
+        MONITOR_SIDS_STATE["rev"] = new_rev
+        saved = save_monitor_sids()
+        payload = monitor_sids_payload()
     if not saved:
-        raise HTTPException(status_code=500, detail="分享配置保存失败（数据目录不可写）")
-    return share_payload(request)
+        raise HTTPException(status_code=500, detail="监控勾选保存失败（数据目录不可写）")
+    # 真正写入后才广播；被 rev 拒绝的迟到写入直接返回当前状态，不惊动其它面板。
+    await broadcast_state_event()
+    return payload
 
 
 @app.get("/api/share/view")
@@ -2895,7 +3123,7 @@ async def ws_cast(websocket: WebSocket, sid: str, tid: str):
     # 本机的令牌，不能靠 share_allows 判定。它必须配合合法密钥才生效，
     # 否则任何人加个参数就能绕过 API_KEY 看画面。
     readonly_flag = str(websocket.query_params.get("readonly", "") or "") == "1"
-    key_valid = key_ok(websocket.query_params.get("key", ""))
+    key_valid = query_key_ok(websocket.query_params)
     if readonly_flag:
         if not key_valid:
             await websocket.close(code=4401)
@@ -3294,7 +3522,7 @@ async def remote_ws_proxy(websocket: WebSocket, host_id: str, rest: str):
 
     share_token = str(websocket.query_params.get("share", "") or "")
     is_share = share_active(share_token)
-    if not is_share and not key_ok(websocket.query_params.get("key", "")):
+    if not is_share and not query_key_ok(websocket.query_params):
         await websocket.close(code=4401)
         return
     host = get_remote(host_id)
@@ -3439,494 +3667,34 @@ async def cdp_json_proxy(port: int, rest: str, request: Request):
     return Response(content=raw, media_type="application/json; charset=utf-8")
 
 
-def relax_devtools_csp(text: str) -> str:
-    """移除 DevTools frontend 自带的 CSP meta，使其能连 manager 同源 WS。
-
-    Chrome 自带的 /devtools/inspector.html 内置 CSP 只放行 ws://127.0.0.1，
-    通过 manager 域名访问时其 WebSocket 会被拦截。该页面只是调试工具外壳，
-    不含敏感数据，WS 连接本身仍由 manager 的 key 校验；移除 CSP meta 即可
-    让浏览器按默认策略加载资源与建立连接。没有 CSP meta 时原样返回。
-    """
-    text = re.sub(
-        r"<meta\s+[^>]*http-equiv\s*=\s*[\"']Content-Security-Policy[\"'][^>]*>",
-        "",
-        text,
-        flags=re.I,
+# DevTools 注入逻辑已拆到 app/devtools_core.py（纯字符串处理，命名空间不变）
+try:
+    from devtools_core import *  # noqa: F401,F403
+    from devtools_core import (
+        _dt_event_cache, _dt_event_lock, _dt_event_key, _dt_event_put,
+        _dt_event_replay, _dt_event_clear, _dt_event_is_replayable,
+        _dt_body_cache, _dt_body_lock, _dt_body_put, _dt_body_get, _dt_body_clear,
+        _dt_asset_cache, _dt_asset_lock, _dt_asset_key, _dt_asset_get,
+        _dt_asset_put, _dt_asset_etag, _dt_prepare, _dt_fetch, _dt_discover,
+        _dt_prewarm, _IMPORT_RE,
     )
-    text = inject_devtools_ws_normalizer(text)
-    return text
-
-
-# Chrome 158+ 的 DevTools frontend 读取地址栏 ?ws= 时会自行补 ws:// / wss://
-# 前缀。若 manager 页面被浏览器缓存了旧 JS，仍会传完整的 ws://host:port/path，
-# frontend 拼成 ws://ws//host... 而 DNS 解析失败、窗口一开就断。这里在返回的
-# inspector.html 里注入一段最早执行的脚本：发现 ws= 带协议前缀就剥掉，并用
-# replaceState 修正地址栏（frontend 从 location.search 读取）。这是后端兜底，
-# 即使前端 JS 是旧缓存也能正确建连；已是新格式则原样返回。
-DEVTOOLS_WS_NORMALIZER = (
-    "<script>(function(){try{var u=new URL(location.href);"
-    "var w=u.searchParams.get('ws');"
-    "if(w&&/^wss?:\\/\\//i.test(w)){"
-    "u.searchParams.set('ws',w.replace(/^wss?:\\/\\//i,''));"
-    "history.replaceState(null,'',u.toString());}"
-    "}catch(e){}})();</script>"
-)
-
-
-def inject_devtools_ws_normalizer(text: str) -> str:
-    """在 inspector.html 的 <title> 后注入 ws= 参数规范化脚本（幂等）。
-
-    Chrome inspector.html 省略了 <head> 标签，故以 <title> 为锚点；该脚本是
-    普通同步脚本，早于随后 defer 的 module script 执行，能在 frontend 读取
-    location.search 前完成地址栏修正。
-    """
-    if not text or "__cdmpWsNorm" in text:
-        return text
-    m = re.search(r"</title\s*>", text, flags=re.I)
-    if not m:
-        return text
-    insert_at = m.end()
-    snippet = DEVTOOLS_WS_NORMALIZER.replace("<script>", "<script>/*__cdmpWsNorm*/", 1)
-    return text[:insert_at] + snippet + text[insert_at:]
-
-
-# DevTools 右键「复制为 Python」注入：原生 Network 面板只有 cURL / fetch /
-# PowerShell，没有 Python。DevTools frontend 是 ES module，UI/SDK 不挂全局，
-# 因此不能靠外部脚本 hook；改为在同源代理 network.js 时，用唯一源码锚点把
-# 两个中文菜单项插进右键菜单函数作用域内——这里 t 是 NetworkRequest，
-# Ne.InspectorFrontendHost 是 DevTools 自带的复制接口，均为该作用域现成变量。
-# 注入是一段自包含 IIFE，全程异常兜底；锚点随版本消失时静默跳过，原生不受影响。
-DEVTOOLS_PY_ANCHOR = "this.appendCopyAsPreloadItem(o,t)"
-
-DEVTOOLS_PY_SNIPPET = (
-    "this.appendCopyAsPreloadItem(o,t),"
-    "function(m,r){"
-    "function q(s){return JSON.stringify(String(s==null?'':s))}"
-    "function hs(){var d={},a=[];try{a=r.requestHeaders()||[]}catch(e){}"
-    "a.forEach(function(x){if(x&&x.name)d[x.name]=x.value});return d}"
-    "async function gen(k){var u='',me='GET',bo=null;"
-    "try{u=r.url()}catch(e){}try{me=r.requestMethod||'GET'}catch(e){}"
-    "try{bo=await r.requestFormData()}catch(e){}"
-    "if(!u||/^(data|blob):/.test(u))return;"
-    "var hj=JSON.stringify(hs(),null,2),L=['# \\u7531 DevTools \\u6293\\u5305\\u751f\\u6210'];"
-    "L.push(k==='r'?'import requests':'import httpx');L.push('');"
-    "L.push('url = '+q(u));L.push('headers = '+hj);if(bo)L.push('data = '+q(bo));L.push('');"
-    "if(k==='r'){L.push('resp = requests.request(');L.push('  '+q(me)+', url, headers=headers'+(bo?', data=data':''));L.push(')')}"
-    "else{L.push('with httpx.Client() as cl:');L.push('  resp = cl.request(');"
-    "L.push('    '+q(me)+', url, headers=headers'+(bo?', data=data':''));L.push('  )')}"
-    "L.push('print(resp.status_code)');L.push('print(resp.text)');"
-    "try{Ne.InspectorFrontendHost.InspectorFrontendHostInstance.copyText(L.join('\\n'))}catch(e){}}"
-    "m.defaultSection().appendItem('\\u590d\\u5236\\u4e3a Python (requests)',function(){gen('r')});"
-    "m.defaultSection().appendItem('\\u590d\\u5236\\u4e3a Python (httpx)',function(){gen('h')})"
-    "}(o,t)"
-)
-
-
-def inject_devtools_python_menu(text: str) -> str:
-    """把中文「复制为 Python」菜单注入压缩后的 network.js（幂等）。
-
-    仅当源码锚点恰好出现一次时替换，避免版本漂移造成误改；已注入过则原样返回。
-    """
-    if not text or "__cdmpyPython" in text:
-        return text
-    if text.count(DEVTOOLS_PY_ANCHOR) != 1:
-        return text
-    snippet = DEVTOOLS_PY_SNIPPET.replace("function(m,r){", "function __cdmpyPython(m,r){", 1)
-    return text.replace(DEVTOOLS_PY_ANCHOR, snippet, 1)
-
-
-# DevTools 窗口顶部标签栏：原生 DevTools 是启动时按 ?ws= 绑定单个目标的，
-# 切换调试目标只能重新导航窗口到新的 ws（Chrome 自身换目标也是新开窗口，
-# 这是前端固有限制）。这里在 inspector.html 里注入一条可折叠标签栏，列出
-# 实例的所有页面标签，支持切换/新建/关闭，解决"加载了页面但 DevTools 仍连
-# 着旧目标、Network 抓不到包"的问题。脚本从自身 URL 解析端口与远端前缀，
-# 因此用户直接贴 inspector.html?ws=... 链接打开时同样可用；鉴权读同源
-# localStorage 里的 API_KEY，语言跟随主应用的 cdpLang 并热更新。
-DEVTOOLS_TAB_SNIPPET = r"""<script id="__cdmpTabSrc">/*__cdmpTabbar*/
-(function(){
-if(window.__cdmpTabbarReady)return;window.__cdmpTabbarReady=1;
-try{
-var path=location.pathname;
-var pm=path.match(/(?:^|\/)(\d+)\/devtools\/inspector\.html/);
-if(!pm)return;
-var port=pm[1];
-var rm=path.match(/^\/remote\/([^/]+)\//);
-var prefix=rm?('/remote/'+rm[1]):'';
-function getk(n){try{return localStorage.getItem(n)||''}catch(e){return ''}}
-function wsv(){try{return new URL(location.href).searchParams.get('ws')||''}catch(e){return ''}}
-function cur(){var m=wsv().match(/\/devtools\/page\/([0-9a-fA-F]{32})/);return m?m[1]:''}
-var DICT={
- zh:{t:'标签页',newph:'输入网址，回车新建',c:'收起',e:'展开',x:'关闭标签',cf:'确定要关闭这个标签吗？',err:'操作失败：'},
- en:{t:'Tabs',newph:'Type URL, Enter to open',c:'Hide',e:'Show',x:'Close tab',cf:'Close this tab?',err:'Failed: '},
- ja:{t:'タブ',newph:'URL を入力して Enter',c:'閉じる',e:'表示',x:'タブを閉じる',cf:'このタブを閉じますか？',err:'失敗: '}
-};
-function lang(){var l=getk('cdpLang');return DICT[l]?l:'zh'}
-function T(k){return DICT[lang()][k]}
-async function call(u,o){o=o||{};var h={'X-API-Key':getk('cdpManagerApiKey')};if(o.body)h['Content-Type']='application/json';var r=await fetch(prefix+u,{method:o.method||'GET',headers:h,body:o.body});var j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.detail||('HTTP '+r.status));return j}
-function go(tid){var w=wsv(),nw=w.replace(/\/devtools\/page\/[0-9a-fA-F]{32}/,'/devtools/page/'+tid);if(nw===w)return;var u=new URL(location.href);u.searchParams.set('ws',nw);location.assign(u.toString())}
-var bar=document.createElement('div');bar.id='cdmpTabbar';
-bar.style.cssText='position:fixed;top:0;left:0;right:0;height:30px;z-index:2147483647;display:flex;align-items:center;gap:5px;padding:0 8px;box-sizing:border-box;background:#202124;color:#e8eaed;font:12px/1.4 -apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif;box-shadow:0 1px 4px rgba(0,0,0,.45);';
-var title=document.createElement('span');title.textContent=T('t');title.style.cssText='flex:none;opacity:.7;font-size:11px;';
-var list=document.createElement('span');list.id='cdmpTabList';list.style.cssText='flex:1;display:flex;align-items:center;gap:3px;overflow-x:auto;white-space:nowrap;scrollbar-width:none;';
-var inp=document.createElement('input');inp.type='text';inp.placeholder=T('newph');inp.style.cssText='display:none;flex:1;min-width:80px;max-width:240px;height:20px;border:1px solid #5f6368;border-radius:10px;background:#303134;color:#e8eaed;padding:0 8px;font:12px inherit;outline:none;';
-var plus=document.createElement('button');plus.textContent='+';plus.title=T('t');plus.style.cssText='flex:none;width:20px;height:20px;line-height:18px;border:1px solid #5f6368;border-radius:50%;background:#303134;color:#e8eaed;cursor:pointer;font-size:15px;padding:0;';
-var fold=document.createElement('button');fold.textContent=T('c');fold.style.cssText='flex:none;border:0;background:none;color:#9aa0a6;cursor:pointer;font-size:11px;padding:0 2px;';
-bar.appendChild(title);bar.appendChild(list);bar.appendChild(inp);bar.appendChild(plus);bar.appendChild(fold);
-var collapsed=false;
-function setCollapsed(v){collapsed=v;bar.style.height=collapsed?'7px':'30px';list.style.display=collapsed?'none':'flex';title.style.display=collapsed?'none':'';plus.style.display=collapsed?'none':'';inp.style.display='none';fold.textContent=collapsed?T('e'):T('c');}
-fold.onclick=function(){setCollapsed(!collapsed)};
-plus.onclick=function(){inp.style.display='';inp.focus()};
-inp.onkeydown=function(e){if(e.key==='Enter'){var v=inp.value.trim();inp.value='';inp.style.display='none';if(v)newTab(v)}else if(e.key==='Escape'){inp.value='';inp.style.display='none'}};
-async function newTab(url){try{var d=await call('/api/devtools/'+port+'/tabs',{method:'POST',body:JSON.stringify({url:url})});if(d.id)go(d.id);else refresh()}catch(e){alert(T('err')+e.message)}}
-async function closeTab(tid,c){if(!confirm(T('cf')))return;try{var d=await call('/api/devtools/'+port+'/tabs/'+tid,{method:'DELETE'});if(tid===c){var l=await call('/api/devtools/'+port+'/tabs');var a=(l.targets||[]).filter(function(x){return x.id&&x.id!==tid});if(a[0])go(a[0].id);else if(d&&d.tid)go(d.tid)}else refresh()}catch(e){alert(T('err')+e.message)}}
-function render(tabs,c){list.innerHTML='';tabs.forEach(function(t){var wrap=document.createElement('span');wrap.style.cssText='flex:none;display:inline-flex;align-items:center;border-radius:4px;overflow:hidden;'+(t.id===c?'background:#3c4043;':'background:#2b2c2f;');var b=document.createElement('button');b.textContent=String(t.title||t.url||'...').slice(0,20);b.title=t.url||'';b.style.cssText='border:0;background:none;color:'+(t.id===c?'#fff':'#c8cacc')+';cursor:pointer;font-size:11px;padding:3px 6px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';b.onclick=function(){if(t.id!==c)go(t.id)};var x=document.createElement('span');x.textContent='\u00d7';x.title=T('x');x.style.cssText='cursor:pointer;opacity:.6;padding:0 5px;font-size:13px;';x.onclick=function(ev){ev.stopPropagation();closeTab(t.id,c)};wrap.appendChild(b);wrap.appendChild(x);list.appendChild(wrap)});}
-var lastSig='';
-async function refresh(){try{var d=await call('/api/devtools/'+port+'/tabs');var tabs=(d.targets||[]).filter(function(t){return t.id&&t.type==='page'});var c=cur();var sig=lang()+'|'+c+'|'+tabs.map(function(t){return t.id+':'+t.title}).join(',');if(sig===lastSig)return;lastSig=sig;render(tabs,c)}catch(e){}}
-function mount(){if(!document.body){setTimeout(mount,60);return}if(!bar.isConnected)document.body.appendChild(bar);}
-if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',mount);else mount();
-setInterval(function(){mount();refresh()},2500);
-window.addEventListener('storage',function(e){if(e.key==='cdpLang'){lastSig='';title.textContent=T('t');inp.placeholder=T('newph');if(!collapsed)fold.textContent=T('c');refresh()}});
-refresh();
-}catch(e){console.warn('CDMP tabbar unavailable',e)}
-})();
-</script>"""
-
-
-# DevTools 界面语言热切换：DevTools 的 locale 只在 frontend 启动时确定一次
-# （devtools-frontend 源码 DevToolsLocale 注释：determined once during startup and
-# guaranteed to never change），默认取自 navigator.language。原生 Settings 里切
-# 语言必须 Reload DevTools 就是这个原因。我们在 inspector.html 主文档最前面注入
-# 这段脚本，按 URL 里的 cdmp_lang 覆盖 navigator.language / languages，于是下次
-# （重新）加载 DevTools 前端时就直接用目标语言，无需进 DevTools 设置里点 Reload。
-# 同屏页切换语言时只重载右侧 DevTools iframe，左侧抓屏/顶栏/主页面全不动。
-DEVTOOLS_LANG_SNIPPET = r"""<script id="__cdmpLang">/*__cdmpLang*/
-(function(){
-try{
-var lang=new URLSearchParams(location.search).get('cdmp_lang');
-if(!lang)return;
-var map={zh:'zh-CN',en:'en-US',ja:'ja',ko:'ko-KR',ru:'ru',de:'de-DE',fr:'fr-FR',es:'es-ES'};
-var lv=map[lang]||lang;
-Object.defineProperty(navigator,'language',{get:function(){return lv},configurable:true});
-Object.defineProperty(navigator,'languages',{get:function(){return [lv]},configurable:true});
-}catch(e){}
-})();
-</script>"""
-
-
-def inject_devtools_lang(text: str) -> str:
-    """在 inspector.html 的 <title> 后注入语言覆盖脚本（幂等）。"""
-    if not text or "__cdmpLang" in text:
-        return text
-    m = re.search(r"</title\s*>", text, flags=re.I)
-    if not m:
-        return text
-    return text[: m.end()] + DEVTOOLS_LANG_SNIPPET + text[m.end() :]
-
-
-# 标头（Headers）页长值横向滚动：Chrome 原生 DevTools 的 .header-value 用
-# word-break:break-all + white-space:pre-wrap，长 URL 会折成十几行。载荷页用
-# DataGrid 天生带横向滚动条，观感不一致。这里注入 CSS（!important 覆盖前端
-# 运行时内联的 <style>）把标头行改成 flex + nowrap，让超长值出横向滚动条。
-# 该样式由 network.js 在渲染时以内联 <style> 注入（无 !important、非 Shadow
-# DOM），故文档级 <style> + !important 即可稳定覆盖。不改写 DOM、不 hook 原生
-# 方法，纯样式覆盖，与已废弃的自研增强面板划清界限。
-DT_HEADER_SCROLL_ENABLED = os.environ.get("DT_HEADER_SCROLL", "1") != "0"
-DEVTOOLS_HEADER_SCROLL_CSS = (
-    ".tree-outline .row{display:flex!important;align-items:flex-start!important;"
-    "overflow-x:auto!important;overflow-y:hidden!important}"
-    ".tree-outline .header-name{flex:0 0 auto!important;white-space:nowrap!important}"
-    ".tree-outline .header-value{flex:1 1 auto!important;min-width:0!important;"
-    "white-space:nowrap!important;word-break:normal!important;overflow-wrap:normal!important}"
-)
-DEVTOOLS_HEADER_SCROLL_SNIPPET = (
-    '<style id="__cdmpHeaderScroll">/*__cdmpHeaderScroll*/'
-    + DEVTOOLS_HEADER_SCROLL_CSS
-    + "</style>"
-)
-
-
-def inject_devtools_headers_scroll(text: str) -> str:
-    """在 inspector.html 的 <title> 后注入标头横向滚动样式（幂等、可关闭）。"""
-    if not DT_HEADER_SCROLL_ENABLED or not text or "__cdmpHeaderScroll" in text:
-        return text
-    m = re.search(r"</title\s*>", text, flags=re.I)
-    if not m:
-        return text
-    return text[: m.end()] + DEVTOOLS_HEADER_SCROLL_SNIPPET + text[m.end() :]
-
-
-# ---------- CDP 事件回放缓存（DevTools 断线/切标签后恢复 Network/Console 数据）----------
-# 原生 DevTools 的数据存在前端内存中，WS 一断、iframe 一重载（切标签必然重载）
-# 数据即清空。这里在 cdp_devtools_ws 透传路径上「边收边缓存」可回放事件，新连接
-# 建立且前端发出 Network.enable 后补发，让前端按标准事件流程重建请求/日志列表。
-# 无法回放响应体（Chrome 可能已释放），但列表不再为空——核心诉求是「连上别空」。
-DT_EVENT_REPLAY_ENABLED = os.environ.get("DT_EVENT_REPLAY", "1") != "0"
-DT_EVENT_CACHE_MAX = int(os.environ.get("DT_EVENT_CACHE_MAX", "400"))  # 每目标事件数
-DT_WS_HEARTBEAT_ENABLED = os.environ.get("DT_WS_HEARTBEAT", "1") != "0"
-DT_WS_HEARTBEAT_INTERVAL = int(os.environ.get("DT_WS_HEARTBEAT_INTERVAL", "20"))  # 秒
-# 只缓存能重建列表的事件；体积大的（如 requestWillBeSentExtraInfo 含全部 header）
-# 按需保留，默认纳入以还原完整请求信息。
-DT_REPLAY_METHODS = frozenset({
-    "Network.requestWillBeSent",
-    "Network.responseReceived",
-    "Network.loadingFinished",
-    "Network.loadingFailed",
-    "Network.dataReceived",
-    "Network.requestWillBeSentExtraInfo",
-    "Network.responseReceivedExtraInfo",
-    "Runtime.consoleAPICalled",
-    "Runtime.exceptionThrown",
-    "Log.entryAdded",
-})
-_dt_event_cache: "dict[tuple, deque]" = {}
-_dt_event_lock = threading.Lock()
-
-
-def _dt_event_key(port: int, tid: str) -> tuple:
-    return (port, tid)
-
-
-def _dt_event_put(key: tuple, raw: str) -> None:
-    """缓存一条可回放的 CDP 事件帧（原始 JSON 文本）。"""
-    with _dt_event_lock:
-        d = _dt_event_cache.get(key)
-        if d is None:
-            d = deque(maxlen=DT_EVENT_CACHE_MAX)
-            _dt_event_cache[key] = d
-        d.append(raw)
-
-
-def _dt_event_replay(key: tuple) -> list:
-    """取出当前快照用于补发（不清空——同目标多次重连仍可恢复）。"""
-    with _dt_event_lock:
-        return list(_dt_event_cache.get(key) or ())
-
-
-def _dt_event_clear(key: tuple) -> None:
-    with _dt_event_lock:
-        _dt_event_cache.pop(key, None)
-
-
-def _dt_event_is_replayable(raw: str) -> bool:
-    """判断一帧是否为可回放事件（文本帧 + method 在白名单）。"""
-    try:
-        msg = json.loads(raw)
-    except Exception:
-        return False
-    return isinstance(msg, dict) and msg.get("method") in DT_REPLAY_METHODS
-
-
-# DevTools 前端 WS 状态上报：原生前端自己 new WebSocket 连 CDP，父页面（同屏壳）
-# 无从得知连接死活。这里在 inspector.html 里轻量包装 window.WebSocket（继承原生，
-# 保持 instanceof / 行为一致），把 open/close 通过 postMessage 报给父窗口。
-# 父窗口据此在「回前台且已断线」时自动重载右侧 iframe 重新建连，消除断线弹窗。
-DT_WS_WATCH_ENABLED = os.environ.get("DT_WS_WATCH", "1") != "0"
-DEVTOOLS_WS_WATCH_SNIPPET = r"""<script id="__cdmpWsWatch">/*__cdmpWsWatch*/
-(function(){
-try{
-if(parent===window)return;  // 只在 iframe 内上报，直链顶层无需
-var Base=window.WebSocket;
-var tracked=[];
-function report(state){try{parent.postMessage({__cdmpWs:state},'*')}catch(e){}}
-var Watched=function(url,protocols){
-  var ws=arguments.length>1?new Base(url,protocols):new Base(url);
-  try{
-    tracked.push(ws);
-    ws.addEventListener('open',function(){report('open')});
-    ws.addEventListener('close',function(){report('close')});
-  }catch(e){}
-  return ws;
-};
-Watched.prototype=Base.prototype;
-Watched.CONNECTING=Base.CONNECTING;Watched.OPEN=Base.OPEN;
-Watched.CLOSING=Base.CLOSING;Watched.CLOSED=Base.CLOSED;
-window.WebSocket=Watched;
-// 浏览器冻结标签页时不会发 close 事件，回前台时主动核验 readyState 补报。
-document.addEventListener('visibilitychange',function(){
-  if(document.visibilityState!=='visible')return;
-  for(var i=0;i<tracked.length;i++){
-    try{if(tracked[i].readyState===Base.CLOSED){report('close');break}}catch(e){}
-  }
-});
-}catch(e){}
-})();
-</script>"""
-
-
-def inject_devtools_ws_watch(text: str) -> str:
-    """在 inspector.html 的 <title> 后注入 WS 状态上报脚本（幂等、可关闭）。"""
-    if not DT_WS_WATCH_ENABLED or not text or "__cdmpWsWatch" in text:
-        return text
-    m = re.search(r"</title\s*>", text, flags=re.I)
-    if not m:
-        return text
-    return text[: m.end()] + DEVTOOLS_WS_WATCH_SNIPPET + text[m.end() :]
-
-
-def inject_devtools_tabbar(text: str) -> str:
-    """在 inspector.html 的 <title> 后注入顶部标签栏脚本（幂等）。"""
-    if not text or "__cdmpTabbar" in text:
-        return text
-    m = re.search(r"</title\s*>", text, flags=re.I)
-    if not m:
-        return text
-    return text[: m.end()] + DEVTOOLS_TAB_SNIPPET + text[m.end() :]
-
-
-# ---------- DevTools 前端静态资源缓存 ----------
-# DevTools frontend 的资源内容由 Chrome 内核版本决定，同一实例生命周期内不变。
-# 首次加载需经 manager → 容器内网逐文件拉取（大模块 400~800KB，几十个），
-# 单文件 0.1~0.7s 累加成明显等待。这里做进程内 LRU 缓存 + gzip + ETag，
-# 并在打开同屏页时后台预热入口链，让二次打开与切标签几乎瞬时。
-DT_ASSET_CACHE_MAX = int(os.environ.get("DT_ASSET_CACHE_MAX", "768"))  # 缓存文件数（首屏约 184）
-DT_ASSET_GZIP_MIN = 512  # 小于此值不压缩
-DT_PRECORE_MAX = 400  # 预热依赖图上限，防止异常入口无限展开
-# value = (final_bytes, gz_bytes | None, ctype, etag)
-#   final_bytes：已完成注入、可直接返回的字节（命中时零 CPU）
-#   gz_bytes：预压缩版本，命中且客户端接受 gzip 时直接返回（不在请求路径压缩）
-#   HTML 按 (bare,) 变体缓存：注入随 cdmp_bare 变化，cdmp_lang 由前端脚本读 URL，
-#   不影响注入字节；静态资源 variant=()。
-_dt_asset_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
-_dt_asset_lock = threading.Lock()
-_IMPORT_RE = re.compile(
-    r'(?:from|import)\s*["\']([^"\']+)["\']|import\s*\(\s*["\']([^"\']+)["\']\s*\)'
-)
-
-
-def _dt_asset_key(port: int, cid: str, rest: str, variant: tuple) -> tuple:
-    # 带容器 ID：实例重建后同端口不会命中旧内核版本的资源。
-    return (port, cid, rest, variant)
-
-
-def _dt_asset_get(port: int, cid: str, rest: str, variant: tuple):
-    key = _dt_asset_key(port, cid, rest, variant)
-    with _dt_asset_lock:
-        val = _dt_asset_cache.get(key)
-        if val is None:
-            return None
-        _dt_asset_cache.move_to_end(key)
-        return val
-
-
-def _dt_asset_put(port: int, cid: str, rest: str, variant: tuple, entry: tuple) -> None:
-    key = _dt_asset_key(port, cid, rest, variant)
-    with _dt_asset_lock:
-        _dt_asset_cache[key] = entry
-        _dt_asset_cache.move_to_end(key)
-        while len(_dt_asset_cache) > DT_ASSET_CACHE_MAX:
-            _dt_asset_cache.popitem(last=False)
-
-
-def _dt_asset_etag(raw: bytes) -> str:
-    return '"' + hashlib.sha256(raw).hexdigest()[:24] + '"'
-
-
-def _dt_prepare(raw: bytes, ctype: str, rest: str, bare: bool) -> tuple:
-    """回源字节 → (final, gz, ctype, etag)。同步函数，只在工作线程调用。"""
-    final = raw
-    if raw and "html" in ctype.lower():
-        text = raw.decode("utf-8", "replace")
-        text = relax_devtools_csp(text)
-        if rest == "inspector.html":
-            text = inject_devtools_lang(text)
-            text = inject_devtools_headers_scroll(text)
-            text = inject_devtools_ws_watch(text)
-        if not bare:
-            text = inject_devtools_tabbar(text)
-        final = text.encode("utf-8")
-    elif raw and (rest.endswith("/network.js") or rest == "network.js"):
-        text = raw.decode("utf-8", "replace")
-        injected = inject_devtools_python_menu(text)
-        if injected != text:
-            final = injected.encode("utf-8")
-    etag = _dt_asset_etag(final) if final else ""
-    gz = None
-    if final and len(final) >= DT_ASSET_GZIP_MIN and ctype.lower().startswith(
-        ("text/", "application/javascript", "application/json")
-    ):
-        gz = gzip.compress(final, compresslevel=6)
-    return (final, gz, ctype, etag)
-
-
-def _dt_fetch(ip: str, rest: str):
-    """回源拉一个 DevTools 资源，返回 (raw, ctype)；失败返回 None。"""
-    import urllib.request
-
-    try:
-        req = urllib.request.Request(f"http://{ip}:9222/devtools/{rest}", method="GET")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return resp.read(), resp.headers.get("Content-Type", "application/octet-stream")
-    except Exception as e:
-        log.debug("DevTools 回源失败 %s: %s", rest, e)
-        return None
-
-
-# 预热入口：从 inspector.js 出发 BFS 解析 ES module 的 import/export 相对路径，
-# 动态发现整棵依赖树（实测约 184 个模块，覆盖首屏全部面板）。旧版仅预热 10 个
-# 固定文件，其余靠浏览器请求时逐个回源，是首次打开慢的主因。
-DT_PRECORE = ("entrypoints/inspector/inspector.js", "inspector.html")
-
-
-def _dt_discover(port: int, cid: str, ip: str, bare: bool) -> int:
-    """BFS 发现并预热整棵模块依赖树，返回成功缓存的文件数。失败静默。
-
-    注意：seen 在主线程维护、one() 在工作线程只读，deps 合并回主线程后再入队，
-    避免并发改 set 导致竞态；同一批次内可能有重复引用，put 幂等覆盖即可。
-    """
-    seen = set()
-    queue = list(DT_PRECORE)
-    ok = 0
-
-    def one(rest: str):
-        got = _dt_fetch(ip, rest)
-        if not got:
-            return False, []
-        raw, ctype = got
-        variant = (bare,) if "html" in ctype.lower() else ()
-        _dt_asset_put(port, cid, rest, variant, _dt_prepare(raw, ctype, rest, bare))
-        deps = []
-        if rest.endswith(".js") or "javascript" in ctype.lower():
-            text = raw.decode("utf-8", "replace")
-            for m in _IMPORT_RE.finditer(text):
-                ref = m.group(1) or m.group(2)
-                if not ref or not ref.endswith((".js", ".css")):
-                    continue
-                dep = posixpath.normpath(
-                    posixpath.join(posixpath.dirname(rest), ref)
-                )
-                if not dep.startswith("..") and dep not in seen:
-                    deps.append(dep)
-        return True, deps
-
-    while queue and len(seen) < DT_PRECORE_MAX:
-        batch = []
-        for rest in queue:
-            if rest not in seen:
-                seen.add(rest)
-                batch.append(rest)
-        if not batch:
-            break
-        queue = []
-        try:
-            with ThreadPoolExecutor(max_workers=16) as pool:
-                for fetched, deps in pool.map(one, batch):
-                    queue.extend(deps)
-                    ok += 1 if fetched else 0
-        except Exception as e:
-            log.debug("DevTools 预热批次跳过: %s", e)
-            break
-    return ok
-
-
-def _dt_prewarm(port: int, cid: str, ip: str) -> None:
-    """后台预热整棵依赖树：实例打开同屏页时触发，不阻塞页面返回。"""
-    try:
-        n = _dt_discover(port, cid, ip, bare=True)
-        log.info("DevTools 静态资源预热完成: 端口=%s 模块数=%d", port, n)
-    except Exception as e:
-        log.debug("DevTools 预热跳过: %s", e)
-
-
+    import devtools_core as _dt_core
+except ImportError:  # 作为 app 包导入时（import app.main）
+    from .devtools_core import *  # noqa: F401,F403
+    from .devtools_core import (
+        _dt_event_cache, _dt_event_lock, _dt_event_key, _dt_event_put,
+        _dt_event_replay, _dt_event_clear, _dt_event_is_replayable,
+        _dt_body_cache, _dt_body_lock, _dt_body_put, _dt_body_get, _dt_body_clear,
+        _dt_asset_cache, _dt_asset_lock, _dt_asset_key, _dt_asset_get,
+        _dt_asset_put, _dt_asset_etag, _dt_prepare, _dt_fetch, _dt_discover,
+        _dt_prewarm, _IMPORT_RE,
+    )
+    from . import devtools_core as _dt_core
+_dt_core.log = log
+
+
+# 事件/body 缓存与 WS watch 注入已拆到 devtools_core.py
+# 静态资源缓存已拆到 devtools_core.py
 @app.api_route("/{port:int}/devtools/{rest:path}", methods=["GET", "HEAD"])
 async def cdp_devtools_http(port: int, rest: str, request: Request):
     """DevTools frontend 静态资源同源代理：/<port>/devtools/inspector.html。
@@ -4014,7 +3782,7 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
     """CDP WebSocket 通用透传：browser 级与 page 级都支持，供自动化客户端连接。"""
     import websocket as ws_client
 
-    if not key_ok(websocket.query_params.get("key", "")):
+    if not query_key_ok(websocket.query_params):
         await websocket.close(code=4401)
         return
 
@@ -4052,6 +3820,14 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
     replay_snapshot = _dt_event_replay(event_key) if event_key is not None else []
     replayed = [False]  # 本次连接是否已补发缓存，避免重复
     heartbeat_task = None
+    # getResponseBody 命令 id → requestId。pump 收到对应响应时缓存 body；
+    # 重连后前端再取同一 requestId 时由代理直接回填，绕过已释放的上游 body。
+    body_key = _dt_event_key(port, tid) if (DT_BODY_CACHE_ENABLED and tid) else None
+    pending_body_ids = {}   # cmd id -> requestId
+    pending_lock = threading.Lock()
+    # 补发事件后的一小段窗口内，前端会批量取历史请求 body；此时优先用缓存回填。
+    # 窗口外（正常浏览）仍走上游，保证拿到的是实时数据。
+    body_replay_until = [0.0]
 
     def pump():
         while not stop.is_set():
@@ -4069,6 +3845,17 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
             # 边收边缓存可回放事件（在转发给前端之前），供重连/切标签后恢复数据。
             if event_key is not None and isinstance(raw, str) and _dt_event_is_replayable(raw):
                 _dt_event_put(event_key, raw)
+            # 缓存 getResponseBody 的响应结果，供重连后回填。
+            if body_key is not None and isinstance(raw, str):
+                try:
+                    resp_msg = json.loads(raw)
+                    if isinstance(resp_msg, dict) and "id" in resp_msg and "result" in resp_msg:
+                        with pending_lock:
+                            req_id = pending_body_ids.pop(resp_msg["id"], None)
+                        if req_id:
+                            _dt_body_put(body_key, req_id, resp_msg["result"])
+                except Exception:
+                    pass
             try:
                 # CDP 几乎全是文本帧（JSON），但截图/二进制响应按协议可能以
                 # 二进制帧送达；按类型转发避免 send_text 收到 bytes 抛错断连。
@@ -4110,6 +3897,8 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
                     break
                 await websocket.send_text(raw)
             replayed[0] = True
+            # 开启短暂回填窗口：前端此刻会批量点开历史请求取 body。
+            body_replay_until[0] = time.monotonic() + 3.0
             audit("devtools.replay", "", detail=("tid=" + tid + " events=" + str(len(events))))
         except Exception:
             pass
@@ -4132,6 +3921,7 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
             if data is None:
                 continue
             # 前端发出 Network.enable 时触发一次缓存补发（重连/切标签后恢复数据）。
+            cmd = None
             if (event_key is not None and not replayed[0] and isinstance(data, str)):
                 try:
                     cmd = json.loads(data)
@@ -4139,6 +3929,33 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
                         asyncio.create_task(replay_cached())
                 except Exception:
                     pass
+            # getResponseBody 回填：仅补发窗口内、且缓存命中的历史请求直接由代理应答，
+            # 绕过 Chrome 已释放的 body；其余情况照常转发上游。
+            body_served = False
+            if (body_key is not None and isinstance(data, str) and cmd is None):
+                try:
+                    cmd = json.loads(data)
+                except Exception:
+                    cmd = None
+            if (body_key is not None and isinstance(cmd, dict)
+                    and cmd.get("method") == "Network.getResponseBody"
+                    and time.monotonic() < body_replay_until[0]):
+                req_id = str((cmd.get("params") or {}).get("requestId") or "")
+                cached = _dt_body_get(body_key, req_id)
+                if cached is not None:
+                    # 用与上游一致的 CDP 响应格式回给前端（原生 DevTools 直接解析）。
+                    await websocket.send_text(json.dumps({
+                        "id": cmd.get("id"), "result": cached
+                    }, ensure_ascii=False))
+                    body_served = True
+            if body_served:
+                continue
+            # 记录 getResponseBody 命令 id → requestId，供 pump 缓存实时响应。
+            if (body_key is not None and isinstance(cmd, dict)
+                    and cmd.get("method") == "Network.getResponseBody"
+                    and isinstance(cmd.get("id"), int)):
+                with pending_lock:
+                    pending_body_ids[cmd["id"]] = str((cmd.get("params") or {}).get("requestId") or "")
             # 与 noVNC/远端代理同理：二进制帧显式 BINARY opcode，文本帧走默认 TEXT。
             try:
                 if isinstance(data, (bytes, bytearray)):
@@ -4218,7 +4035,7 @@ async def novnc_ws_proxy(websocket: WebSocket, port: int):
     """noVNC websockify 二进制 WS 同源透传（RFB 协议帧，非文本）。"""
     import websocket as ws_client
 
-    if not key_ok(websocket.query_params.get("key", "")):
+    if not query_key_ok(websocket.query_params):
         await websocket.close(code=4401)
         return
 
@@ -4413,187 +4230,16 @@ async def delete_profile(name: str):
 
 
 # ===========================================================================
-# 扩展功能基础设施：通用持久化（审计日志 / 标签 / 脚本库 / 模板 / 定时任务 /
-# 录制脚本共用）。沿用 DATA_DIR 挂载，容器重建不丢；_STORE_LOCK 保证读写原子。
-# ===========================================================================
-STORE_FILES = {
-    "audit": DATA_DIR / "audit_log.json",
-    "tags": DATA_DIR / "instance_tags.json",
-    "snippets": DATA_DIR / "js_snippets.json",
-    "templates": DATA_DIR / "instance_templates.json",
-    "schedules": DATA_DIR / "schedules.json",
-    "recordings": DATA_DIR / "recordings.json",
-    # CDP 脚本注入：自定义脚本库（内置脚本在 scripts_builtin.py 里，不落盘）。
-    "inject_scripts": DATA_DIR / "inject_scripts.json",
-}
-
-# CDP 脚本注入的运行态：注入记录 + 自动跟随新标签守护。
-# 记录不是持久化数据：实例停止即失效，重启后 identifier 也已失效。
-INJECTIONS: Dict[str, list] = {}
-WATCHERS: Dict[str, dict] = {}
-
-
-def store_load(kind: str, default=None):
-    if kind not in STORE_FILES:
-        raise ValueError("未知存储类型: " + kind)
-    with _STORE_LOCK:
-        return _load_json(STORE_FILES[kind], default if default is not None else [])
-
-
-def store_save(kind: str, data) -> bool:
-    if kind not in STORE_FILES:
-        raise ValueError("未知存储类型: " + kind)
-    with _STORE_LOCK:
-        return _save_json(STORE_FILES[kind], data)
-
-
-def audit(action: str, sid: str = "", host: str = "local", detail: str = "") -> None:
-    """记一条语义化操作审计，写失败不影响主操作。最多保留 2000 条。"""
-    try:
-        rows = store_load("audit", [])
-        rows.append({
-            "ts": time.time(),
-            "action": action,
-            "sid": sid,
-            "host": host,
-            "detail": detail[:300],
-        })
-        store_save("audit", rows[-2000:])
-    except Exception as e:
-        log.warning("审计日志写入失败: %s", e)
-
-
-@app.get("/api/audit")
-async def api_audit_get(limit: int = 200):
-    rows = store_load("audit", [])
-    return {"rows": rows[-max(1, min(limit, 2000)):][::-1]}
-
-
-@app.delete("/api/audit")
-async def api_audit_clear():
-    store_save("audit", [])
-    return {"ok": True}
-
-
-# ---- 实例标签 / 备注：按 sid 存，跟随实例删除自动清理 ----
-@app.get("/api/tags")
-async def api_tags_get():
-    return {"tags": store_load("tags", {})}
-
-
-@app.post("/api/tags/{sid}")
-async def api_tags_set(sid: str, request: Request):
-    body = await request.json()
-    tags = store_load("tags", {})
-    entry = {
-        "label": str(body.get("label") or "")[:80],
-        "tags": [str(x)[:30] for x in (body.get("tags") or [])][:20],
-    }
-    tags[sid] = entry
-    store_save("tags", tags)
-    audit("tag.set", sid, detail=entry["label"])
-    return {"ok": True, "entry": entry}
-
-
-@app.delete("/api/tags/{sid}")
-async def api_tags_delete(sid: str):
-    tags = store_load("tags", {})
-    tags.pop(sid, None)
-    store_save("tags", tags)
-    return {"ok": True}
-
-
-# ---- 脚本片段库 ----
-@app.get("/api/snippets")
-async def api_snippets_get():
-    return {"snippets": store_load("snippets", [])}
-
-
-@app.post("/api/snippets")
-async def api_snippets_save(request: Request):
-    body = await request.json()
-    items = store_load("snippets", [])
-    item = {
-        "id": str(body.get("id") or uuid.uuid4().hex),
-        "name": str(body.get("name") or "未命名")[:60],
-        "code": str(body.get("code") or "")[:20000],
-    }
-    idx = next((i for i, x in enumerate(items) if x.get("id") == item["id"]), -1)
-    if idx >= 0:
-        items[idx] = item
-    else:
-        items.append(item)
-    store_save("snippets", items)
-    return {"ok": True, "item": item}
-
-
-@app.delete("/api/snippets/{sid}")
-async def api_snippets_delete(sid: str):
-    items = [x for x in store_load("snippets", []) if x.get("id") != sid]
-    store_save("snippets", items)
-    return {"ok": True}
-
-
-# ---- 实例配置模板 ----
-@app.get("/api/templates")
-async def api_templates_get():
-    return {"templates": store_load("templates", [])}
-
-
-@app.post("/api/templates")
-async def api_templates_save(request: Request):
-    body = await request.json()
-    items = store_load("templates", [])
-    item = {
-        "id": str(body.get("id") or uuid.uuid4().hex),
-        "name": str(body.get("name") or "未命名模板")[:60],
-        "config": body.get("config") or {},
-    }
-    idx = next((i for i, x in enumerate(items) if x.get("id") == item["id"]), -1)
-    if idx >= 0:
-        items[idx] = item
-    else:
-        items.append(item)
-    store_save("templates", items)
-    return {"ok": True, "item": item}
-
-
-@app.delete("/api/templates/{tid}")
-async def api_templates_delete(tid: str):
-    items = [x for x in store_load("templates", []) if x.get("id") != tid]
-    store_save("templates", items)
-    return {"ok": True}
-
-
-# ---- 录制脚本（前端事件序列，后端只存取） ----
-@app.get("/api/recordings")
-async def api_recordings_get():
-    return {"recordings": store_load("recordings", [])}
-
-
-@app.post("/api/recordings")
-async def api_recordings_save(request: Request):
-    body = await request.json()
-    items = store_load("recordings", [])
-    item = {
-        "id": str(body.get("id") or uuid.uuid4().hex),
-        "name": str(body.get("name") or "未命名录制")[:60],
-        "events": body.get("events") or [],
-    }
-    idx = next((i for i, x in enumerate(items) if x.get("id") == item["id"]), -1)
-    if idx >= 0:
-        items[idx] = item
-    else:
-        items.append(item)
-    store_save("recordings", items)
-    return {"ok": True, "item": item}
-
-
-@app.delete("/api/recordings/{rid}")
-async def api_recordings_delete(rid: str):
-    items = [x for x in store_load("recordings", []) if x.get("id") != rid]
-    store_save("recordings", items)
-    return {"ok": True}
+# 通用持久化（审计 / 标签 / 片段 / 模板 / 录制）已拆到 app/store_core.py。
+# 该模块在 import 时把路由注册到 app，符号由下方 `from store_core import *` 重导出，
+# 对 main 的依赖走 _m() 运行时访问，保证测试对 main.X 的 patch 生效。
+try:
+    from store_core import *  # noqa: F401,F403
+    from store_core import register as _register_store_core
+except ImportError:  # 作为 app 包导入时（import app.main）
+    from .store_core import *  # noqa: F401,F403
+    from .store_core import register as _register_store_core
+_register_store_core(app)
 
 
 
@@ -4622,7 +4268,7 @@ INSPECT_DOMAINS = {
 async def ws_inspect(websocket: WebSocket, sid: str, tid: str):
     import websocket as ws_client
 
-    if not key_ok(websocket.query_params.get("key", "")):
+    if not query_key_ok(websocket.query_params):
         await websocket.close(code=4401)
         return
     if not valid_target_id(tid):
@@ -4806,483 +4452,24 @@ async def api_metrics():
     return {"metrics": out}
 
 
-# ---- 定时任务：轻量调度器，持久化到 schedules.json ----
-SCHEDULE_JOBS = {}
-SCHEDULE_LOCK = threading.Lock()
-
-
-def schedule_run(job: dict) -> None:
-    """执行一条定时任务：创建/停止实例，或 Runtime.evaluate。"""
-    action = job.get("action")
-    try:
-        if action == "stop":
-            req = urllib.request.Request(
-                "http://127.0.0.1:8000/instance/" + quote(job.get("sid", ""), safe="") + "/stop",
-                method="POST",
-            )
-            if API_KEY:
-                req.add_header("X-API-Key", API_KEY)
-            urllib.request.urlopen(req, timeout=10).read()
-        elif action == "eval":
-            targets = job.get("targets") or []
-            for t in targets[:50]:
-                cdp_command(t.get("sid", ""), t.get("tid", ""), "Runtime.evaluate",
-                            {"expression": job.get("expression", ""), "returnByValue": True})
-        audit("schedule.run", detail=job.get("name", ""))
-    except Exception as e:
-        log.warning("定时任务 %s 执行失败: %s", job.get("name"), e)
-
-
-def schedule_tick() -> None:
-    now = time.time()
-    with SCHEDULE_LOCK:
-        jobs = store_load("schedules", [])
-    for job in jobs:
-        if not job.get("enabled") or job.get("next_run", 0) > now:
-            continue
-        threading.Thread(target=schedule_run, args=(job,), daemon=True).start()
-        with SCHEDULE_LOCK:
-            current = store_load("schedules", [])
-            for j in current:
-                if j.get("id") == job.get("id"):
-                    interval = max(60, int(job.get("interval_sec") or 3600))
-                    j["next_run"] = now + interval
-                    j["last_run"] = now
-            store_save("schedules", current)
-
-
-def schedule_loop() -> None:
-    while True:
-        try:
-            schedule_tick()
-        except Exception as e:
-            log.warning("定时任务轮询异常: %s", e)
-        time.sleep(5)
-
-
-threading.Thread(target=schedule_loop, name="schedule-loop", daemon=True).start()
-
-
-@app.get("/api/schedules")
-async def api_schedules_get():
-    return {"schedules": store_load("schedules", [])}
-
-
-@app.post("/api/schedules")
-async def api_schedules_save(request: Request):
-    body = await request.json()
-    items = store_load("schedules", [])
-    item = {
-        "id": str(body.get("id") or uuid.uuid4().hex),
-        "name": str(body.get("name") or "未命名任务")[:60],
-        "action": body.get("action") if body.get("action") in ("stop", "eval") else "eval",
-        "enabled": bool(body.get("enabled", True)),
-        "interval_sec": max(60, int(body.get("interval_sec") or 3600)),
-        "sid": str(body.get("sid") or ""),
-        "targets": body.get("targets") or [],
-        "expression": str(body.get("expression") or "")[:10000],
-        "next_run": time.time() + max(60, int(body.get("interval_sec") or 3600)),
-        "last_run": 0,
-    }
-    idx = next((i for i, x in enumerate(items) if x.get("id") == item["id"]), -1)
-    if idx >= 0:
-        item["next_run"] = items[idx].get("next_run", item["next_run"])
-        items[idx] = item
-    else:
-        items.append(item)
-    store_save("schedules", items)
-    return {"ok": True, "item": item}
-
-
-@app.delete("/api/schedules/{job_id}")
-async def api_schedules_delete(job_id: str):
-    items = [x for x in store_load("schedules", []) if x.get("id") != job_id]
-    store_save("schedules", items)
-    return {"ok": True}
+# 定时任务调度器已拆到 app/schedules_core.py；路由由 register 注册，
+# 后台 schedule_loop 线程由模块 import 时启动（行为与拆分前一致）。
+try:
+    from schedules_core import *  # noqa: F401,F403
+    from schedules_core import register as _register_schedules_core
+except ImportError:
+    from .schedules_core import *  # noqa: F401,F403
+    from .schedules_core import register as _register_schedules_core
+_register_schedules_core(app)
 
 
 # ===========================================================================
-# CDP 脚本注入：页面 JS 可见层的指纹伪装 / 反调试 / 环境模拟 / 实用片段。
-# 与 stealth.py 的 UA/Client Hints 覆盖互补：stealth 改的是浏览器身份层，
-# 这里改的是页面可读的 JS 对象层。网络层指纹（TLS/JA3、HTTP/2）不在范围内。
-# ===========================================================================
-def load_inject_scripts() -> dict:
-    data = store_load("inject_scripts", {})
-    return data if isinstance(data, dict) else {}
-
-
-def resolve_inject_script(script_id: str):
-    builtin = get_script(script_id)
-    if builtin:
-        return builtin
-    return load_inject_scripts().get(script_id)
-
-
-def all_inject_scripts() -> list:
-    items = [{**s, "origin": "builtin"} for s in BUILTIN_SCRIPTS]
-    for sid_, s in load_inject_scripts().items():
-        items.append({**s, "id": sid_, "origin": "custom"})
-    return items
-
-
-def cdp_browser_ws_url(sid: str) -> str:
-    info = cdp_http(sid, "/json/version")
-    url = str(info.get("webSocketDebuggerUrl", ""))
-    if not url:
-        raise RuntimeError("未获取到 browser WebSocket 地址")
-    item = get_instance(sid)
-    ip = container_ip_by_id(item.get("container_id"))
-    if not ip:
-        raise RuntimeError("容器网络未就绪")
-    parsed = urlsplit(url)
-    return f"ws://{ip}:{parsed.port or 9222}{parsed.path}"
-
-
-def cdp_ws_call(url: str, method: str, params: dict = None,
-                session_id: str = None, timeout: int = 6) -> dict:
-    import websocket as ws_client
-
-    ws = ws_client.create_connection(url, timeout=timeout, suppress_origin=True)
-    try:
-        call_id = 1
-        msg = {"id": call_id, "method": method, "params": params or {}}
-        if session_id:
-            msg["sessionId"] = session_id
-        ws.send(json.dumps(msg))
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            try:
-                data = json.loads(ws.recv())
-            except Exception:
-                break
-            if data.get("id") == call_id:
-                if "error" in data:
-                    raise RuntimeError(str(data["error"]))
-                return data.get("result", {})
-        raise RuntimeError("CDP 命令响应超时")
-    finally:
-        try:
-            ws.close()
-        except Exception:
-            pass
-
-
-def apply_inject_script(sid: str, tid: str, script: dict, mode: str) -> dict:
-    if script.get("kind") == "cdp":
-        result = cdp_command(sid, tid, script["method"], script.get("params") or {})
-        return {"identifier": "", "result": result, "mode": "cdp"}
-    source = script.get("code", "")
-    if not source.strip():
-        raise RuntimeError("脚本内容为空")
-    if mode == "new_document":
-        result = cdp_command(
-            sid, tid, "Page.addScriptToEvaluateOnNewDocument", {"source": source}
-        )
-        return {"identifier": result.get("identifier", ""), "result": result, "mode": mode}
-    result = cdp_command(
-        sid, tid, "Runtime.evaluate",
-        {"expression": source, "awaitPromise": False, "returnByValue": False},
-    )
-    if "exceptionDetails" in result:
-        raise RuntimeError("页面脚本执行异常: " + str(result["exceptionDetails"])[:200])
-    return {"identifier": "", "result": result, "mode": mode}
-
-
-def inject_watch_loop(sid: str, script_ids: list, stop_event: threading.Event):
-    """browser 级守护：新标签出现时自动 attach 并注入脚本。
-
-    注意 JS 脚本注册的是 addScriptToEvaluateOnNewDocument，只对后续导航生效；
-    守护开启时已加载的页面需要手动刷新或单独执行「立即注入」。CDP 命令类脚本
-    （如 Emulation.*）在 attach 后立即下发，无此限制。
-    """
-    import websocket as ws_client
-
-    while not stop_event.is_set():
-        ws = None
-        try:
-            url = cdp_browser_ws_url(sid)
-            ws = ws_client.create_connection(url, timeout=2, suppress_origin=True)
-            call_id = 0
-            pending = {}
-
-            def send(method, params=None, session_id=None, callback=None):
-                nonlocal call_id
-                call_id += 1
-                msg = {"id": call_id, "method": method, "params": params or {}}
-                if session_id:
-                    msg["sessionId"] = session_id
-                ws.send(json.dumps(msg))
-                pending[call_id] = callback
-                return call_id
-
-            def on_attach(result):
-                session = (result or {}).get("sessionId")
-                if not session:
-                    return
-                for script_id in script_ids:
-                    script = resolve_inject_script(script_id)
-                    if not script:
-                        continue
-                    try:
-                        if script.get("kind") == "cdp":
-                            send(script["method"], script.get("params") or {}, session_id=session)
-                        else:
-                            send("Page.addScriptToEvaluateOnNewDocument",
-                                 {"source": script.get("code", "")}, session_id=session)
-                    except Exception as e:
-                        log.warning("守护注入 %s 失败: %s", script_id, e)
-
-            def attach(target_id):
-                send("Target.attachToTarget",
-                     {"targetId": target_id, "flatten": True}, callback=on_attach)
-
-            def on_targets(result):
-                for target in (result or {}).get("targetInfos", []):
-                    if target.get("type") == "page":
-                        attach(target["targetId"])
-
-            send("Target.setDiscoverTargets", {"discover": True})
-            send("Target.getTargets", callback=on_targets)
-
-            while not stop_event.is_set():
-                try:
-                    raw = ws.recv()
-                except ws_client.WebSocketTimeoutException:
-                    continue
-                except Exception:
-                    break
-                try:
-                    msg = json.loads(raw)
-                except Exception:
-                    continue
-                if msg.get("id") in pending:
-                    cb = pending.pop(msg["id"])
-                    if cb:
-                        try:
-                            cb(msg.get("result", {}))
-                        except Exception as e:
-                            log.warning("注入守护回调异常: %s", e)
-                elif msg.get("method") == "Target.targetCreated":
-                    target = msg.get("params", {}).get("targetInfo", {})
-                    if target.get("type") == "page":
-                        attach(target["targetId"])
-        except Exception as e:
-            log.debug("注入守护 %s 暂时失败: %s", sid[:8], e)
-        finally:
-            if ws is not None:
-                try:
-                    ws.close()
-                except Exception:
-                    pass
-        if not stop_event.is_set():
-            stop_event.wait(2)
-
-
-def start_inject_watcher(sid: str, script_ids: list) -> dict:
-    stop_inject_watcher(sid)
-    stop = threading.Event()
-    thread = threading.Thread(
-        target=inject_watch_loop, args=(sid, list(script_ids), stop),
-        name=f"inject-watch-{sid[:8]}", daemon=True,
-    )
-    WATCHERS[sid] = {"stop": stop, "thread": thread, "scripts": list(script_ids)}
-    thread.start()
-    return {"sid": sid, "scripts": list(script_ids), "running": True}
-
-
-def stop_inject_watcher(sid: str):
-    old = WATCHERS.pop(sid, None)
-    if old:
-        old["stop"].set()
-        try:
-            old["thread"].join(timeout=3)
-        except Exception:
-            pass
-
-
-@app.get("/api/scripts")
-async def api_inject_scripts_list(request: Request):
-    # 面板每次打开/切换主机都会拉脚本库，这里不写审计，避免无意义地膨胀审计日志。
-    return {"items": all_inject_scripts()}
-
-
-@app.post("/api/scripts")
-async def api_inject_scripts_save(request: Request):
-    try:
-        payload = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="无效的 JSON")
-    script_id = str(payload.get("id", "") or "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", script_id):
-        raise HTTPException(status_code=400, detail="脚本 ID 只能包含字母数字、下划线、点和连字符")
-    if script_id in BUILTIN_MAP:
-        raise HTTPException(status_code=400, detail="内置脚本不可覆盖")
-    name = str(payload.get("name", "") or "").strip()
-    code = str(payload.get("code", "") or "")
-    kind = str(payload.get("kind", "js") or "js")
-    if kind not in ("js", "cdp"):
-        raise HTTPException(status_code=400, detail="脚本类型只能是 js 或 cdp")
-    if not name:
-        raise HTTPException(status_code=400, detail="缺少脚本名称")
-    if kind == "js" and not code.strip():
-        raise HTTPException(status_code=400, detail="脚本内容为空")
-    item = {
-        "id": script_id, "name": name,
-        "category": str(payload.get("category", "自定义") or "自定义"),
-        "kind": kind,
-        "description": str(payload.get("description", "") or ""),
-    }
-    if kind == "js":
-        item["code"] = code
-    else:
-        method = str(payload.get("method", "") or "").strip()
-        if not method or "." not in method:
-            raise HTTPException(status_code=400, detail="CDP 命令格式不合法")
-        item["method"] = method
-        item["params"] = payload.get("params") or {}
-    data = load_inject_scripts()
-    data[script_id] = item
-    if not store_save("inject_scripts", data):
-        raise HTTPException(status_code=500, detail="脚本保存失败（检查 DATA_DIR 挂载）")
-    audit("scripts_save", detail=script_id)
-    return {"ok": True, "script": item}
-
-
-@app.delete("/api/scripts/{script_id}")
-async def api_inject_scripts_delete(script_id: str):
-    if script_id in BUILTIN_MAP:
-        raise HTTPException(status_code=400, detail="内置脚本不可删除")
-    data = load_inject_scripts()
-    if script_id not in data:
-        raise HTTPException(status_code=404, detail="脚本不存在")
-    del data[script_id]
-    store_save("inject_scripts", data)
-    audit("scripts_delete", detail=script_id)
-    return {"ok": True}
-
-
-@app.post("/api/instance/{sid}/inject")
-async def api_inject(sid: str, request: Request):
-    try:
-        payload = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="无效的 JSON")
-    script_id = str(payload.get("script_id", "") or "").strip()
-    code = str(payload.get("code", "") or "")
-    script = resolve_inject_script(script_id) if script_id else None
-    if script:
-        # 编辑框内容优先：允许改完直接注入，但不写回脚本库。
-        if script.get("kind") == "cdp":
-            if "params" in payload:
-                script = {**script, "params": payload["params"]}
-        elif code.strip():
-            script = {**script, "code": code}
-    elif code.strip():
-        script = {"id": "custom-inline", "name": "临时脚本", "kind": "js", "code": code}
-    elif payload.get("method") and payload.get("kind") == "cdp":
-        # 远程主机场景下脚本库可能不在目标 manager 上，前端会随请求带上完整定义。
-        script = {
-            "id": script_id or "custom-inline",
-            "name": str(payload.get("name") or "临时 CDP 命令"),
-            "kind": "cdp",
-            "method": str(payload["method"]),
-            "params": payload.get("params") or {},
-        }
-    if not script:
-        raise HTTPException(status_code=400, detail="未找到脚本，且未提供脚本内容")
-
-    mode = str(payload.get("mode", "new_document") or "new_document")
-    if mode not in ("new_document", "immediate"):
-        raise HTTPException(status_code=400, detail="注入模式不合法")
-
-    target_id = str(payload.get("target_id", "") or "").strip()
-    all_targets = bool(payload.get("all_targets", False)) or not target_id
-    if all_targets:
-        try:
-            targets = await run_in_threadpool(cdp_http, sid, "/json/list")
-        except Exception as e:
-            raise HTTPException(status_code=502, detail=str(e))
-        tids = [t.get("id", "") for t in (targets if isinstance(targets, list) else [])
-                if t.get("type") == "page" and valid_target_id(t.get("id", ""))]
-        if not tids:
-            raise HTTPException(status_code=404, detail="实例内没有可注入的页面标签")
-    else:
-        if not valid_target_id(target_id):
-            raise HTTPException(status_code=400, detail="非法的标签 ID")
-        tids = [target_id]
-
-    results = []
-    for tid in tids:
-        try:
-            info = await run_in_threadpool(apply_inject_script, sid, tid, script, mode)
-            rec = {
-                "id": uuid.uuid4().hex[:12], "tid": tid,
-                "script_id": script.get("id", ""), "name": script.get("name", ""),
-                "mode": info["mode"], "identifier": info.get("identifier", ""),
-                "ts": time.time(),
-            }
-            with LOCK:
-                INJECTIONS.setdefault(sid, []).append(rec)
-            results.append({"tid": tid, "ok": True, "injection_id": rec["id"]})
-        except Exception as e:
-            results.append({"tid": tid, "ok": False, "error": str(e)[:200]})
-    audit("scripts_inject", sid=sid,
-          detail=f"{script.get('id')} mode={mode} ok={sum(1 for r in results if r['ok'])}/{len(results)}")
-    return {"ok": all(r["ok"] for r in results), "results": results}
-
-
-@app.get("/api/instance/{sid}/injections")
-async def api_injections_list(sid: str):
-    with LOCK:
-        return {"items": list(INJECTIONS.get(sid, []))}
-
-
-@app.delete("/api/instance/{sid}/injections/{injection_id}")
-async def api_injections_delete(sid: str, injection_id: str):
-    with LOCK:
-        rec = next((r for r in INJECTIONS.get(sid, []) if r["id"] == injection_id), None)
-    if not rec:
-        raise HTTPException(status_code=404, detail="注入记录不存在")
-    if rec.get("identifier") and rec.get("tid"):
-        try:
-            await run_in_threadpool(
-                cdp_command, sid, rec["tid"],
-                "Page.removeScriptToEvaluateOnNewDocument",
-                {"identifier": rec["identifier"]},
-            )
-        except Exception as e:
-            raise HTTPException(status_code=502, detail="撤销注入失败: " + str(e)[:200])
-    with LOCK:
-        INJECTIONS[sid] = [r for r in INJECTIONS.get(sid, []) if r["id"] != injection_id]
-    audit("scripts_inject_undo", sid=sid, detail=injection_id)
-    return {"ok": True}
-
-
-@app.post("/api/instance/{sid}/watch")
-async def api_inject_watch_start(sid: str, request: Request):
-    try:
-        payload = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="无效的 JSON")
-    script_ids = payload.get("scripts") or []
-    if not isinstance(script_ids, list) or not script_ids:
-        raise HTTPException(status_code=400, detail="scripts 必须是非空数组")
-    for script_id in script_ids:
-        if not resolve_inject_script(str(script_id)):
-            raise HTTPException(status_code=404, detail="脚本不存在: " + str(script_id))
-    result = await run_in_threadpool(start_inject_watcher, sid, [str(x) for x in script_ids])
-    audit("scripts_watch_start", sid=sid, detail=",".join(result["scripts"]))
-    return result
-
-
-@app.get("/api/instance/{sid}/watch")
-async def api_inject_watch_status(sid: str):
-    watcher = WATCHERS.get(sid)
-    return {"running": bool(watcher), "scripts": watcher["scripts"] if watcher else []}
-
-
-@app.delete("/api/instance/{sid}/watch")
-async def api_inject_watch_stop(sid: str):
-    await run_in_threadpool(stop_inject_watcher, sid)
-    audit("scripts_watch_stop", sid=sid)
-    return {"ok": True}
+# CDP 脚本注入（指纹伪装 / 反调试 / 实用片段 / 注入记录 / 自动守护）
+# 已拆到 app/scripts_core.py。符号重导出保持命名空间不变；路由由 register 注册。
+try:
+    from scripts_core import *  # noqa: F401,F403
+    from scripts_core import register as _register_scripts_core
+except ImportError:  # 作为 app 包导入时
+    from .scripts_core import *  # noqa: F401,F403
+    from .scripts_core import register as _register_scripts_core
+_register_scripts_core(app)

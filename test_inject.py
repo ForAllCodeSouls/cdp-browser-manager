@@ -11,8 +11,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "app"))
 
-MAIN = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
-INDEX = (ROOT / "app" / "templates" / "index.html").read_text(encoding="utf-8")
+from test_support import read_main_source, read_index_source
+MAIN = read_main_source()
+INDEX = read_index_source()  # index.html + app/static/js/*.js 拼接视图
 README = (ROOT / "README.md").read_text(encoding="utf-8")
 
 

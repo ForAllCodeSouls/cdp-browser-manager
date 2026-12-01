@@ -16,6 +16,7 @@ import gzip
 import sys
 import tempfile
 import unittest
+from test_support import read_main_source
 from pathlib import Path
 from unittest import mock
 
@@ -32,71 +33,73 @@ class DevToolsCacheContractTests(unittest.TestCase):
                 mock.patch("threading.Thread.start", lambda self: None):
             import main as appmain
         cls.m = appmain
-        cls.src = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
+        import devtools_core
+        cls._core = devtools_core
+        cls.src = read_main_source()
 
     def setUp(self):
-        with self.m._dt_asset_lock:
-            self.m._dt_asset_cache.clear()
+        with self._core._dt_asset_lock:
+            self._core._dt_asset_cache.clear()
 
     # ---- 1. 缓存键：容器隔离 + 变体隔离 ----
     def test_cache_key_binds_container_id(self):
         self.assertNotEqual(
-            self.m._dt_asset_key(9223, "cid-A", "shell.js", ()),
-            self.m._dt_asset_key(9223, "cid-B", "shell.js", ()),
+            self._core._dt_asset_key(9223, "cid-A", "shell.js", ()),
+            self._core._dt_asset_key(9223, "cid-B", "shell.js", ()),
             "实例重建后同端口不同容器必须视为不同缓存，避免旧内核资源串味",
         )
 
     def test_cache_key_binds_variant(self):
         # HTML 的 cdmp_bare 0/1 注入字节不同，必须分键存储。
         self.assertNotEqual(
-            self.m._dt_asset_key(9223, "c", "inspector.html", (True,)),
-            self.m._dt_asset_key(9223, "c", "inspector.html", (False,)),
+            self._core._dt_asset_key(9223, "c", "inspector.html", (True,)),
+            self._core._dt_asset_key(9223, "c", "inspector.html", (False,)),
         )
 
     def test_cache_get_put(self):
-        self.assertIsNone(self.m._dt_asset_get(9223, "cid-A", "shell.js", ()))
+        self.assertIsNone(self._core._dt_asset_get(9223, "cid-A", "shell.js", ()))
         entry = (b"final", b"gz", "text/javascript", '"etag1"')
-        self.m._dt_asset_put(9223, "cid-A", "shell.js", (), entry)
-        self.assertEqual(self.m._dt_asset_get(9223, "cid-A", "shell.js", ()), entry)
+        self._core._dt_asset_put(9223, "cid-A", "shell.js", (), entry)
+        self.assertEqual(self._core._dt_asset_get(9223, "cid-A", "shell.js", ()), entry)
 
     def test_cache_lru_evicts_oldest(self):
-        old_max = self.m.DT_ASSET_CACHE_MAX
-        self.m.DT_ASSET_CACHE_MAX = 2
+        old_max = self._core.DT_ASSET_CACHE_MAX
+        self._core.DT_ASSET_CACHE_MAX = 2
         try:
-            self.m._dt_asset_put(9223, "c", "a.js", (), (b"a", None, "t", "e1"))
-            self.m._dt_asset_put(9223, "c", "b.js", (), (b"b", None, "t", "e2"))
-            self.m._dt_asset_get(9223, "c", "a.js", ())  # a 变最近使用
-            self.m._dt_asset_put(9223, "c", "c.js", (), (b"c", None, "t", "e3"))  # 淘汰 b
-            self.assertIsNone(self.m._dt_asset_get(9223, "c", "b.js", ()))
-            self.assertIsNotNone(self.m._dt_asset_get(9223, "c", "a.js", ()))
-            self.assertIsNotNone(self.m._dt_asset_get(9223, "c", "c.js", ()))
+            self._core._dt_asset_put(9223, "c", "a.js", (), (b"a", None, "t", "e1"))
+            self._core._dt_asset_put(9223, "c", "b.js", (), (b"b", None, "t", "e2"))
+            self._core._dt_asset_get(9223, "c", "a.js", ())  # a 变最近使用
+            self._core._dt_asset_put(9223, "c", "c.js", (), (b"c", None, "t", "e3"))  # 淘汰 b
+            self.assertIsNone(self._core._dt_asset_get(9223, "c", "b.js", ()))
+            self.assertIsNotNone(self._core._dt_asset_get(9223, "c", "a.js", ()))
+            self.assertIsNotNone(self._core._dt_asset_get(9223, "c", "c.js", ()))
         finally:
-            self.m.DT_ASSET_CACHE_MAX = old_max
+            self._core.DT_ASSET_CACHE_MAX = old_max
 
     def test_etag_is_stable_and_quoted(self):
-        e1 = self.m._dt_asset_etag(b"hello")
-        e2 = self.m._dt_asset_etag(b"hello")
+        e1 = self._core._dt_asset_etag(b"hello")
+        e2 = self._core._dt_asset_etag(b"hello")
         self.assertEqual(e1, e2)
         self.assertTrue(e1.startswith('"') and e1.endswith('"'))
-        self.assertNotEqual(e1, self.m._dt_asset_etag(b"world"))
+        self.assertNotEqual(e1, self._core._dt_asset_etag(b"world"))
 
     # ---- 2. _dt_prepare：注入 + 预压缩 + ETag 一次完成 ----
     def test_prepare_precompresses_large_js(self):
         raw = b"var x = 1;\n" * 200  # > 512 字节
-        final, gz, ctype, etag = self.m._dt_prepare(raw, "text/javascript", "app.js", False)
+        final, gz, ctype, etag = self._core._dt_prepare(raw, "text/javascript", "app.js", False)
         self.assertEqual(final, raw)
         self.assertIsNotNone(gz, "大 JS 必须在prepare阶段就预压缩")
         self.assertEqual(gzip.decompress(gz), raw)
-        self.assertEqual(etag, self.m._dt_asset_etag(final))
+        self.assertEqual(etag, self._core._dt_asset_etag(final))
 
     def test_prepare_skips_gzip_for_small(self):
-        final, gz, _, _ = self.m._dt_prepare(b"x", "text/javascript", "a.js", False)
+        final, gz, _, _ = self._core._dt_prepare(b"x", "text/javascript", "a.js", False)
         self.assertIsNone(gz, "小文件不值得压缩")
 
     def test_prepare_html_injects_lang_and_bare_variant(self):
         raw = b"<html><head><title>T</title></head><body>x</body></html>"
-        bare_final, _, _, _ = self.m._dt_prepare(raw, "text/html", "inspector.html", True)
-        full_final, _, _, _ = self.m._dt_prepare(raw, "text/html", "inspector.html", False)
+        bare_final, _, _, _ = self._core._dt_prepare(raw, "text/html", "inspector.html", True)
+        full_final, _, _, _ = self._core._dt_prepare(raw, "text/html", "inspector.html", False)
         self.assertIn(b"__cdmpLang", bare_final)      # 语言脚本两种变体都注入
         self.assertIn(b"__cdmpTabbar", full_final)    # 非 bare 注入标签栏
         self.assertNotIn(b"__cdmpTabbar", bare_final) # bare 不注入标签栏
@@ -104,21 +107,21 @@ class DevToolsCacheContractTests(unittest.TestCase):
 
     def test_prepare_html_etag_matches_final(self):
         raw = b"<html><title>T</title></html>"
-        final, _, ctype, etag = self.m._dt_prepare(raw, "text/html", "inspector.html", True)
-        self.assertEqual(etag, self.m._dt_asset_etag(final))
+        final, _, ctype, etag = self._core._dt_prepare(raw, "text/html", "inspector.html", True)
+        self.assertEqual(etag, self._core._dt_asset_etag(final))
         self.assertIn("html", ctype)
 
     # ---- 2b. 标头页长值横向滚动注入 ----
     def test_header_scroll_injected_into_inspector(self):
         raw = b"<html><head><title>T</title></head><body>x</body></html>"
-        final, _, _, _ = self.m._dt_prepare(raw, "text/html", "inspector.html", True)
+        final, _, _, _ = self._core._dt_prepare(raw, "text/html", "inspector.html", True)
         self.assertIn(b"__cdmpHeaderScroll", final)
         self.assertIn(b"white-space:nowrap!important", final)
         self.assertIn(b"<style", final)
 
     def test_header_scroll_not_injected_into_non_inspector_html(self):
         raw = b"<html><title>T</title></html>"
-        final, _, _, _ = self.m._dt_prepare(raw, "text/html", "other.html", True)
+        final, _, _, _ = self._core._dt_prepare(raw, "text/html", "other.html", True)
         self.assertNotIn(b"__cdmpHeaderScroll", final)
 
     def test_header_scroll_is_idempotent(self):
@@ -137,55 +140,63 @@ class DevToolsCacheContractTests(unittest.TestCase):
 
     def test_header_scroll_can_be_disabled(self):
         h = "<html><title>T</title></html>"
-        old = self.m.DT_HEADER_SCROLL_ENABLED
+        # 注入函数已拆到 devtools_core，开关要从函数所在模块读取。
+        import devtools_core
+        old = devtools_core.DT_HEADER_SCROLL_ENABLED
         try:
-            self.m.DT_HEADER_SCROLL_ENABLED = False
+            devtools_core.DT_HEADER_SCROLL_ENABLED = False
             self.assertEqual(self.m.inject_devtools_headers_scroll(h), h)
         finally:
-            self.m.DT_HEADER_SCROLL_ENABLED = old
+            devtools_core.DT_HEADER_SCROLL_ENABLED = old
 
     # ---- 2c. CDP 事件回放缓存 + WS 状态上报 ----
     def test_event_replay_method_whitelist(self):
         import json as _json
         m = self.m
-        self.assertTrue(m._dt_event_is_replayable(_json.dumps({"method": "Network.requestWillBeSent"})))
-        self.assertTrue(m._dt_event_is_replayable(_json.dumps({"method": "Runtime.consoleAPICalled"})))
-        self.assertTrue(m._dt_event_is_replayable(_json.dumps({"method": "Log.entryAdded"})))
-        self.assertFalse(m._dt_event_is_replayable(_json.dumps({"method": "Page.frameNavigated"})))
-        self.assertFalse(m._dt_event_is_replayable(_json.dumps({"id": 5, "result": {}})))
-        self.assertFalse(m._dt_event_is_replayable("not json"))
+        import devtools_core as _core
+        import devtools_core as _core
+        self.assertTrue(_core._dt_event_is_replayable(_json.dumps({"method": "Network.requestWillBeSent"})))
+        self.assertTrue(_core._dt_event_is_replayable(_json.dumps({"method": "Runtime.consoleAPICalled"})))
+        self.assertTrue(_core._dt_event_is_replayable(_json.dumps({"method": "Log.entryAdded"})))
+        self.assertFalse(_core._dt_event_is_replayable(_json.dumps({"method": "Page.frameNavigated"})))
+        self.assertFalse(_core._dt_event_is_replayable(_json.dumps({"id": 5, "result": {}})))
+        self.assertFalse(_core._dt_event_is_replayable("not json"))
 
     def test_event_cache_put_replay_clear(self):
         import json as _json
         m = self.m
-        k = m._dt_event_key(9223, "A" * 32)
-        m._dt_event_clear(k)
+        import devtools_core as _core
+        import devtools_core as _core
+        k = _core._dt_event_key(9223, "A" * 32)
+        _core._dt_event_clear(k)
         for i in range(5):
-            m._dt_event_put(k, _json.dumps({"method": "Network.requestWillBeSent", "params": {"n": i}}))
-        self.assertEqual(len(m._dt_event_replay(k)), 5)
-        m._dt_event_clear(k)
-        self.assertEqual(len(m._dt_event_replay(k)), 0)
+            _core._dt_event_put(k, _json.dumps({"method": "Network.requestWillBeSent", "params": {"n": i}}))
+        self.assertEqual(len(_core._dt_event_replay(k)), 5)
+        _core._dt_event_clear(k)
+        self.assertEqual(len(_core._dt_event_replay(k)), 0)
 
     def test_event_cache_bounded(self):
         import json as _json
         m = self.m
-        k = m._dt_event_key(9224, "B" * 32)
-        m._dt_event_clear(k)
-        old_max = m.DT_EVENT_CACHE_MAX
+        import devtools_core as _core
+        import devtools_core as _core
+        k = _core._dt_event_key(9224, "B" * 32)
+        _core._dt_event_clear(k)
+        old_max = _core.DT_EVENT_CACHE_MAX
         try:
-            m.DT_EVENT_CACHE_MAX = 3
+            _core.DT_EVENT_CACHE_MAX = 3
             for i in range(10):
-                m._dt_event_put(k, _json.dumps({"method": "Network.responseReceived", "params": {"n": i}}))
-            replay = m._dt_event_replay(k)
+                _core._dt_event_put(k, _json.dumps({"method": "Network.responseReceived", "params": {"n": i}}))
+            replay = _core._dt_event_replay(k)
             self.assertEqual(len(replay), 3)
             self.assertIn('"n": 9', replay[-1])  # 保留最新的
         finally:
-            m.DT_EVENT_CACHE_MAX = old_max
-            m._dt_event_clear(k)
+            _core.DT_EVENT_CACHE_MAX = old_max
+            _core._dt_event_clear(k)
 
     def test_ws_watch_injected_into_inspector(self):
         raw = b"<html><head><title>T</title></head><body>x</body></html>"
-        final, _, _, _ = self.m._dt_prepare(raw, "text/html", "inspector.html", True)
+        final, _, _, _ = self._core._dt_prepare(raw, "text/html", "inspector.html", True)
         self.assertIn(b"__cdmpWsWatch", final)
         self.assertIn(b"visibilitychange", final)
         self.assertIn(b"readyState", final)
@@ -207,7 +218,7 @@ class DevToolsCacheContractTests(unittest.TestCase):
 
     # ---- 3. 依赖图递归发现与预热 ----
     def test_import_regex_matches_es_modules(self):
-        pat = self.m._IMPORT_RE
+        pat = self._core._IMPORT_RE
         self.assertEqual(pat.search('import"../devtools_app/devtools_app.js"').group(1),
                          "../devtools_app/devtools_app.js")
         self.assertIsNotNone(pat.search('import*as t from"../../core/root/root.js"'))
@@ -222,26 +233,26 @@ class DevToolsCacheContractTests(unittest.TestCase):
         }
         def fake_fetch(ip, rest):
             return modules.get(rest)
-        with mock.patch.object(self.m, "DT_PRECORE", ("entry.js",)), \
-                mock.patch.object(self.m, "_dt_fetch", side_effect=fake_fetch):
-            n = self.m._dt_discover(9223, "cid-A", "127.0.0.1", bare=True)
+        with mock.patch.object(self._core, "DT_PRECORE", ("entry.js",)), \
+                mock.patch.object(self._core, "_dt_fetch", side_effect=fake_fetch):
+            n = self._core._dt_discover(9223, "cid-A", "127.0.0.1", bare=True)
         for rest in ("entry.js", "sub/b.js", "c.css"):
-            self.assertIsNotNone(self.m._dt_asset_get(9223, "cid-A", rest, ()), rest)
+            self.assertIsNotNone(self._core._dt_asset_get(9223, "cid-A", rest, ()), rest)
         self.assertEqual(n, 3)
 
     def test_prewarm_swallows_fetch_errors(self):
-        with mock.patch.object(self.m, "DT_PRECORE", ("bad.js",)), \
-                mock.patch.object(self.m, "_dt_fetch", return_value=None):
-            n = self.m._dt_discover(9223, "c", "127.0.0.1", bare=True)
+        with mock.patch.object(self._core, "DT_PRECORE", ("bad.js",)), \
+                mock.patch.object(self._core, "_dt_fetch", return_value=None):
+            n = self._core._dt_discover(9223, "c", "127.0.0.1", bare=True)
         self.assertEqual(n, 0)
-        self.assertIsNone(self.m._dt_asset_get(9223, "c", "bad.js", ()))
+        self.assertIsNone(self._core._dt_asset_get(9223, "c", "bad.js", ()))
 
     def test_prewarm_writes_precompressed_entry(self):
         modules = {"inspector.html": (b"<html><title>T</title></html>", "text/html")}
-        with mock.patch.object(self.m, "DT_PRECORE", ("inspector.html",)), \
-                mock.patch.object(self.m, "_dt_fetch", side_effect=lambda ip, r: modules.get(r)):
-            self.m._dt_discover(9223, "cid-A", "127.0.0.1", bare=True)
-        entry = self.m._dt_asset_get(9223, "cid-A", "inspector.html", (True,))
+        with mock.patch.object(self._core, "DT_PRECORE", ("inspector.html",)), \
+                mock.patch.object(self._core, "_dt_fetch", side_effect=lambda ip, r: modules.get(r)):
+            self._core._dt_discover(9223, "cid-A", "127.0.0.1", bare=True)
+        entry = self._core._dt_asset_get(9223, "cid-A", "inspector.html", (True,))
         self.assertIsNotNone(entry)
         self.assertIn(b"__cdmpLang", entry[0])
 

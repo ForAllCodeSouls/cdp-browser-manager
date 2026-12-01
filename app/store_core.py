@@ -1,0 +1,222 @@
+"""通用持久化扩展：审计日志 / 标签 / 脚本片段 / 实例模板 / 录制脚本。
+
+从 main.py 拆出（2026-12-01 巨型单文件拆分第一批）。约定：
+- 本模块的所有符号由 main.py 通过 `from store_core import *` 重导出，
+  命名空间与拆分前完全一致，外部调用 `main.store_load(...)` 不受影响。
+- 对 main 全局的依赖用 `_m()` 运行时访问而非 import 快照，保证测试
+  `patch.object(main, "_load_json", ...)` 等打桩仍然生效。
+- `app` 对象在模块 import 时绑定一次；它本身不会被替换，路由装饰器正常注册。
+"""
+
+import sys
+import time
+import uuid
+from contextvars import ContextVar
+from typing import Dict
+
+from fastapi import Request
+
+
+def _m():
+    """延迟拿到 main 模块对象（兼容 `import main` 与 `import app.main` 两种测试导入）。"""
+    return sys.modules.get("app.main") or sys.modules["main"]
+
+
+# 扩展功能基础设施：通用持久化（审计日志 / 标签 / 脚本库 / 模板 / 定时任务 /
+# 录制脚本共用）。沿用 DATA_DIR 挂载，容器重建不丢；_STORE_LOCK 保证读写原子。
+DATA_DIR = _m().DATA_DIR
+STORE_FILES = {
+    "audit": DATA_DIR / "audit_log.json",
+    "tags": DATA_DIR / "instance_tags.json",
+    "snippets": DATA_DIR / "js_snippets.json",
+    "templates": DATA_DIR / "instance_templates.json",
+    "schedules": DATA_DIR / "schedules.json",
+    "recordings": DATA_DIR / "recordings.json",
+    # CDP 脚本注入：自定义脚本库（内置脚本在 scripts_builtin.py 里，不落盘）。
+    "inject_scripts": DATA_DIR / "inject_scripts.json",
+}
+
+# CDP 脚本注入的运行态：注入记录 + 自动跟随新标签守护。
+# 记录不是持久化数据：实例停止即失效，重启后 identifier 也已失效。
+INJECTIONS: Dict[str, list] = {}
+WATCHERS: Dict[str, dict] = {}
+
+
+def store_load(kind: str, default=None):
+    if kind not in STORE_FILES:
+        raise ValueError("未知存储类型: " + kind)
+    with _m()._STORE_LOCK:
+        return _m()._load_json(STORE_FILES[kind], default if default is not None else [])
+
+
+def store_save(kind: str, data) -> bool:
+    if kind not in STORE_FILES:
+        raise ValueError("未知存储类型: " + kind)
+    with _m()._STORE_LOCK:
+        return _m()._save_json(STORE_FILES[kind], data)
+
+
+# 请求内"已手动审计"标记：处理器调用 audit() 后置 True，写操作统一审计中间件
+# 据此跳过该请求，避免同一操作出现语义化 + http 两条重复记录。
+# ContextVar 保证并发请求之间互不串扰；后台线程（schedule.run 等）不在请求
+# 上下文里，读到默认 False，无副作用。
+AUDIT_DONE = ContextVar("audit_done", default=False)
+
+
+def audit(action: str, sid: str = "", host: str = "local", detail: str = "") -> None:
+    """记一条语义化操作审计，写失败不影响主操作。最多保留 2000 条。"""
+    AUDIT_DONE.set(True)
+    try:
+        rows = store_load("audit", [])
+        rows.append({
+            "ts": time.time(),
+            "action": action,
+            "sid": sid,
+            "host": host,
+            "detail": detail[:300],
+        })
+        store_save("audit", rows[-2000:])
+    except Exception as e:
+        _m().log.warning("审计日志写入失败: %s", e)
+
+
+async def api_audit_get(limit: int = 200):
+    rows = store_load("audit", [])
+    return {"rows": rows[-max(1, min(limit, 2000)):][::-1]}
+
+
+async def api_audit_clear():
+    store_save("audit", [])
+    return {"ok": True}
+
+
+# ---- 实例标签 / 备注：按 sid 存，跟随实例删除自动清理 ----
+async def api_tags_get():
+    return {"tags": store_load("tags", {})}
+
+
+async def api_tags_set(sid: str, request: Request):
+    body = await request.json()
+    tags = store_load("tags", {})
+    entry = {
+        "label": str(body.get("label") or "")[:80],
+        "tags": [str(x)[:30] for x in (body.get("tags") or [])][:20],
+    }
+    tags[sid] = entry
+    store_save("tags", tags)
+    audit("tag.set", sid, detail=entry["label"])
+    return {"ok": True, "entry": entry}
+
+
+async def api_tags_delete(sid: str):
+    tags = store_load("tags", {})
+    tags.pop(sid, None)
+    store_save("tags", tags)
+    return {"ok": True}
+
+
+# ---- 脚本片段库 ----
+async def api_snippets_get():
+    return {"snippets": store_load("snippets", [])}
+
+
+async def api_snippets_save(request: Request):
+    body = await request.json()
+    items = store_load("snippets", [])
+    item = {
+        "id": str(body.get("id") or uuid.uuid4().hex),
+        "name": str(body.get("name") or "未命名")[:60],
+        "code": str(body.get("code") or "")[:20000],
+    }
+    idx = next((i for i, x in enumerate(items) if x.get("id") == item["id"]), -1)
+    if idx >= 0:
+        items[idx] = item
+    else:
+        items.append(item)
+    store_save("snippets", items)
+    return {"ok": True, "item": item}
+
+
+async def api_snippets_delete(sid: str):
+    items = [x for x in store_load("snippets", []) if x.get("id") != sid]
+    store_save("snippets", items)
+    return {"ok": True}
+
+
+# ---- 实例配置模板 ----
+async def api_templates_get():
+    return {"templates": store_load("templates", [])}
+
+
+async def api_templates_save(request: Request):
+    body = await request.json()
+    items = store_load("templates", [])
+    item = {
+        "id": str(body.get("id") or uuid.uuid4().hex),
+        "name": str(body.get("name") or "未命名模板")[:60],
+        "config": body.get("config") or {},
+    }
+    idx = next((i for i, x in enumerate(items) if x.get("id") == item["id"]), -1)
+    if idx >= 0:
+        items[idx] = item
+    else:
+        items.append(item)
+    store_save("templates", items)
+    return {"ok": True, "item": item}
+
+
+async def api_templates_delete(tid: str):
+    items = [x for x in store_load("templates", []) if x.get("id") != tid]
+    store_save("templates", items)
+    return {"ok": True}
+
+
+# ---- 录制脚本（前端事件序列，后端只存取） ----
+async def api_recordings_get():
+    return {"recordings": store_load("recordings", [])}
+
+
+async def api_recordings_save(request: Request):
+    body = await request.json()
+    items = store_load("recordings", [])
+    item = {
+        "id": str(body.get("id") or uuid.uuid4().hex),
+        "name": str(body.get("name") or "未命名录制")[:60],
+        "events": body.get("events") or [],
+    }
+    idx = next((i for i, x in enumerate(items) if x.get("id") == item["id"]), -1)
+    if idx >= 0:
+        items[idx] = item
+    else:
+        items.append(item)
+    store_save("recordings", items)
+    return {"ok": True, "item": item}
+
+
+async def api_recordings_delete(rid: str):
+    items = [x for x in store_load("recordings", []) if x.get("id") != rid]
+    store_save("recordings", items)
+    return {"ok": True}
+
+
+def register(app):
+    """把本模块的路由注册到给定的 app 实例。
+
+    main.py 在导入后调用本函数并传入自己的 app。这样即使测试里同时存在
+    `import main` 与 `import app.main` 两套实例，各自的 app 也能拿到路由，
+    不会像模块级 `app = _m().app` 那样绑定到先导入的那套导致路由丢失。
+    """
+    app.add_api_route("/api/audit", api_audit_get, methods=["GET"])
+    app.add_api_route("/api/audit", api_audit_clear, methods=["DELETE"])
+    app.add_api_route("/api/tags", api_tags_get, methods=["GET"])
+    app.add_api_route("/api/tags/{sid}", api_tags_set, methods=["POST"])
+    app.add_api_route("/api/tags/{sid}", api_tags_delete, methods=["DELETE"])
+    app.add_api_route("/api/snippets", api_snippets_get, methods=["GET"])
+    app.add_api_route("/api/snippets", api_snippets_save, methods=["POST"])
+    app.add_api_route("/api/snippets/{sid}", api_snippets_delete, methods=["DELETE"])
+    app.add_api_route("/api/templates", api_templates_get, methods=["GET"])
+    app.add_api_route("/api/templates", api_templates_save, methods=["POST"])
+    app.add_api_route("/api/templates/{tid}", api_templates_delete, methods=["DELETE"])
+    app.add_api_route("/api/recordings", api_recordings_get, methods=["GET"])
+    app.add_api_route("/api/recordings", api_recordings_save, methods=["POST"])
+    app.add_api_route("/api/recordings/{rid}", api_recordings_delete, methods=["DELETE"])

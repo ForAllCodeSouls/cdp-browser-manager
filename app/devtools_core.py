@@ -1,0 +1,718 @@
+"""DevTools frontend 同源注入：CSP / WS 规整 / 中文菜单 / 标签栏 / 语言 / 标头滚动。
+
+从 main.py 抽出的纯字符串处理函数（只依赖 os / re）。main.py 通过
+`from devtools_core import *` 导入，命名空间与拆分前完全一致。
+"""
+
+import os
+import re
+import json
+import gzip
+import hashlib
+import posixpath
+import threading
+from concurrent.futures import ThreadPoolExecutor
+import logging
+
+log = logging.getLogger("cdmp.devtools")
+from collections import OrderedDict, deque
+
+def relax_devtools_csp(text: str) -> str:
+    """移除 DevTools frontend 自带的 CSP meta，使其能连 manager 同源 WS。
+
+    Chrome 自带的 /devtools/inspector.html 内置 CSP 只放行 ws://127.0.0.1，
+    通过 manager 域名访问时其 WebSocket 会被拦截。该页面只是调试工具外壳，
+    不含敏感数据，WS 连接本身仍由 manager 的 key 校验；移除 CSP meta 即可
+    让浏览器按默认策略加载资源与建立连接。没有 CSP meta 时原样返回。
+    """
+    text = re.sub(
+        r"<meta\s+[^>]*http-equiv\s*=\s*[\"']Content-Security-Policy[\"'][^>]*>",
+        "",
+        text,
+        flags=re.I,
+    )
+    text = inject_devtools_ws_normalizer(text)
+    return text
+
+
+# Chrome 158+ 的 DevTools frontend 读取地址栏 ?ws= 时会自行补 ws:// / wss://
+# 前缀。若 manager 页面被浏览器缓存了旧 JS，仍会传完整的 ws://host:port/path，
+# frontend 拼成 ws://ws//host... 而 DNS 解析失败、窗口一开就断。这里在返回的
+# inspector.html 里注入一段最早执行的脚本：发现 ws= 带协议前缀就剥掉，并用
+# replaceState 修正地址栏（frontend 从 location.search 读取）。这是后端兜底，
+# 即使前端 JS 是旧缓存也能正确建连；已是新格式则原样返回。
+DEVTOOLS_WS_NORMALIZER = (
+    "<script>(function(){try{var u=new URL(location.href);"
+    "var w=u.searchParams.get('ws');"
+    "if(w&&/^wss?:\\/\\//i.test(w)){"
+    "u.searchParams.set('ws',w.replace(/^wss?:\\/\\//i,''));"
+    "history.replaceState(null,'',u.toString());}"
+    "}catch(e){}})();</script>"
+)
+
+
+def inject_devtools_ws_normalizer(text: str) -> str:
+    """在 inspector.html 的 <title> 后注入 ws= 参数规范化脚本（幂等）。
+
+    Chrome inspector.html 省略了 <head> 标签，故以 <title> 为锚点；该脚本是
+    普通同步脚本，早于随后 defer 的 module script 执行，能在 frontend 读取
+    location.search 前完成地址栏修正。
+    """
+    if not text or "__cdmpWsNorm" in text:
+        return text
+    m = re.search(r"</title\s*>", text, flags=re.I)
+    if not m:
+        return text
+    insert_at = m.end()
+    snippet = DEVTOOLS_WS_NORMALIZER.replace("<script>", "<script>/*__cdmpWsNorm*/", 1)
+    return text[:insert_at] + snippet + text[insert_at:]
+
+
+# DevTools 右键「复制为 Python」注入：原生 Network 面板只有 cURL / fetch /
+# PowerShell，没有 Python。DevTools frontend 是 ES module，UI/SDK 不挂全局，
+# 因此不能靠外部脚本 hook；改为在同源代理 network.js 时，用唯一源码锚点把
+# 两个中文菜单项插进右键菜单函数作用域内——这里 t 是 NetworkRequest，
+# Ne.InspectorFrontendHost 是 DevTools 自带的复制接口，均为该作用域现成变量。
+# 注入是一段自包含 IIFE，全程异常兜底；锚点随版本消失时静默跳过，原生不受影响。
+DEVTOOLS_PY_ANCHOR = "this.appendCopyAsPreloadItem(o,t)"
+
+DEVTOOLS_PY_SNIPPET = (
+    "this.appendCopyAsPreloadItem(o,t),"
+    "function(m,r){"
+    "function q(s){return JSON.stringify(String(s==null?'':s))}"
+    "function hs(){var d={},a=[];try{a=r.requestHeaders()||[]}catch(e){}"
+    "a.forEach(function(x){if(x&&x.name)d[x.name]=x.value});return d}"
+    "async function gen(k){var u='',me='GET',bo=null;"
+    "try{u=r.url()}catch(e){}try{me=r.requestMethod||'GET'}catch(e){}"
+    "try{bo=await r.requestFormData()}catch(e){}"
+    "if(!u||/^(data|blob):/.test(u))return;"
+    "var hj=JSON.stringify(hs(),null,2),L=['# \\u7531 DevTools \\u6293\\u5305\\u751f\\u6210'];"
+    "L.push(k==='r'?'import requests':'import httpx');L.push('');"
+    "L.push('url = '+q(u));L.push('headers = '+hj);if(bo)L.push('data = '+q(bo));L.push('');"
+    "if(k==='r'){L.push('resp = requests.request(');L.push('  '+q(me)+', url, headers=headers'+(bo?', data=data':''));L.push(')')}"
+    "else{L.push('with httpx.Client() as cl:');L.push('  resp = cl.request(');"
+    "L.push('    '+q(me)+', url, headers=headers'+(bo?', data=data':''));L.push('  )')}"
+    "L.push('print(resp.status_code)');L.push('print(resp.text)');"
+    "try{Ne.InspectorFrontendHost.InspectorFrontendHostInstance.copyText(L.join('\\n'))}catch(e){}}"
+    "m.defaultSection().appendItem('\\u590d\\u5236\\u4e3a Python (requests)',function(){gen('r')});"
+    "m.defaultSection().appendItem('\\u590d\\u5236\\u4e3a Python (httpx)',function(){gen('h')})"
+    "}(o,t)"
+)
+
+
+def inject_devtools_python_menu(text: str) -> str:
+    """把中文「复制为 Python」菜单注入压缩后的 network.js（幂等）。
+
+    仅当源码锚点恰好出现一次时替换，避免版本漂移造成误改；已注入过则原样返回。
+    """
+    if not text or "__cdmpyPython" in text:
+        return text
+    if text.count(DEVTOOLS_PY_ANCHOR) != 1:
+        return text
+    snippet = DEVTOOLS_PY_SNIPPET.replace("function(m,r){", "function __cdmpyPython(m,r){", 1)
+    return text.replace(DEVTOOLS_PY_ANCHOR, snippet, 1)
+
+
+# DevTools 窗口顶部标签栏：原生 DevTools 是启动时按 ?ws= 绑定单个目标的，
+# 切换调试目标只能重新导航窗口到新的 ws（Chrome 自身换目标也是新开窗口，
+# 这是前端固有限制）。这里在 inspector.html 里注入一条可折叠标签栏，列出
+# 实例的所有页面标签，支持切换/新建/关闭，解决"加载了页面但 DevTools 仍连
+# 着旧目标、Network 抓不到包"的问题。脚本从自身 URL 解析端口与远端前缀，
+# 因此用户直接贴 inspector.html?ws=... 链接打开时同样可用；鉴权读同源
+# localStorage 里的 API_KEY，语言跟随主应用的 cdpLang 并热更新。
+DEVTOOLS_TAB_SNIPPET = r"""<script id="__cdmpTabSrc">/*__cdmpTabbar*/
+(function(){
+if(window.__cdmpTabbarReady)return;window.__cdmpTabbarReady=1;
+try{
+var path=location.pathname;
+var pm=path.match(/(?:^|\/)(\d+)\/devtools\/inspector\.html/);
+if(!pm)return;
+var port=pm[1];
+var rm=path.match(/^\/remote\/([^/]+)\//);
+var prefix=rm?('/remote/'+rm[1]):'';
+function getk(n){try{return localStorage.getItem(n)||''}catch(e){return ''}}
+function wsv(){try{return new URL(location.href).searchParams.get('ws')||''}catch(e){return ''}}
+function cur(){var m=wsv().match(/\/devtools\/page\/([0-9a-fA-F]{32})/);return m?m[1]:''}
+var DICT={
+ zh:{t:'标签页',newph:'输入网址，回车新建',c:'收起',e:'展开',x:'关闭标签',cf:'确定要关闭这个标签吗？',err:'操作失败：'},
+ en:{t:'Tabs',newph:'Type URL, Enter to open',c:'Hide',e:'Show',x:'Close tab',cf:'Close this tab?',err:'Failed: '},
+ ja:{t:'タブ',newph:'URL を入力して Enter',c:'閉じる',e:'表示',x:'タブを閉じる',cf:'このタブを閉じますか？',err:'失敗: '}
+};
+function lang(){var l=getk('cdpLang');return DICT[l]?l:'zh'}
+function T(k){return DICT[lang()][k]}
+async function call(u,o){o=o||{};var h={'X-API-Key':getk('cdpManagerApiKey')};if(o.body)h['Content-Type']='application/json';var r=await fetch(prefix+u,{method:o.method||'GET',headers:h,body:o.body});var j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.detail||('HTTP '+r.status));return j}
+function go(tid){var w=wsv(),nw=w.replace(/\/devtools\/page\/[0-9a-fA-F]{32}/,'/devtools/page/'+tid);if(nw===w)return;var u=new URL(location.href);u.searchParams.set('ws',nw);location.assign(u.toString())}
+var bar=document.createElement('div');bar.id='cdmpTabbar';
+bar.style.cssText='position:fixed;top:0;left:0;right:0;height:30px;z-index:2147483647;display:flex;align-items:center;gap:5px;padding:0 8px;box-sizing:border-box;background:#202124;color:#e8eaed;font:12px/1.4 -apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif;box-shadow:0 1px 4px rgba(0,0,0,.45);';
+var title=document.createElement('span');title.textContent=T('t');title.style.cssText='flex:none;opacity:.7;font-size:11px;';
+var list=document.createElement('span');list.id='cdmpTabList';list.style.cssText='flex:1;display:flex;align-items:center;gap:3px;overflow-x:auto;white-space:nowrap;scrollbar-width:none;';
+var inp=document.createElement('input');inp.type='text';inp.placeholder=T('newph');inp.style.cssText='display:none;flex:1;min-width:80px;max-width:240px;height:20px;border:1px solid #5f6368;border-radius:10px;background:#303134;color:#e8eaed;padding:0 8px;font:12px inherit;outline:none;';
+var plus=document.createElement('button');plus.textContent='+';plus.title=T('t');plus.style.cssText='flex:none;width:20px;height:20px;line-height:18px;border:1px solid #5f6368;border-radius:50%;background:#303134;color:#e8eaed;cursor:pointer;font-size:15px;padding:0;';
+var fold=document.createElement('button');fold.textContent=T('c');fold.style.cssText='flex:none;border:0;background:none;color:#9aa0a6;cursor:pointer;font-size:11px;padding:0 2px;';
+bar.appendChild(title);bar.appendChild(list);bar.appendChild(inp);bar.appendChild(plus);bar.appendChild(fold);
+var collapsed=false;
+function setCollapsed(v){collapsed=v;bar.style.height=collapsed?'7px':'30px';list.style.display=collapsed?'none':'flex';title.style.display=collapsed?'none':'';plus.style.display=collapsed?'none':'';inp.style.display='none';fold.textContent=collapsed?T('e'):T('c');}
+fold.onclick=function(){setCollapsed(!collapsed)};
+plus.onclick=function(){inp.style.display='';inp.focus()};
+inp.onkeydown=function(e){if(e.key==='Enter'){var v=inp.value.trim();inp.value='';inp.style.display='none';if(v)newTab(v)}else if(e.key==='Escape'){inp.value='';inp.style.display='none'}};
+async function newTab(url){try{var d=await call('/api/devtools/'+port+'/tabs',{method:'POST',body:JSON.stringify({url:url})});if(d.id)go(d.id);else refresh()}catch(e){alert(T('err')+e.message)}}
+async function closeTab(tid,c){if(!confirm(T('cf')))return;try{var d=await call('/api/devtools/'+port+'/tabs/'+tid,{method:'DELETE'});if(tid===c){var l=await call('/api/devtools/'+port+'/tabs');var a=(l.targets||[]).filter(function(x){return x.id&&x.id!==tid});if(a[0])go(a[0].id);else if(d&&d.tid)go(d.tid)}else refresh()}catch(e){alert(T('err')+e.message)}}
+function render(tabs,c){list.innerHTML='';tabs.forEach(function(t){var wrap=document.createElement('span');wrap.style.cssText='flex:none;display:inline-flex;align-items:center;border-radius:4px;overflow:hidden;'+(t.id===c?'background:#3c4043;':'background:#2b2c2f;');var b=document.createElement('button');b.textContent=String(t.title||t.url||'...').slice(0,20);b.title=t.url||'';b.style.cssText='border:0;background:none;color:'+(t.id===c?'#fff':'#c8cacc')+';cursor:pointer;font-size:11px;padding:3px 6px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';b.onclick=function(){if(t.id!==c)go(t.id)};var x=document.createElement('span');x.textContent='\u00d7';x.title=T('x');x.style.cssText='cursor:pointer;opacity:.6;padding:0 5px;font-size:13px;';x.onclick=function(ev){ev.stopPropagation();closeTab(t.id,c)};wrap.appendChild(b);wrap.appendChild(x);list.appendChild(wrap)});}
+var lastSig='';
+async function refresh(){try{var d=await call('/api/devtools/'+port+'/tabs');var tabs=(d.targets||[]).filter(function(t){return t.id&&t.type==='page'});var c=cur();var sig=lang()+'|'+c+'|'+tabs.map(function(t){return t.id+':'+t.title}).join(',');if(sig===lastSig)return;lastSig=sig;render(tabs,c)}catch(e){}}
+function mount(){if(!document.body){setTimeout(mount,60);return}if(!bar.isConnected)document.body.appendChild(bar);}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',mount);else mount();
+setInterval(function(){mount();refresh()},2500);
+window.addEventListener('storage',function(e){if(e.key==='cdpLang'){lastSig='';title.textContent=T('t');inp.placeholder=T('newph');if(!collapsed)fold.textContent=T('c');refresh()}});
+refresh();
+}catch(e){console.warn('CDMP tabbar unavailable',e)}
+})();
+</script>"""
+
+
+# DevTools 界面语言热切换：DevTools 的 locale 只在 frontend 启动时确定一次
+# （devtools-frontend 源码 DevToolsLocale 注释：determined once during startup and
+# guaranteed to never change），默认取自 navigator.language。原生 Settings 里切
+# 语言必须 Reload DevTools 就是这个原因。我们在 inspector.html 主文档最前面注入
+# 这段脚本，按 URL 里的 cdmp_lang 覆盖 navigator.language / languages，于是下次
+# （重新）加载 DevTools 前端时就直接用目标语言，无需进 DevTools 设置里点 Reload。
+# 同屏页切换语言时只重载右侧 DevTools iframe，左侧抓屏/顶栏/主页面全不动。
+DEVTOOLS_LANG_SNIPPET = r"""<script id="__cdmpLang">/*__cdmpLang*/
+(function(){
+try{
+var lang=new URLSearchParams(location.search).get('cdmp_lang');
+if(!lang)return;
+var map={zh:'zh-CN',en:'en-US',ja:'ja',ko:'ko-KR',ru:'ru',de:'de-DE',fr:'fr-FR',es:'es-ES'};
+var lv=map[lang]||lang;
+Object.defineProperty(navigator,'language',{get:function(){return lv},configurable:true});
+Object.defineProperty(navigator,'languages',{get:function(){return [lv]},configurable:true});
+}catch(e){}
+})();
+</script>"""
+
+
+def inject_devtools_lang(text: str) -> str:
+    """在 inspector.html 的 <title> 后注入语言覆盖脚本（幂等）。"""
+    if not text or "__cdmpLang" in text:
+        return text
+    m = re.search(r"</title\s*>", text, flags=re.I)
+    if not m:
+        return text
+    return text[: m.end()] + DEVTOOLS_LANG_SNIPPET + text[m.end() :]
+
+
+# 标头（Headers）页长值横向滚动：Chrome 原生 DevTools 的 .header-value 用
+# word-break:break-all + white-space:pre-wrap，长 URL 会折成十几行。载荷页用
+# DataGrid 天生带横向滚动条，观感不一致。这里注入 CSS（!important 覆盖前端
+# 运行时内联的 <style>）把标头行改成 flex + nowrap，让超长值出横向滚动条。
+# 该样式由 network.js 在渲染时以内联 <style> 注入（无 !important、非 Shadow
+# DOM），故文档级 <style> + !important 即可稳定覆盖。不改写 DOM、不 hook 原生
+# 方法，纯样式覆盖，与已废弃的自研增强面板划清界限。
+DT_HEADER_SCROLL_ENABLED = os.environ.get("DT_HEADER_SCROLL", "1") != "0"
+DEVTOOLS_HEADER_SCROLL_CSS = (
+    ".tree-outline .row{display:flex!important;align-items:flex-start!important;"
+    "overflow-x:auto!important;overflow-y:hidden!important}"
+    ".tree-outline .header-name{flex:0 0 auto!important;white-space:nowrap!important}"
+    ".tree-outline .header-value{flex:1 1 auto!important;min-width:0!important;"
+    "white-space:nowrap!important;word-break:normal!important;overflow-wrap:normal!important}"
+)
+DEVTOOLS_HEADER_SCROLL_SNIPPET = (
+    '<style id="__cdmpHeaderScroll">/*__cdmpHeaderScroll*/'
+    + DEVTOOLS_HEADER_SCROLL_CSS
+    + "</style>"
+)
+
+
+def inject_devtools_headers_scroll(text: str) -> str:
+    """在 inspector.html 的 <title> 后注入标头横向滚动样式（幂等、可关闭）。"""
+    if not DT_HEADER_SCROLL_ENABLED or not text or "__cdmpHeaderScroll" in text:
+        return text
+    m = re.search(r"</title\s*>", text, flags=re.I)
+    if not m:
+        return text
+    return text[: m.end()] + DEVTOOLS_HEADER_SCROLL_SNIPPET + text[m.end() :]
+
+# ---------- CDP 事件回放缓存（DevTools 断线/切标签后恢复 Network/Console 数据）----------
+# 原生 DevTools 的数据存在前端内存中，WS 一断、iframe 一重载（切标签必然重载）
+# 数据即清空。这里在 cdp_devtools_ws 透传路径上「边收边缓存」可回放事件，新连接
+# 建立且前端发出 Network.enable 后补发，让前端按标准事件流程重建请求/日志列表。
+# 无法回放响应体（Chrome 可能已释放），但列表不再为空——核心诉求是「连上别空」。
+DT_EVENT_REPLAY_ENABLED = os.environ.get("DT_EVENT_REPLAY", "1") != "0"
+DT_EVENT_CACHE_MAX = int(os.environ.get("DT_EVENT_CACHE_MAX", "400"))  # 每目标事件数
+DT_WS_HEARTBEAT_ENABLED = os.environ.get("DT_WS_HEARTBEAT", "1") != "0"
+DT_WS_HEARTBEAT_INTERVAL = int(os.environ.get("DT_WS_HEARTBEAT_INTERVAL", "20"))  # 秒
+# 只缓存能重建列表的事件；体积大的（如 requestWillBeSentExtraInfo 含全部 header）
+# 按需保留，默认纳入以还原完整请求信息。
+DT_REPLAY_METHODS = frozenset({
+    "Network.requestWillBeSent",
+    "Network.responseReceived",
+    "Network.loadingFinished",
+    "Network.loadingFailed",
+    "Network.dataReceived",
+    "Network.requestWillBeSentExtraInfo",
+    "Network.responseReceivedExtraInfo",
+    "Runtime.consoleAPICalled",
+    "Runtime.exceptionThrown",
+    "Log.entryAdded",
+})
+_dt_event_cache: "dict[tuple, deque]" = {}
+_dt_event_lock = threading.Lock()
+
+
+def _dt_event_key(port: int, tid: str) -> tuple:
+    return (port, tid)
+
+
+def _dt_event_put(key: tuple, raw: str) -> None:
+    """缓存一条可回放的 CDP 事件帧（原始 JSON 文本）。
+
+    溢出时不是简单丢最老——而是保证每个 requestId 至少留下 requestWillBeSent，
+    这样即使 loadingFinished 被挤掉，重连后列表里仍能看到这条请求（骨架保留）。
+    """
+    with _dt_event_lock:
+        d = _dt_event_cache.get(key)
+        if d is None:
+            d = deque(maxlen=DT_EVENT_CACHE_MAX)
+            _dt_event_cache[key] = d
+        # 已满且新帧会挤掉旧帧时，先抢救将被挤掉的首发事件。
+        if len(d) >= DT_EVENT_CACHE_MAX:
+            appended = False
+            try:
+                skeleton = {}
+                for old in d:
+                    m = json.loads(old)
+                    if m.get("method") == "Network.requestWillBeSent":
+                        rid = str((m.get("params") or {}).get("requestId") or "")
+                        if rid and rid not in skeleton:
+                            skeleton[rid] = old
+                # 挤掉旧帧后，把骨架补回队首（数量受 maxlen 限制，至少保住最近的）。
+                d.append(raw)
+                for old in reversed(list(skeleton.values())[:DT_EVENT_CACHE_MAX // 2]):
+                    if old not in d:
+                        d.appendleft(old)
+                appended = True
+            except Exception:
+                pass
+            if not appended:
+                d.append(raw)
+        else:
+            d.append(raw)
+    # 落盘钩子在缓存锁外调用（flush 会重新拿缓存锁做快照，锁内调会死锁）。
+    _dt_persist_mark_dirty()
+
+
+def _dt_event_replay(key: tuple) -> list:
+    """取出当前快照用于补发（不清空——同目标多次重连仍可恢复）。"""
+    with _dt_event_lock:
+        return list(_dt_event_cache.get(key) or ())
+
+
+def _dt_event_clear(key: tuple) -> None:
+    with _dt_event_lock:
+        _dt_event_cache.pop(key, None)
+    _dt_persist_mark_dirty()  # 清了就落盘，避免重启后恢复已停实例的陈旧缓存
+
+
+def _dt_event_is_replayable(raw: str) -> bool:
+    """判断一帧是否为可回放事件（文本帧 + method 在白名单）。"""
+    try:
+        msg = json.loads(raw)
+    except Exception:
+        return False
+    return isinstance(msg, dict) and msg.get("method") in DT_REPLAY_METHODS
+
+
+# ---------- Response body 缓存（解决回放后 getResponseBody 为空）----------
+# 原生 DevTools 重连后列表由事件回放重建，但点开某条请求调 getResponseBody 时，
+# Chrome 可能已释放该响应体，返回空。这里在连接存活期间被动缓存前端实际取过的
+# body（按 requestId），重连后前端再取同一 requestId 时由代理直接回填缓存。
+DT_BODY_CACHE_ENABLED = os.environ.get("DT_BODY_CACHE", "1") != "0"
+DT_BODY_CACHE_MAX = int(os.environ.get("DT_BODY_CACHE_MAX", "120"))  # 每目标条数
+_dt_body_cache: "dict[tuple, OrderedDict]" = {}
+_dt_body_lock = threading.Lock()
+
+
+def _dt_body_put(key: tuple, request_id: str, body_obj: dict) -> None:
+    """缓存一个 getResponseBody 响应（含 body / base64Encoded）。"""
+    if not request_id or not isinstance(body_obj, dict):
+        return
+    if "body" not in body_obj:
+        return
+    with _dt_body_lock:
+        d = _dt_body_cache.get(key)
+        if d is None:
+            d = OrderedDict()
+            _dt_body_cache[key] = d
+        d[request_id] = body_obj
+        d.move_to_end(request_id)
+        while len(d) > DT_BODY_CACHE_MAX:
+            d.popitem(last=False)
+    _dt_persist_mark_dirty()
+
+
+def _dt_body_get(key: tuple, request_id: str):
+    """取缓存的 body；命中后上移，保持 LRU。"""
+    if not request_id:
+        return None
+    with _dt_body_lock:
+        d = _dt_body_cache.get(key)
+        if not d or request_id not in d:
+            return None
+        d.move_to_end(request_id)
+        return d[request_id]
+
+
+def _dt_body_clear(key: tuple) -> None:
+    with _dt_body_lock:
+        _dt_body_cache.pop(key, None)
+    _dt_persist_mark_dirty()
+
+
+# ---------- 缓存落盘（manager 重启后事件 / body 不丢）----------
+# 事件与 body 缓存原本只在内存：manager 容器重建或进程重启后全部清零，
+# 重连 DevTools 列表又空了——正是「连上别空」诉求的最后一个盲区。这里把
+# 两份缓存节流写进 DATA_DIR / dt_cache.json（原子替换），启动时恢复。
+# - 写盘在缓存锁外做快照，不阻塞事件透传热路径；两次落盘间隔默认 10 秒。
+# - 单个 body 超过 DT_PERSIST_MAX_BODY_BYTES 不落盘，防止响应体撑爆文件。
+# - 目标数（port+tid）超过 DT_PERSIST_MAX_TARGETS 只保留最新的，实例重建
+#   产生的陈旧端口不会无限堆积。
+import sys as _sys
+import time as _time
+
+DT_PERSIST_ENABLED = os.environ.get("DT_PERSIST", "1") != "0"
+DT_PERSIST_INTERVAL = float(os.environ.get("DT_PERSIST_INTERVAL", "10"))  # 秒
+DT_PERSIST_MAX_TARGETS = int(os.environ.get("DT_PERSIST_MAX_TARGETS", "24"))
+DT_PERSIST_MAX_BODY_BYTES = int(os.environ.get("DT_PERSIST_MAX_BODY_BYTES", str(512 * 1024)))
+_DT_PERSIST_PATH = None  # 惰性解析 DATA_DIR（见 _dt_persist_path）
+_dt_persist_lock = threading.Lock()
+_dt_persist_dirty = [False]
+_dt_persist_last = [0.0]
+
+
+def _m():
+    """延迟拿到 main 模块（兼容 `import main` 与 `import app.main` 两种导入）。"""
+    return _sys.modules.get("app.main") or _sys.modules["main"]
+
+
+def _dt_persist_path():
+    global _DT_PERSIST_PATH
+    if _DT_PERSIST_PATH is None:
+        _DT_PERSIST_PATH = _m().DATA_DIR / "dt_cache.json"
+    return _DT_PERSIST_PATH
+
+
+def _dt_persist_key(key: tuple) -> str:
+    return f"{key[0]}:{key[1]}"
+
+
+def _dt_persist_parse_key(text: str):
+    try:
+        port, tid = text.split(":", 1)
+        return (int(port), tid)
+    except Exception:
+        return None
+
+
+def _dt_persist_mark_dirty() -> None:
+    """put 后调用：置脏 + 到间隔就落一次盘（快照在锁外序列化）。"""
+    if not DT_PERSIST_ENABLED:
+        return
+    with _dt_persist_lock:
+        _dt_persist_dirty[0] = True
+        due = _time.monotonic() - _dt_persist_last[0] >= DT_PERSIST_INTERVAL
+        if not due:
+            return
+        _dt_persist_dirty[0] = False
+        _dt_persist_last[0] = _time.monotonic()
+    _dt_persist_flush_now()
+
+
+def _dt_persist_flush_now() -> bool:
+    """把当前缓存快照原子写入 dt_cache.json。返回是否写入成功。"""
+    try:
+        with _dt_event_lock:
+            events = {k: list(v) for k, v in _dt_event_cache.items()}
+        with _dt_body_lock:
+            bodies = {k: dict(v) for k, v in _dt_body_cache.items()}
+        payload = {"v": 1, "ts": _time.time(), "events": {}, "bodies": {}}
+        ev_items = list(events.items())[-DT_PERSIST_MAX_TARGETS:]
+        bd_items = list(bodies.items())[-DT_PERSIST_MAX_TARGETS:]
+        for k, frames in ev_items:
+            payload["events"][_dt_persist_key(k)] = frames
+        for k, m in bd_items:
+            clean = {}
+            for rid, obj in m.items():
+                try:
+                    if len(json.dumps(obj, ensure_ascii=False)) <= DT_PERSIST_MAX_BODY_BYTES:
+                        clean[rid] = obj
+                except Exception:
+                    continue
+            payload["bodies"][_dt_persist_key(k)] = clean
+        path = _dt_persist_path()
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)  # 原子替换：断电不会留下半个文件
+        return True
+    except Exception as e:
+        log.warning("DevTools 缓存落盘失败: %s", e)
+        return False
+
+
+def _dt_persist_restore() -> int:
+    """启动时从磁盘恢复缓存，返回恢复的目标数。"""
+    if not DT_PERSIST_ENABLED:
+        return 0
+    try:
+        path = _dt_persist_path()
+        if not path.exists():
+            return 0
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        log.warning("DevTools 缓存恢复失败: %s", e)
+        return 0
+    n = 0
+    for k, frames in (data.get("events") or {}).items():
+        key = _dt_persist_parse_key(k)
+        if not key or not isinstance(frames, list):
+            continue
+        with _dt_event_lock:
+            d = deque(maxlen=DT_EVENT_CACHE_MAX)
+            for raw in frames[-DT_EVENT_CACHE_MAX:]:
+                if isinstance(raw, str):
+                    d.append(raw)
+            _dt_event_cache[key] = d
+        n += 1
+    for k, m in (data.get("bodies") or {}).items():
+        key = _dt_persist_parse_key(k)
+        if not key or not isinstance(m, dict):
+            continue
+        with _dt_body_lock:
+            d = OrderedDict()
+            for rid, obj in list(m.items())[-DT_BODY_CACHE_MAX:]:
+                if isinstance(obj, dict):
+                    d[rid] = obj
+            _dt_body_cache[key] = d
+    return n
+
+
+# DevTools 前端 WS 状态上报：原生前端自己 new WebSocket 连 CDP，父页面（同屏壳）
+# 无从得知连接死活。这里在 inspector.html 里轻量包装 window.WebSocket（继承原生，
+# 保持 instanceof / 行为一致），把 open/close 通过 postMessage 报给父窗口。
+# 父窗口据此在「回前台且已断线」时自动重载右侧 iframe 重新建连，消除断线弹窗。
+DT_WS_WATCH_ENABLED = os.environ.get("DT_WS_WATCH", "1") != "0"
+DEVTOOLS_WS_WATCH_SNIPPET = r"""<script id="__cdmpWsWatch">/*__cdmpWsWatch*/
+(function(){
+try{
+if(parent===window)return;  // 只在 iframe 内上报，直链顶层无需
+var Base=window.WebSocket;
+var tracked=[];
+function report(state){try{parent.postMessage({__cdmpWs:state},'*')}catch(e){}}
+var Watched=function(url,protocols){
+  var ws=arguments.length>1?new Base(url,protocols):new Base(url);
+  try{
+    tracked.push(ws);
+    ws.addEventListener('open',function(){report('open')});
+    ws.addEventListener('close',function(){report('close')});
+  }catch(e){}
+  return ws;
+};
+Watched.prototype=Base.prototype;
+Watched.CONNECTING=Base.CONNECTING;Watched.OPEN=Base.OPEN;
+Watched.CLOSING=Base.CLOSING;Watched.CLOSED=Base.CLOSED;
+window.WebSocket=Watched;
+// 浏览器冻结标签页时不会发 close 事件，回前台时主动核验 readyState 补报。
+document.addEventListener('visibilitychange',function(){
+  if(document.visibilityState!=='visible')return;
+  for(var i=0;i<tracked.length;i++){
+    try{if(tracked[i].readyState===Base.CLOSED){report('close');break}}catch(e){}
+  }
+});
+}catch(e){}
+})();
+</script>"""
+
+
+def inject_devtools_ws_watch(text: str) -> str:
+    """在 inspector.html 的 <title> 后注入 WS 状态上报脚本（幂等、可关闭）。"""
+    if not DT_WS_WATCH_ENABLED or not text or "__cdmpWsWatch" in text:
+        return text
+    m = re.search(r"</title\s*>", text, flags=re.I)
+    if not m:
+        return text
+    return text[: m.end()] + DEVTOOLS_WS_WATCH_SNIPPET + text[m.end() :]
+
+
+def inject_devtools_tabbar(text: str) -> str:
+    """在 inspector.html 的 <title> 后注入顶部标签栏脚本（幂等）。"""
+    if not text or "__cdmpTabbar" in text:
+        return text
+    m = re.search(r"</title\s*>", text, flags=re.I)
+    if not m:
+        return text
+    return text[: m.end()] + DEVTOOLS_TAB_SNIPPET + text[m.end() :]
+
+
+
+# ---------- DevTools 前端静态资源缓存 ----------
+# DevTools frontend 的资源内容由 Chrome 内核版本决定，同一实例生命周期内不变。
+# 首次加载需经 manager → 容器内网逐文件拉取（大模块 400~800KB，几十个），
+# 单文件 0.1~0.7s 累加成明显等待。这里做进程内 LRU 缓存 + gzip + ETag，
+# 并在打开同屏页时后台预热入口链，让二次打开与切标签几乎瞬时。
+DT_ASSET_CACHE_MAX = int(os.environ.get("DT_ASSET_CACHE_MAX", "768"))  # 缓存文件数（首屏约 184）
+DT_ASSET_GZIP_MIN = 512  # 小于此值不压缩
+DT_PRECORE_MAX = 400  # 预热依赖图上限，防止异常入口无限展开
+# value = (final_bytes, gz_bytes | None, ctype, etag)
+#   final_bytes：已完成注入、可直接返回的字节（命中时零 CPU）
+#   gz_bytes：预压缩版本，命中且客户端接受 gzip 时直接返回（不在请求路径压缩）
+#   HTML 按 (bare,) 变体缓存：注入随 cdmp_bare 变化，cdmp_lang 由前端脚本读 URL，
+#   不影响注入字节；静态资源 variant=()。
+_dt_asset_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
+_dt_asset_lock = threading.Lock()
+_IMPORT_RE = re.compile(
+    r'(?:from|import)\s*["\']([^"\']+)["\']|import\s*\(\s*["\']([^"\']+)["\']\s*\)'
+)
+
+
+def _dt_asset_key(port: int, cid: str, rest: str, variant: tuple) -> tuple:
+    # 带容器 ID：实例重建后同端口不会命中旧内核版本的资源。
+    return (port, cid, rest, variant)
+
+
+def _dt_asset_get(port: int, cid: str, rest: str, variant: tuple):
+    key = _dt_asset_key(port, cid, rest, variant)
+    with _dt_asset_lock:
+        val = _dt_asset_cache.get(key)
+        if val is None:
+            return None
+        _dt_asset_cache.move_to_end(key)
+        return val
+
+
+def _dt_asset_put(port: int, cid: str, rest: str, variant: tuple, entry: tuple) -> None:
+    key = _dt_asset_key(port, cid, rest, variant)
+    with _dt_asset_lock:
+        _dt_asset_cache[key] = entry
+        _dt_asset_cache.move_to_end(key)
+        while len(_dt_asset_cache) > DT_ASSET_CACHE_MAX:
+            _dt_asset_cache.popitem(last=False)
+
+
+def _dt_asset_etag(raw: bytes) -> str:
+    return '"' + hashlib.sha256(raw).hexdigest()[:24] + '"'
+
+
+def _dt_prepare(raw: bytes, ctype: str, rest: str, bare: bool) -> tuple:
+    """回源字节 → (final, gz, ctype, etag)。同步函数，只在工作线程调用。"""
+    final = raw
+    if raw and "html" in ctype.lower():
+        text = raw.decode("utf-8", "replace")
+        text = relax_devtools_csp(text)
+        if rest == "inspector.html":
+            text = inject_devtools_lang(text)
+            text = inject_devtools_headers_scroll(text)
+            text = inject_devtools_ws_watch(text)
+        if not bare:
+            text = inject_devtools_tabbar(text)
+        final = text.encode("utf-8")
+    elif raw and (rest.endswith("/network.js") or rest == "network.js"):
+        text = raw.decode("utf-8", "replace")
+        injected = inject_devtools_python_menu(text)
+        if injected != text:
+            final = injected.encode("utf-8")
+    etag = _dt_asset_etag(final) if final else ""
+    gz = None
+    if final and len(final) >= DT_ASSET_GZIP_MIN and ctype.lower().startswith(
+        ("text/", "application/javascript", "application/json")
+    ):
+        gz = gzip.compress(final, compresslevel=6)
+    return (final, gz, ctype, etag)
+
+
+def _dt_fetch(ip: str, rest: str):
+    """回源拉一个 DevTools 资源，返回 (raw, ctype)；失败返回 None。"""
+    import urllib.request
+
+    try:
+        req = urllib.request.Request(f"http://{ip}:9222/devtools/{rest}", method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.read(), resp.headers.get("Content-Type", "application/octet-stream")
+    except Exception as e:
+        log.debug("DevTools 回源失败 %s: %s", rest, e)
+        return None
+
+
+# 预热入口：从 inspector.js 出发 BFS 解析 ES module 的 import/export 相对路径，
+# 动态发现整棵依赖树（实测约 184 个模块，覆盖首屏全部面板）。旧版仅预热 10 个
+# 固定文件，其余靠浏览器请求时逐个回源，是首次打开慢的主因。
+DT_PRECORE = ("entrypoints/inspector/inspector.js", "inspector.html")
+
+
+def _dt_discover(port: int, cid: str, ip: str, bare: bool) -> int:
+    """BFS 发现并预热整棵模块依赖树，返回成功缓存的文件数。失败静默。
+
+    注意：seen 在主线程维护、one() 在工作线程只读，deps 合并回主线程后再入队，
+    避免并发改 set 导致竞态；同一批次内可能有重复引用，put 幂等覆盖即可。
+    """
+    seen = set()
+    queue = list(DT_PRECORE)
+    ok = 0
+
+    def one(rest: str):
+        got = _dt_fetch(ip, rest)
+        if not got:
+            return False, []
+        raw, ctype = got
+        variant = (bare,) if "html" in ctype.lower() else ()
+        _dt_asset_put(port, cid, rest, variant, _dt_prepare(raw, ctype, rest, bare))
+        deps = []
+        if rest.endswith(".js") or "javascript" in ctype.lower():
+            text = raw.decode("utf-8", "replace")
+            for m in _IMPORT_RE.finditer(text):
+                ref = m.group(1) or m.group(2)
+                if not ref or not ref.endswith((".js", ".css")):
+                    continue
+                dep = posixpath.normpath(
+                    posixpath.join(posixpath.dirname(rest), ref)
+                )
+                if not dep.startswith("..") and dep not in seen:
+                    deps.append(dep)
+        return True, deps
+
+    while queue and len(seen) < DT_PRECORE_MAX:
+        batch = []
+        for rest in queue:
+            if rest not in seen:
+                seen.add(rest)
+                batch.append(rest)
+        if not batch:
+            break
+        queue = []
+        try:
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                for fetched, deps in pool.map(one, batch):
+                    queue.extend(deps)
+                    ok += 1 if fetched else 0
+        except Exception as e:
+            log.debug("DevTools 预热批次跳过: %s", e)
+            break
+    return ok
+
+
+def _dt_prewarm(port: int, cid: str, ip: str) -> None:
+    """后台预热整棵依赖树：实例打开同屏页时触发，不阻塞页面返回。"""
+    try:
+        n = _dt_discover(port, cid, ip, bare=True)
+        log.info("DevTools 静态资源预热完成: 端口=%s 模块数=%d", port, n)
+    except Exception as e:
+        log.debug("DevTools 预热跳过: %s", e)
+
+
+
+
+# 进程启动：从上次落盘的 dt_cache.json 恢复事件 / body 缓存（重启后重连
+# DevTools 列表不再为空）；进程退出（含 SIGTERM 后的正常清理路径）强制落盘。
+_dt_persist_restore()
+
+import atexit as _atexit
+
+_atexit.register(_dt_persist_flush_now)

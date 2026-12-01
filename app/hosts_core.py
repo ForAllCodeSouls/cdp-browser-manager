@@ -1,0 +1,205 @@
+"""多主机管理 API：主机清单 / 接入令牌。
+
+从 main.py 拆出（2026-12-01 巨型单文件拆分）。底层工具（parse_remote_hosts /
+load_ui_hosts / key_ok 等）仍留在 main.py 供多域共用；本模块只承载路由层，
+所有对 main 的依赖走 `_m()` 运行时访问——测试对 main.API_KEY、
+main.UI_HOSTS_FILE、main.LINK_TOKENS 等打桩因此仍然生效。
+路由由 register(app) 注册到 main 自己的 app 实例。
+"""
+
+import sys
+import json
+import re
+import secrets
+import time
+from pathlib import Path
+from urllib.parse import urlsplit, urlencode
+from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse
+
+
+def _m():
+    return sys.modules.get("app.main") or sys.modules["main"]
+
+
+async def api_hosts(request: Request):
+    """主机列表（免鉴权，供面板在输入密钥前判断是否需要鉴权）。
+
+    未通过本机鉴权时不泄露远端主机信息，只返回 needs_key。
+    removable=True 表示是面板里添加的，可在界面删除；
+    环境变量 _m().REMOTE_HOSTS 配置的主机需在服务端修改。
+    """
+    needs_key = bool(_m().API_KEY) and not _m().key_ok(
+        request.headers.get("x-api-key") or request.query_params.get("key", "")
+    )
+    with _m()._STORE_LOCK:
+        ui_ids = {h["id"] for h in _m().UI_REMOTE_HOSTS}
+    return {
+        "auth_required": bool(_m().API_KEY),
+        "needs_key": needs_key,
+        "hosts": [] if needs_key else [
+            {"id": "local", "name": "本机", "base": "", "removable": False}
+        ] + [
+            {"id": h["id"], "name": h["name"], "base": h["base"],
+             "removable": h["id"] in ui_ids}
+            for h in _m().REMOTE_HOSTS
+        ],
+    }
+
+
+def _derive_host_id(base: str) -> str:
+    """从地址推导一个不冲突的主机标识，如 b.example.com -> b-example-com。"""
+    host = (urlsplit(base).hostname or "").lower()
+    slug = re.sub(r"[^a-z0-9_-]+", "-", host).strip("-")[:24] or "host"
+    with _m()._STORE_LOCK:
+        existing = {h["id"] for h in _m().REMOTE_HOSTS} | {"local"}
+    hid, n = slug, 2
+    while hid in existing:
+        hid = f"{slug}-{n}"
+        n += 1
+    return hid
+
+
+def _probe_remote(base: str, key: str):
+    """添加前先试连远端 /api/list，验证地址可达且密钥正确。"""
+    probe = {"id": "probe", "name": "probe", "base": base, "key": key}
+    status, raw, _ = _m().remote_request(probe, "/api/list", "GET", None, 10.0)
+    body = json.loads(raw.decode("utf-8", "replace"))
+    if status != 200 or not isinstance(body, dict) or "instances" not in body:
+        raise ValueError(f"远端返回异常（HTTP {status}）")
+
+
+async def api_hosts_add(request: Request):
+    """面板添加远程主机：粘贴对方面板「远程接入」生成的连接串（地址|令牌）。"""
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+    link = str(payload.get("link") or "").strip()
+    if link:
+        # 连接串格式：地址|令牌（令牌可为空，对方未启用鉴权时允许）
+        if "|" not in link:
+            raise HTTPException(
+                status_code=400,
+                detail="连接串格式应为：地址|令牌，例如 https://b.example.com|令牌",
+            )
+        base, key = link.split("|", 1)
+        payload = {"base": base.strip(), "key": key.strip()}
+    base = str(payload.get("base") or "").strip().rstrip("/")
+    key = str(payload.get("key") or "").strip()
+    name = str(payload.get("name") or "").strip()
+    if not base.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="地址必须以 http:// 或 https:// 开头")
+    try:
+        await _m().run_in_threadpool(_probe_remote, base, key)
+    except Exception as e:
+        text = str(e)
+        if "401" in text or "Unauthorized" in text:
+            raise HTTPException(
+                status_code=400,
+                detail="远端开启了 _m().API_KEY 鉴权，但连接串里的令牌无效",
+            )
+        raise HTTPException(
+            status_code=400, detail="无法连接远端面板，请确认地址与网络可达：" + text
+        )
+    hid = str(payload.get("id") or "").strip() or _derive_host_id(base)
+    try:
+        entry = _m().valid_host_entry({
+            "id": hid, "name": name or (urlsplit(base).hostname or hid), "base": base, "key": key,
+        })
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    with _m()._STORE_LOCK:
+        _m().UI_REMOTE_HOSTS[:] = [h for h in _m().UI_REMOTE_HOSTS if h["id"] != entry["id"]]
+        _m().UI_REMOTE_HOSTS.append(entry)
+        saved = _m().save_ui_hosts()
+        _m().reload_hosts()
+    if not saved:
+        _m().log.warning("远程主机 %s 已加入内存但未能写入 %s（检查 DATA_DIR 挂载）", entry["id"], _m().UI_HOSTS_FILE)
+    _m().log.info("面板添加远程主机 %s -> %s", entry["id"], entry["base"])
+    return {"ok": True, "host": {"id": entry["id"], "name": entry["name"], "base": entry["base"]}}
+
+
+async def api_hosts_delete(host_id: str, request: Request):
+    """删除面板添加的远程主机（只移除接入关系，远端实例不受影响）。"""
+    with _m()._STORE_LOCK:
+        before = len(_m().UI_REMOTE_HOSTS)
+        _m().UI_REMOTE_HOSTS[:] = [h for h in _m().UI_REMOTE_HOSTS if h["id"] != host_id]
+        if len(_m().UI_REMOTE_HOSTS) == before:
+            raise HTTPException(
+                status_code=400,
+                detail="该主机不是面板添加的（环境变量 _m().REMOTE_HOSTS 配置的需在服务端修改）",
+            )
+        _m().save_ui_hosts()
+        _m().reload_hosts()
+    _m().log.info("面板删除远程主机 %s", host_id)
+    return {"ok": True}
+
+
+async def api_link_tokens(request: Request):
+    """列出本机接入令牌（被控端）。已生成令牌的掩码摘要不回传完整值。"""
+    if _m().API_KEY and not _m().key_ok(
+        request.headers.get("x-api-key") or request.query_params.get("key", "")
+    ):
+        raise HTTPException(status_code=401, detail="API 密钥无效或缺失")
+    with _m()._STORE_LOCK:
+        tokens = [
+            {"masked": t[:10] + "…" + t[-6:], "created": int((m or {}).get("created", 0)), "token": t}
+            for t, m in _m().LINK_TOKENS.items()
+        ]
+    return {"auth_required": bool(_m().API_KEY), "tokens": tokens}
+
+
+async def api_link_token_create(request: Request):
+    """生成本机接入令牌：给其他主机的面板粘贴连接串（本机地址|令牌）用。"""
+    if _m().API_KEY and not _m().key_ok(
+        request.headers.get("x-api-key") or request.query_params.get("key", "")
+    ):
+        raise HTTPException(status_code=401, detail="API 密钥无效或缺失")
+    token = secrets.token_hex(24)
+    with _m()._STORE_LOCK:
+        _m().LINK_TOKENS[token] = {"created": int(time.time())}
+        saved = _m().save_link_tokens()
+    if not saved:
+        raise HTTPException(
+            status_code=500,
+            detail="令牌保存失败（数据目录不可写），请检查 DATA_DIR 挂载",
+        )
+    _m().log.info("生成新的本机接入令牌（当前共 %d 个）", len(_m().LINK_TOKENS))
+    return {"ok": True, "token": token, "created": int(time.time())}
+
+
+async def api_link_token_revoke(request: Request, token: str = ""):
+    """吊销接入令牌：token 为空时吊销全部。吊销后旧连接串立即失效。"""
+    if _m().API_KEY and not _m().key_ok(
+        request.headers.get("x-api-key") or request.query_params.get("key", "")
+    ):
+        raise HTTPException(status_code=401, detail="API 密钥无效或缺失")
+    with _m()._STORE_LOCK:
+        if token:
+            if token not in _m().LINK_TOKENS:
+                raise HTTPException(status_code=404, detail="令牌不存在或已吊销")
+            del _m().LINK_TOKENS[token]
+        else:
+            _m().LINK_TOKENS.clear()
+        _m().save_link_tokens()
+    _m().log.info("吊销接入令牌%s（剩余 %d 个）", "全部" if not token else " " + token[:10] + "…", len(_m().LINK_TOKENS))
+    return {"ok": True}
+
+def register(app):
+    """原装饰器声明（拆分前在 main.py）：
+    @app.get("/api/hosts")
+    @app.post("/api/hosts")
+    @app.delete("/api/hosts/{host_id}")
+    @app.get("/api/link/token")
+    @app.post("/api/link/token")
+    @app.delete("/api/link/token")
+    """
+    app.add_api_route('/api/hosts', api_hosts, methods=["GET"])
+    app.add_api_route('/api/hosts', api_hosts_add, methods=["POST"])
+    app.add_api_route('/api/hosts/{host_id}', api_hosts_delete, methods=["DELETE"])
+    app.add_api_route('/api/link/token', api_link_tokens, methods=["GET"])
+    app.add_api_route('/api/link/token', api_link_token_create, methods=["POST"])
+    app.add_api_route('/api/link/token', api_link_token_revoke, methods=["DELETE"])

@@ -7,13 +7,15 @@
 import re
 import unittest
 from pathlib import Path
+from test_support import read_main_source, read_index_source
 
 ROOT = Path(__file__).resolve().parent
-INDEX = (ROOT / "app" / "templates" / "index.html").read_text(encoding="utf-8")
+INDEX = read_index_source()
 
-# 取出 <style> 与 <script> 便于分段断言
-CSS = "\n".join(re.findall(r"<style>(.*?)</style>", INDEX, re.S))
-JS = "\n".join(re.findall(r"<script>(.*?)</script>", INDEX, re.S))
+# 取出样式与脚本便于分段断言：CSS/JS 已拆到 app/static/，走 test_support 视图
+from test_support import read_panel_js, read_panel_css
+CSS = read_panel_css()
+JS = read_panel_js()
 
 
 class ToolMenuTests(unittest.TestCase):
@@ -206,14 +208,14 @@ class DevToolsDrawerTests(unittest.TestCase):
         self.assertIn("/targets", JS)
 
     def test_backend_devtools_proxy(self):
-        main = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
+        main = read_main_source()
         self.assertIn("def relax_devtools_csp(", main)
         self.assertIn('@app.api_route("/{port:int}/devtools/{rest:path}"', main)
         self.assertIn("Content-Security-Policy", main)
 
     def test_backend_activates_target_for_direct_link(self):
         # 直链打开 inspector.html 时后端兜底激活目标标签，避免「此标签页不活跃」。
-        main = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
+        main = read_main_source()
         self.assertIn('rest == "inspector.html"', main)
         self.assertIn("/devtools/page/", main)
         self.assertIn('"/json/activate/"', main)
@@ -233,7 +235,7 @@ class DevToolsDrawerTests(unittest.TestCase):
 
     def test_backend_ws_normalizer_fallback(self):
         # 后端兜底：即便浏览器缓存旧 JS 传来完整 ws://，注入的脚本也会剥掉前缀。
-        main = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
+        main = read_main_source()
         self.assertIn("def inject_devtools_ws_normalizer(", main)
         self.assertIn("DEVTOOLS_WS_NORMALIZER", main)
         self.assertIn("text = inject_devtools_ws_normalizer(text)", main)
@@ -246,7 +248,7 @@ class NativeDevToolsCleanTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.main_src = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
+        cls.main_src = read_main_source()
 
     def test_enhance_injection_removed(self):
         for token in ("DEVTOOLS_ENHANCE_SNIPPET", "inject_devtools_enhance",
@@ -268,7 +270,7 @@ class DevToolsTabbarTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.main = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
+        cls.main = read_main_source()
         cls.js = JS
 
     def test_snippet_injected_in_both_proxies(self):
@@ -336,7 +338,8 @@ class I18nTests(unittest.TestCase):
     def test_lang_hot_switch_no_reload(self):
         # 主应用语言切换是纯热更新，不刷新页面
         self.assertIn("function applyLang(lang)", JS)
-        self.assertIn("function setLang(lang) { applyLang(lang); }", JS)
+        # 语言热切换仍是纯前端；pushPrefs 只做跨主机偏好同步，不刷新页面。
+        self.assertIn("function setLang(lang) { applyLang(lang); pushPrefs(); }", JS)
         self.assertNotIn("location.reload", JS)
         self.assertIn("currentLang", JS)
 
@@ -346,7 +349,7 @@ class PythonCopyInjectionTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.main_src = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
+        cls.main_src = read_main_source()
 
     def test_anchor_and_snippet_present(self):
         self.assertIn('DEVTOOLS_PY_ANCHOR = "this.appendCopyAsPreloadItem(o,t)"', self.main_src)
@@ -410,7 +413,7 @@ class CapturePanelRemovedTests(unittest.TestCase):
 
     def test_native_python_copy_kept(self):
         # 原生 DevTools 右键「复制为 Python」注入保留在后端，不受影响。
-        main = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
+        main = read_main_source()
         self.assertIn("DEVTOOLS_PY_SNIPPET", main)
         self.assertIn("appendCopyAsPreloadItem", main)
 
@@ -435,7 +438,7 @@ class SelfBuiltPanelsRemovedTests(unittest.TestCase):
 
     def test_backend_devtools_proxy_kept(self):
         # 原生 DevTools 所需的同源代理与 ws 修正必须保留。
-        main = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
+        main = read_main_source()
         self.assertIn("@app.api_route(\"/{port:int}/devtools/{rest:path}\"", main)
         self.assertIn("def inject_devtools_ws_normalizer(", main)
 
@@ -446,7 +449,7 @@ class IntegratedDevToolsPageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.page = (ROOT / "app" / "templates" / "devtools.html").read_text(encoding="utf-8")
-        cls.main = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
+        cls.main = read_main_source()
 
     def test_page_has_dual_panes(self):
         # 左侧画面 + 右侧 DevTools 两个 iframe，无自研面板。

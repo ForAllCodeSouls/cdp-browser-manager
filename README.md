@@ -93,6 +93,7 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
     - **鼠标坐标按真实视口换算**：画质档会把画面缩小（省流 960×540 / 均衡 1280×720），后端随帧推送浏览器真实视口尺寸，前端先扣除 `object-fit: contain` 的留白、再按比例换算成 CDP 坐标，因此点击位置与 VNC 一致；拖出画面边界再松开时坐标钳制到边缘并补发释放事件，不会卡在按下态。鼠标移动事件按帧合并，WS 意外断开会自动重连，切换实例或标签时会作废旧连接避免画面串台。
 - **VNC 刷新速度（全局、随时可改）**：完整内核实例详情栏里有「VNC 刷新」下拉，可选 标准 / 快速 / 极速，控制容器内 `x11vnc` 的采集节流（`-wait` 轮询间隔 / `-defer` 合并延迟）：标准 20/30ms（x11vnc 默认，约 30fps 上限）、快速 10/10ms、极速 0/0ms（画面一变就推，最跟手，连续动画时 CPU 与带宽明显上升）。**全局统一、点一下立刻对所有主机所有运行实例生效**：manager 通过 `x11vnc -R wait/defer` 热改运行中的实例，无需重建、画面不断开；档位持久化到服务端数据目录（`vnc_refresh.json`），新建实例自动沿用上次选择，manager 重启后也会重新热改到已保存档位。前端 noVNC 的 `quality` / `compression` 只影响清晰度与带宽，改不了帧率；无头实例没有 VNC，不显示该下拉。
 - **监控主面板**：入口是**实例列表标题行右侧的网格图标按钮**（打开时高亮），进入后网格同屏显示所有勾选实例的实时画面；**左侧实例列表保留**，可在监控模式下继续切换预览、筛选主机、拖实例进网格。左侧每个 sid 旁有「预览」**滑动开关**，拨到开即加入监控、拨到关即移出（勾选保存在浏览器本地）。**面板开关状态同样持久化**：停在监控视图时刷新页面会自动回到监控面板，不会掉回普通视图。监控走 **CDP 抓屏的专用监控档**（640×360 / 低码率 / 约 1 帧/秒限帧），多路并发也不会卡顿，完整内核与无头实例都能看；该档位不在画质三档里，避免误选。远端实例的画面同样走 `/remote/<host>` 代理接入。除滑动开关外，实例列表项也**可以直接拖进监控网格**加入预览；网格里的卡片可拖动排序，顺序保存在浏览器本地。卡片采用独立描边 + 状态灯的网格样式，画面区与信息栏分层更清晰。
+      - **预览勾选跨主机实时同步**：多台主机互相连接后，任一端拨动某实例的「预览」开关，另一端立即跟着勾选/取消同一个 sid（sid 是 uuid4，跨主机唯一）。清单持久化在服务端 `DATA_DIR/monitor_sids.json`（manager 重启不丢），用逻辑时钟 rev 做并发合并——**两端同时勾选不同 sid 时互不覆盖**（按 sid 独立版本合并，旧版整清单 last-write-wins 会丢先写的那个）。勾选变更 push 到本机 + 所有已配远端，写入方 manager 通过 `/ws/state` 广播通道（断开自动重连）毫秒级推给它自己连接的面板；5 秒 pull 保留为断线兜底。连接是单向的（本机配了远端、远端未必配本机）也能收敛一致，某台离线不影响其它主机。
 - **侧栏显隐**：左侧实例列表右边缘是一条**细线 sash**（平时低调融入边框，鼠标悬停时高亮加粗并浮出**三叠波浪纹**图标，无方框无阴影；窄屏横条下波浪自动旋转 90°），点它可**全局隐藏/显示列表**，普通视图和监控面板都生效；隐藏后画面/监控网格占满全宽，细线移到最左边仍可点回来。顶栏不再放「侧栏」按钮。状态持久化到浏览器本地，刷新后保持。
 - **滚动条样式**：管理页与只读观看页统一使用深色细滚动条，覆盖侧栏、弹窗、列表等所有滚动区域，不会在深色界面里出现浏览器默认的亮色滚动条。
 - **实例列表顺序与筛选**：本机实例排在前面、其它主机的排在后面，各自按创建时间倒序（最新创建的在前）；创建时间取容器实际创建时间，manager 重启恢复后排序依然稳定。列表上方有「全部 / 本机 / 各远程主机」筛选标签，点一下只看该主机的实例，选择保存在浏览器本地。列表按用户目录模式分成 **「临时实例」/「持久实例」两组**，点组标题可折叠/展开，折叠状态刷新后保持；**每组标题右侧都有新建 + 停止两个图标按钮**，且只作用于本组：临时组的新建只创建临时实例、停止只列临时实例；持久组的新建只创建持久实例（可选新建目录或复用已有目录）、停止只列持久实例，顶栏不再放这两个按钮。点停止会弹确认框，**默认全选当前组实例**，每条列出完整浏览器信息（完整 sid、状态、内核、目录模式与目录名、所属主机、CDP/VNC/noVNC 端口、CDP 与 VNC 地址、VNC 刷新档、创建时间、容器名），取消勾选即可只停选中实例，本机与远端实例一起处理，持久目录保留不删除。
@@ -130,6 +131,13 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
   - 自检：`node test_devtools_ui.js`、`node test_capture_panel.js`、`node test_devtools_full.js`、`node test_devtools_tabs.js`、`node test_devtools_page.js`（需 jsdom）验证整合页双栏/标签栏联动/dock 折叠/有头无头画面、原生 URL/语言热切换、直链标签栏切换/新建/关闭，以及自研面板确已移除
 - **多语言（中 / 英 / 日，即时切换）**：顶栏工具栏「语言」下拉可切换界面语言，当前页**即时生效、无需刷新或重开窗口**，选择持久化到 localStorage（`cdpLang`）。采用 DOM 文本节点翻译 + MutationObserver 覆盖动态内容，切换后所有可见文案即时更新，不 reload 页面、不打断抓包或调试。
 - **主题与快捷键**：顶栏工具菜单切换深色/浅色主题（存 localStorage）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
+- **面板偏好跨主机同步（2026-12-01 新增）**：主题、语言、主机筛选、分组折叠四类 UI 偏好不再只存本地——任一面板切换后推送到本机 + 所有已连远端，另一端即时应用（`applyingRemotePrefs` 防 A→B→A 回环）。服务端 `/api/prefs` 用独立 rev 做 last-write-wins，字段白名单校验；与监控勾选共用 `/ws/state` 广播和 5 秒 pull 兜底，断线重连后状态收敛。
+- **状态通道心跳与增量 pull（2026-12-01 新增）**：`/ws/state` 每 25 秒发一次应用层 ping，前端回 pong；客户端静默断连（网络切换/休眠）连续 3 次超时才判死清理，避免僵尸连接占用资源。`GET /api/monitor/sids?rev=N` 与 `/api/prefs?rev=N` 在无变化时只回 `{"unchanged":true,rev}`，省去多主机 N×M 轮询的整份数据传输。
+- **巨型单文件拆分（2026-12-01 续）**：继 `devtools_core.py` 之后，又把通用持久化（`store_core.py`）、脚本注入（`scripts_core.py`）、定时任务（`schedules_core.py`）、多主机/令牌 API（`hosts_core.py`）、分享 API（`share_core.py`）共 5 个域拆出，`main.py` 从 5050 行降到 4199 行。拆分模块通过 `register(app)` 把路由注册到调用方的 app 实例（兼容 `import main` 与 `import app.main` 双实例），对 main 的依赖走 `_m()` 运行时访问，保证测试对 `main.X` 的 patch 仍生效。监控同步域因双实例 patch 冲突保留在 main。
+- **写操作审计全覆盖（2026-12-02 新增）**：纯 ASGI 中间件 `AuditWriteMiddleware` 对所有 POST/PUT/DELETE 自动落一条 `http.<method>` 审计（含路径与状态码），hosts / 接入令牌 / 分享 / 注入 / 定时任务 / 实例启停 / 批量执行等约 30 个此前无审计的写路由一次覆盖。处理器手动 `audit()` 过的请求由 `AUDIT_DONE`（ContextVar）去重；监控勾选 / 偏好 / 票据等高频同步路由跳过。`/remote/<host>/` 代理写操作归属到对应远端主机。
+- **密钥票据化（2026-12-02 新增）**：URL（WS / iframe / 弹窗）不再携带长期 API key——面板先 `POST /api/ticket` 用密钥换短期票据（默认 60 秒、TTL 内可重用支持 WS 重连），URL 只带 `ticket=`。票据仅存内存、重启全失效，泄漏窗口压到 TTL 内；`key_ok` 与 `query_key_ok` 统一接受票据，所有 HTTP / WS 校验点零改动。票据换不到时前端回退 key，行为不回退。
+- **DevTools 缓存落盘（2026-12-02 新增）**：事件回放缓存与 response body 缓存节流写入 `DATA_DIR/dt_cache.json`（原子替换、单 body 512KB 上限、目标数上限 24），manager 重启后自动恢复——重连 DevTools 列表不再为空，彻底解决「重启后连上去又空了」。`DT_PERSIST=0` 可关闭。
+- **前端拆分（2026-12-02 新增）**：`index.html` 从 6851 行瘦身到约 740 行的模板壳；CSS 拆到 `app/static/panel.css`，约 5000 行 JS 按视图拆成 `app/static/js/01-i18n.js` ~ `06-boot.js` 六个模块（经典 script 顺序加载，共享全局作用域）。`/static/*` 路由以 `no-cache` + ETag 服务，升级后绝不会用到旧版脚本。jsdom 测试经 `test_support.js` 的 `loadPanelScripts()` 注入全部拆分脚本。
 - **批量执行 JavaScript**：对所有实例当前标签页并发生发同一段 `Runtime.evaluate`，逐条显示成功值与错误
 - **脚本片段库**：保存常用 JS 片段，一键载入到批量执行或 CDP 控制台
 - **实例配置模板**：把内核、目录模式、画质、代理等保存成模板，一键回填到新建弹窗
@@ -484,18 +492,26 @@ docker compose up -d
 改完代码可以先在本地跑一遍静态检查，确认没有低级错误再提交：
 
 ```bash
-python -m py_compile app/main.py app/scripts_builtin.py app/stealth.py   # 后端语法
+python -m py_compile app/main.py app/devtools_core.py app/store_core.py app/scripts_core.py app/schedules_core.py app/hosts_core.py app/share_core.py app/scripts_builtin.py app/stealth.py   # 后端语法（含全部拆分模块）
+python -m unittest discover -s . -p "test_*.py"  # 全部 Python 测试（含 monitor/prefs 同步、WS 心跳、增量 pull、回放健壮性）
 python test_multihost.py                          # 多主机/鉴权自测（纯逻辑；装了 fastapi+httpx 会连 mock 远端跑完整集成测试）
-python -m unittest test_inject -v                 # 脚本注入静态自检
-python -m unittest test_inject_api -v             # 脚本注入 API 层测试（需 fastapi+httpx，不依赖 Docker）
-python -m unittest test_ui -v                     # UI 信息架构与主题兼容自检
 node test_devtools_ui.js                          # 原生 DevTools 入口/URL/语言热切换自检（需 npm i jsdom）
-node test_capture_panel.js                        # 自研抓包面板已移除验证（需 jsdom）
-node test_devtools_full.js                        # 自研九面板已移除验证（需 jsdom）
+node test_monitor_sync_ui.js                      # 监控勾选跨主机同步自检
+node test_prefs_sync_ui.js                        # 面板偏好跨主机同步 + WS 心跳回 pong 自检
+node test_tickets_ui.js                           # 密钥票据化前端逻辑自检（票据优先、回退 key）
+python -m unittest test_state_ws_heartbeat -v      # WS 心跳/增量 pull 契约（含在上条 discover 中）
+python -m unittest test_audit_middleware -v        # 写操作审计全覆盖契约（含在上条 discover 中）
+python -m unittest test_dt_persist -v              # DevTools 缓存落盘契约（含在上条 discover 中）
+node test_e2e_browser.js                          # 真浏览器 E2E 烟测（需 playwright-core + Edge/Chrome）
+node test_e2e_multihost.js                        # 真浏览器双面板跨主机 E2E（需 playwright-core + Edge/Chrome）
 bash -n start.sh upgrade.sh                       # 启动/升级脚本
 docker compose config -q                          # Compose 配置
 curl -fsS http://127.0.0.1:8000/api/health        # 启动后探针
 ```
+
+> 源码断言类测试通过 `test_support.py` / `test_support.js` 读取「逻辑源码视图」（main.py + 拆分模块拼接），
+> 因此 DevTools 纯逻辑拆到 `app/devtools_core.py` 后断言仍然有效。Dockerfile 用 `COPY app/ /app/`，
+> 新模块随 manager 镜像一起部署，启动命令 `uvicorn main:app` 不变。
 
 ## 故障排查
 

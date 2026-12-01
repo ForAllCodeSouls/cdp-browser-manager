@@ -2,13 +2,14 @@
 // 在 jsdom 里以真实 inspector.html URL 运行，验证渲染、切换、新建、关闭、语言热切换。
 const fs = require('fs');
 const path = require('path');
+const { readMainSource } = require("./test_support");
 const { JSDOM, VirtualConsole } = require('jsdom');
 
 let pass = 0, fail = 0;
 function ok(cond, msg) { if (cond) { pass++; } else { fail++; console.log('  FAIL: ' + msg); } }
 
 const root = __dirname;
-const mainSrc = fs.readFileSync(path.join(root, 'app', 'main.py'), 'utf8');
+const mainSrc = readMainSource();
 const m = mainSrc.match(/DEVTOOLS_TAB_SNIPPET = r"""([\s\S]*?)"""/);
 if (!m) { console.error('无法提取 DEVTOOLS_TAB_SNIPPET'); process.exit(1); }
 const snippet = m[1]

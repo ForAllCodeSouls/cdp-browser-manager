@@ -21,6 +21,8 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault("DATA_DIR", tempfile.mkdtemp(prefix="dt-e2e-"))
 os.environ.pop("API_KEY", None)
 sys.path.insert(0, ROOT)
+# 与 test_dt_cache 一致：顶层导入 app 目录，保证 main / devtools_core 只有一份实例。
+sys.path.insert(0, os.path.join(ROOT, "app"))
 
 try:
     from fastapi.testclient import TestClient
@@ -33,7 +35,8 @@ _real_thread = threading.Thread
 threading.Thread = lambda *a, **kw: SimpleNamespace(start=lambda: None)
 try:
     with mock.patch("docker.from_env", return_value=mock.MagicMock()):
-        import app.main as main
+        import main
+        import devtools_core as _dcore
 finally:
     threading.Thread = _real_thread
 
@@ -234,8 +237,8 @@ class DevToolsE2ETests(unittest.TestCase):
             if rest in graph:
                 return graph[rest], "text/javascript"
             return None
-        with mock.patch.object(main, "DT_PRECORE", ("entrypoints/inspector/inspector.js",)), \
-                mock.patch.object(main, "_dt_fetch", side_effect=fetch):
+        with mock.patch.object(_dcore, "DT_PRECORE", ("entrypoints/inspector/inspector.js",)), \
+                mock.patch.object(_dcore, "_dt_fetch", side_effect=fetch):
             n = main._dt_discover(self.port, self.cid, "10.0.0.9", bare=True)
         self.assertEqual(n, len(graph))
         for rest in graph:

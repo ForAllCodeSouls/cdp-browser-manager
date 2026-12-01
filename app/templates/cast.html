@@ -140,9 +140,31 @@
             ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
     }
     function authHeaders() { return apiKey ? { "X-API-Key": apiKey } : {}; }
+    // 密钥票据：本机 guard 支持 ?ticket=（POST /api/ticket 换的短期凭据），
+    // WS URL 里不再带长期 key，避免泄漏进浏览器历史 / 访问日志 / Referer。
+    // 换不到（跨源嵌入、服务端无票据接口）时回退 key，行为与旧版一致。
+    let uiTicket = { v: "", exp: 0 };
+    function ticketValid() { return !!(uiTicket.v && Date.now() < uiTicket.exp); }
+    async function refreshTicket() {
+        if (!apiKey) return;
+        try {
+            const res = await fetch("/api/ticket", {
+                method: "POST", headers: authHeaders()
+            });
+            if (res.ok) {
+                const r = await res.json();
+                if (r && r.ticket) {
+                    uiTicket.v = r.ticket;
+                    uiTicket.exp = Date.now() + Math.max(10, parseInt(r.ttl, 10) || 60) * 1000;
+                }
+            }
+        } catch (e) { /* 跨源嵌入等情况：继续用 key */ }
+    }
     function keyQuery(url) {
         if (!apiKey) return url;
-        return url + (url.includes("?") ? "&" : "?") + "key=" + encodeURIComponent(apiKey);
+        const k = ticketValid() ? "ticket" : "key";
+        const v = ticketValid() ? uiTicket.v : apiKey;
+        return url + (url.includes("?") ? "&" : "?") + k + "=" + encodeURIComponent(v);
     }
     // 远端实例：实例级 API 必须走本机 /remote/<host> 前缀，由 manager 代理到那台主机。
     function scopeUrl(url) {
@@ -548,6 +570,7 @@
         pollTimer = setInterval(refreshTargets, 2500);
     }
     load();
+    refreshTicket(); // 先换票据再建 WS：connect 时 keyQuery 已可用 ticket
     window.addEventListener("beforeunload", () => {
         if (pollTimer) clearInterval(pollTimer);
         if (ws) { try { ws.close(); } catch (e) {} }

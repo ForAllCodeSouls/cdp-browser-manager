@@ -1,0 +1,207 @@
+        const $ = (id) => document.getElementById(id);
+
+        // ---- 全应用多语言（中 / 英 / 日）----
+        // 采用 DOM 文本节点自动翻译：key 为界面原文（中文），value 为其它语言。
+        // 这样无需改动海量 onclick/innerHTML，静态与动态插入的文案都能即时切换；
+        // 切回中文时从 WeakMap 恢复原文。字典未收录的中文保持原样，不影响功能。
+        const I18N = {
+            "CDP Browser Manager": {en:"CDP Browser Manager", ja:"CDP ブラウザマネージャー"},
+            "完整 / 无头双内核 · VNC / CDP 抓屏可切换 · 用户目录可临时/持久": {en:"Full / headless dual engine · switchable VNC / CDP capture · temporary or persistent profiles", ja:"フル/ヘッドレス双眼 · VNC/CDP 画面切替可 · プロファイル一時/永続"},
+            "仅限合法授权的自动化测试与内网使用，禁止用于任何非法用途": {en:"For authorized automation and internal use only. Illegal use is prohibited.", ja:"正規に許可された自動テストと社内利用のみ。不正利用は禁止です。"},
+            "运行日志": {en:"Logs", ja:"ログ"},
+            "开发者工具": {en:"Dev Tools", ja:"開発ツール"},
+            "密钥": {en:"Key", ja:"キー"},
+            "远程": {en:"Remote", ja:"リモート"},
+            "分享": {en:"Share", ja:"共有"},
+            "设置": {en:"Settings", ja:"設定"},
+            "屏幕锁": {en:"Screen Lock", ja:"画面ロック"},
+            "工具": {en:"Tools", ja:"ツール"},
+            "更多工具：自动化 / 运维治理 / 录制 / 界面": {en:"More tools: automation / operations / recording / UI", ja:"その他のツール: 自動化 / 運用 / 録画 / UI"},
+            "打开/收起右侧运行日志": {en:"Show/hide the runtime logs panel", ja:"実行ログパネルの表示/非表示"},
+            "实例列表（点击切换画面）": {en:"Instances (click to switch view)", ja:"インスタンス一覧（クリックで切替）"},
+            "持久用户目录（保留登录态）": {en:"Persistent profiles (keep login state)", ja:"永続プロファイル（ログイン状態を保持）"},
+            "暂无可显示的画面": {en:"No view available", ja:"表示できる画面がありません"},
+            "点击实例列表，或点「临时实例」右侧的 + 新建": {en:"Click an instance, or press + next to “Temporary” to create one", ja:"インスタンスをクリック、または「一時インスタンス」の + で作成"},
+            "画面已锁定": {en:"Screen locked", ja:"画面がロックされています"},
+            "解锁画面": {en:"Unlock screen", ja:"画面のロックを解除"},
+            "收起右侧面板": {en:"Collapse the right panel", ja:"右パネルを折りたたむ"},
+            "原生 DevTools ↗": {en:"Native DevTools ↗", ja:"ネイティブ DevTools ↗"},
+            "开始抓包": {en:"Start capture", ja:"傍受開始"},
+            "停止抓包": {en:"Stop capture", ja:"傍受停止"},
+            "未连接": {en:"Disconnected", ja:"未接続"},
+            "抓包中": {en:"Capturing", ja:"傍受中"},
+            "元素": {en:"Elements", ja:"要素"},
+            "控制台": {en:"Console", ja:"コンソール"},
+            "源码": {en:"Sources", ja:"ソース"},
+            "网络": {en:"Network", ja:"ネットワーク"},
+            "性能": {en:"Performance", ja:"パフォーマンス"},
+            "内存": {en:"Memory", ja:"メモリ"},
+            "应用": {en:"Application", ja:"アプリケーション"},
+            "安全": {en:"Security", ja:"セキュリティ"},
+            "设备": {en:"Devices", ja:"デバイス"},
+            "CDP台": {en:"CDP Console", ja:"CDP コンソール"},
+            "工具": {en:"Tools", ja:"ツール"},
+            "录制中": {en:"Recording", ja:"録画中"},
+            "清空": {en:"Clear", ja:"クリア"},
+            "请求操作": {en:"Request actions", ja:"リクエスト操作"},
+            "复制为 cURL (bash)": {en:"Copy as cURL (bash)", ja:"cURL としてコピー (bash)"},
+            "复制为 cURL (cmd)": {en:"Copy as cURL (cmd)", ja:"cURL としてコピー (cmd)"},
+            "复制为 Python (requests)": {en:"Copy as Python (requests)", ja:"Python としてコピー (requests)"},
+            "复制为 Python (httpx)": {en:"Copy as Python (httpx)", ja:"Python としてコピー (httpx)"},
+            "复制请求地址": {en:"Copy request URL", ja:"リクエスト URL をコピー"},
+            "编辑并重新发送": {en:"Edit and resend", ja:"編集して再送信"},
+            "扫描此请求敏感信息": {en:"Scan this request for secrets", ja:"このリクエストをスキャン"},
+            "编辑并重新发送": {en:"Edit and resend", ja:"編集して再送信"},
+            "发送": {en:"Send", ja:"送信"},
+            "取消": {en:"Cancel", ja:"キャンセル"},
+            "方法": {en:"Method", ja:"メソッド"},
+            "请求头（JSON）": {en:"Request headers (JSON)", ja:"リクエストヘッダ (JSON)"},
+            "请求体": {en:"Request body", ja:"リクエスト本文"},
+            "敏感信息扫描": {en:"Secret scan", ja:"シークレット検査"},
+            "批量导出脚本": {en:"Batch export scripts", ja:"スクリプトを一括書き出し"},
+            "请求编辑重放": {en:"Request edit & replay", ja:"リクエスト編集と再生"},
+            "API 触发重放": {en:"API trigger replay", ja:"API トリガー再生"},
+            "立即扫描": {en:"Scan now", ja:"今すぐ検査"},
+            "Python 脚本": {en:"Python script", ja:"Python スクリプト"},
+            "开启/关闭拦截": {en:"Toggle interception", ja:"傍受の切替"},
+            "关闭": {en:"Close", ja:"閉じる"},
+            "语言": {en:"Language", ja:"言語"},
+            "中文": {en:"Chinese", ja:"中国語"},
+            "英文": {en:"English", ja:"英語"},
+            "日文": {en:"Japanese", ja:"日本語"},
+            "主题": {en:"Theme", ja:"テーマ"}
+        };
+        let currentLang = "zh";
+        try { currentLang = localStorage.getItem("cdpLang") || "zh"; } catch (e) {}
+        const _i18nText = new WeakMap();
+        const _i18nAttr = new WeakMap();
+        let _i18nApplying = false;
+        function i18nLookup(text) {
+            const t = String(text || ""), hit = I18N[t];
+            return (hit && hit[currentLang]) ? hit[currentLang] : null;
+        }
+        function i18nWalk(node) {
+            if (!node) return;
+            if (node.nodeType === 3) {
+                const raw = _i18nText.has(node) ? _i18nText.get(node) : node.nodeValue;
+                _i18nText.set(node, raw);
+                const translated = currentLang === "zh" ? raw : (i18nLookup(raw) || raw);
+                if (node.nodeValue !== translated) node.nodeValue = translated;
+            } else if (node.nodeType === 1) {
+                ["title", "placeholder"].forEach(function (attr) {
+                    if (!node.hasAttribute(attr)) return;
+                    const key = "_" + attr;
+                    const raw = _i18nAttr.has(node) && _i18nAttr.get(node)[key] !== undefined
+                        ? _i18nAttr.get(node)[key] : node.getAttribute(attr);
+                    const store = _i18nAttr.get(node) || {};
+                    store[key] = raw; _i18nAttr.set(node, store);
+                    const translated = currentLang === "zh" ? raw : (i18nLookup(raw) || raw);
+                    if (node.getAttribute(attr) !== translated) node.setAttribute(attr, translated);
+                });
+                Array.prototype.forEach.call(node.childNodes, i18nWalk);
+            }
+        }
+        function applyLang(lang) {
+            if (lang) currentLang = lang;
+            try { localStorage.setItem("cdpLang", currentLang); } catch (e) {}
+            document.documentElement.setAttribute("lang", currentLang === "zh" ? "zh-CN" : (currentLang === "ja" ? "ja" : "en"));
+            const sel = $("langSelect"); if (sel) sel.value = currentLang;
+            _i18nApplying = true;
+            try { i18nWalk(document.body); } finally { _i18nApplying = false; }
+        }
+        function setLang(lang) { applyLang(lang); pushPrefs(); }
+        // 动态插入的 DOM（如实例卡片、弹窗）也即时翻译；忽略自身改动触发的回调。
+        try {
+            const _i18nObserver = new MutationObserver(function (muts) {
+                if (_i18nApplying) return;
+                let changed = false;
+                muts.forEach(function (m) {
+                    if (m.type === "childList") {
+                        Array.prototype.forEach.call(m.addedNodes, function (n) { i18nWalk(n); });
+                        changed = true;
+                    }
+                });
+                if (changed && currentLang !== "zh") { /* 文本节点改动由 addedNodes 的 walk 处理 */ }
+            });
+            _i18nObserver.observe(document.body, { childList: true, subtree: true });
+        } catch (e) {}
+
+        let instances = {};
+        let profiles = [];
+        // 远端主机的持久目录：{host, host_name, name, volume, created, used_by}，
+        // 与本机 profiles 分开存，避免把远端卷误当成可在「复用」里挂载的本机卷。
+        let remoteProfiles = [];
+        let selectedSid = null;
+        let frameSid = null;        // 当前 iframe 加载的实例 sid
+        let frameTimer = null;
+        let currentFrameUrl = "";
+        let castState = null;       // {sid, targets, tid, sig} 当前展示状态
+        let castHistory = null;     // {sid, tid, index, ids} 当前标签的 CDP 导航历史
+        let castPreferredTid = "";  // 用户期望抓屏的标签 id；清帧时保留，避免切换被重置
+        // 每个实例最近关闭的标签栈（url+title），供「恢复上次关闭」连续恢复；持久化到本地。
+        const CLOSED_TABS_KEY = "cdpManagerClosedTabs";
+        let closedTabs = {};        // sid -> [{url, title}, ...]，末尾为最近关闭
+        let castWs = null;          // 抓屏 WebSocket（manager 代理）
+        let castGen = 0;            // 抓屏连接代数，切换实例/标签时作废旧连接
+        let castDocMouseup = null;  // bindCastInput 挂在 document 上的 mouseup，重挂载前先解绑，避免累积
+        let logsOpen = false;       // 右侧日志抽屉是否打开（顶栏滑动开关控制）
+        let logsLoadedAt = 0;       // 日志拉取节流时间戳
+        let screenLocked = false;   // 屏幕锁：拦截画面输入，防止脚本执行时误点击
+        let frameRetryCount = 0;    // 画面断连自动重试次数（容器重启等瞬时故障自愈）
+        let frameRetryTimer = null;
+        let vncRefresh = "standard"; // 全局 VNC 刷新档（服务端持久化，所有实例统一）
+        // 实例列表按主机筛选：all / local / 远端 host id，持久化到 localStorage
+        const HOST_FILTER_KEY = "cdpManagerHostFilter";
+        let hostFilter = "all";
+        // 监控主面板：{sid: {ws, canvas, gen, tid, host}}，勾选列表与面板开关都持久化
+        const MONITOR_KEY = "cdpManagerMonitorSids";
+        const MONITOR_VIEW_KEY = "cdpManagerMonitorView";
+        let monitorSids = [];
+        let monitorCards = {};
+        let monitorGen = 0;
+        let monitorViewOpen = false;
+        // 跨主机同步：逻辑时钟 rev + 防止同步回环/并发的标记。
+        // 本机与各远端共享一份 sid 清单：勾选时 push 到所有主机，平时 pull 取
+        // rev 最大者为准。applyRemoteSids 只更新数据不回推，避免 A→B→A 回环。
+        let monitorRev = 0;
+        let monitorPushing = false;   // push 与 pull 分开守卫
+        let monitorPushAgain = false; // 整清单脏标记（无细粒度变更时用）
+        let monitorChangeQueue = [];  // push 期间发生的细粒度变更队列，逐个补推不丢失
+        let monitorPulling = false;
+        let monitorPullTimer = null;
+        // UI 偏好跨主机同步：主题/语言/主机筛选/分组折叠。整份 LWW，
+        // 与 monitor sids 共用 WS 通道和 pull 兜底；applyingRemotePrefs 防止回环。
+        const UI_PREFS_REV_KEY = "cdpManagerUiPrefsRev";
+        let uiPrefsRev = 0;
+        let prefsPushing = false;
+        let prefsPushAgain = false;
+        let applyingRemotePrefs = false;
+        try { uiPrefsRev = Math.max(0, Number(localStorage.getItem(UI_PREFS_REV_KEY)) || 0); } catch (e) {}
+        // 本机 manager 的状态广播通道：写入即时到达，5 秒 pull 仅为断线兜底。
+        let stateWs = null;
+        let stateWsRetry = null;
+        let stateWsManualClose = false;
+        // 页面刷新后若上次停在监控面板，等首轮实例数据到位再自动切过去。
+        let pendingMonitorRestore = false;
+        // 实例列表分组折叠状态：持久化，刷新后保持用户的展开/收起选择。
+        const GROUP_STATE_KEY = "cdpManagerGroups";
+        let groupsCollapsed = { temp: false, persist: false, profiles: false };
+        // 全局侧栏显隐：普通视图与监控面板都生效，持久化到浏览器本地。
+        const SIDEBAR_KEY = "cdpManagerSidebarHidden";
+        let sidebarHidden = false;
+        // 后台省流：标签页不可见/窗口失焦时断开画面通道，回前台立即重挂。
+        let bgEcoMode = false;
+        // 只读分享：一份全局配置；dragSid 同时用于分享区与监控面板的拖放排序。
+        let shareConfig = { sids: [], ttl: 86400, token: "", expires: 0, url: "", active: false };
+        let shareDirty = false;
+        let dragSid = "";
+        let busy = false;
+
+        // ---- 多主机与鉴权：浏览器只连本机面板，远端由服务端代理 ----
+        const API_KEY_STORAGE = "cdpManagerApiKey";
+        let apiKey = "";
+        let hosts = [];
+        let authRequired = false;
+        try { apiKey = localStorage.getItem(API_KEY_STORAGE) || ""; } catch (e) {}
+
+        function authHeaders() { return apiKey ? { "X-API-Key": apiKey } : {}; }

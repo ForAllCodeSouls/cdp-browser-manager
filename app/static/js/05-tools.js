@@ -1,0 +1,1363 @@
+        // ---------------- 后台省流 ----------------
+        // 标签页切走/窗口失焦时断开所有画面通道（含 iframe 内的 VNC），回前台
+        // 立即重挂，不等待 10 秒轮询，既省流量又不牺牲切回来的第一响应。
+        function enterBgEco() {
+            if (bgEcoMode) return;
+            bgEcoMode = true;
+            document.body.classList.add("bg-eco");
+            if (castWs) { try { castWs.close(); } catch (e) {} castWs = null; }
+            if (frameTimer) { clearTimeout(frameTimer); frameTimer = null; }
+            // VNC 的 WebSocket 活在 iframe 里，移除 iframe 才能真正断流。
+            const host = $("frameHost");
+            if (host) while (host.firstChild) host.removeChild(host.firstChild);
+            frameSid = null;
+            for (const sid of Object.keys(monitorCards)) {
+                const c = monitorCards[sid];
+                if (c.ws) { try { c.ws.close(); } catch (e) {} c.ws = null; }
+                const st = c.el && c.el.querySelector(".mstatus");
+                if (st) { st.textContent = "后台省流"; st.className = "mstatus"; }
+            }
+        }
+        function leaveBgEco() {
+            if (!bgEcoMode) return;
+            bgEcoMode = false;
+            document.body.classList.remove("bg-eco");
+            // 监控视图：用已保存的 tid 立刻重连每张卡片。
+            for (const sid of Object.keys(monitorCards)) {
+                const c = monitorCards[sid];
+                if (!c.ws && c.tid && c.connect) c.connect(0);
+            }
+            // 普通视图：立即重挂当前实例，不等下一轮定时刷新。
+            if (!monitorViewOpen && selectedSid && instances[selectedSid]) {
+                mountFrame(instances[selectedSid]);
+            }
+            load(true);
+        }
+        document.addEventListener("visibilitychange", () => {
+            if (document.hidden) enterBgEco(); else leaveBgEco();
+        });
+        window.addEventListener("blur", enterBgEco);
+        window.addEventListener("focus", () => { if (!document.hidden) leaveBgEco(); });
+
+        async function pollCastTargets() {
+            if (monitorViewOpen) return;  // 监控面板打开时不维护普通视图的抓屏通道
+            const sel = currentSel();
+            if (!sel || !castState || castState.sid !== sel.sid) return;
+            const vncMode = effectiveMode(sel) === "vnc";
+            try {
+                let targets = await fetchTargets(sel);
+                if (!targets.length) {
+                    // 标签被外部关光时自动补一个空白页，避免画面断连（与 VNC 行为一致）。
+                    const tid = await ensureBlankTarget(sel);
+                    if (!tid) return;
+                    targets = await fetchTargets(sel);
+                    if (!targets.length) return;
+                    setPreferredTid(tid);
+                    castState.targets = targets;
+                    castState.tid = tid;
+                    if (vncMode) {
+                        renderCastBar(sel, true);
+                    } else {
+                        await remountCurrent();
+                    }
+                    return;
+                }
+                // 新标签（含页面脚本 window.open 弹出）是否自动切过去由开关决定：
+                // VNC 模式默认关，脚本控制浏览器时不激活标签、不抢焦点；
+                // 抓屏模式只是管理页画面重连，不影响浏览器前台，保持原行为。
+                // 后端已按打开顺序排列，末尾即最新打开的；只在确实新增了标签时切换，
+                // 避免重连/轮询把用户手动选中的标签抢走。
+                const knownIds = new Set((castState.targets || []).map(t => t.id));
+                const added = targets.filter(t => !knownIds.has(t.id));
+                castState.targets = targets;
+                if (added.length) {
+                    // 开关关闭或屏幕锁挂起：只把新标签加入导航条，画面和前台都不动。
+                    if (vncMode && !autoSwitchEnabled()) {
+                        renderCastBar(sel, true);
+                        return;
+                    }
+                    const newest = added[added.length - 1].id;
+                    setPreferredTid(newest);
+                    castState.tid = newest;
+                    if (vncMode) {
+                        renderCastBar(sel, true);
+                        try {
+                            await api(
+                                "/api/instance/" + encodeURIComponent(sel.sid) +
+                                    "/targets/" + encodeURIComponent(newest) + "/activate",
+                                { method: "POST" }
+                            );
+                        } catch (e) {}
+                    } else {
+                        await remountCurrent();
+                    }
+                    return;
+                }
+                if (!targets.some(t => t.id === castState.tid)) {
+                    setPreferredTid(targets[0].id);
+                    castState.tid = targets[0].id;
+                    if (vncMode) {
+                        // VNC 模式：重载 iframe 会闪屏，只更新导航条并激活新标签。
+                        // 当前标签被外部关掉属于必要兜底，不受自动切换开关限制；
+                        // 但屏幕锁期间仍不激活，避免打断脚本。
+                        renderCastBar(sel, true);
+                        if (!screenLocked) {
+                            try {
+                                await api(
+                                    "/api/instance/" + encodeURIComponent(sel.sid) +
+                                        "/targets/" + encodeURIComponent(castState.tid) + "/activate",
+                                    { method: "POST" }
+                                );
+                            } catch (e) {}
+                        }
+                    } else {
+                        await remountCurrent();
+                    }
+                    return;
+                }
+                renderCastBar(sel);
+                await updateCastHistory(sel, castState.tid);
+            } catch (e) { /* 轮询失败静默忽略，避免打扰 */ }
+        }
+
+        function retryFrame() {
+            const sel = currentSel();
+            if (sel) mountFrame(sel);
+        }
+
+        // 主机筛选：全部 / 本机 / 各远端主机；选项从当前实例动态生成并持久化。
+        function loadHostFilter() {
+            try { hostFilter = localStorage.getItem(HOST_FILTER_KEY) || "all"; } catch (e) { hostFilter = "all"; }
+        }
+        function saveHostFilter() {
+            try { localStorage.setItem(HOST_FILTER_KEY, hostFilter); } catch (e) {}
+        }
+        function setHostFilter(id) {
+            hostFilter = id || "all";
+            saveHostFilter();
+            render();
+            pushPrefs();
+        }
+        function renderHostFilter(all) {
+            // 统计各主机实例数（本机永远在第一个，远端按 hosts 顺序）。
+            const counts = {};
+            for (const i of all) {
+                const key = (i.host && i.host !== "local") ? i.host : "local";
+                counts[key] = (counts[key] || 0) + 1;
+            }
+            const opts = [{ id: "all", name: "全部", n: all.length }];
+            opts.push({ id: "local", name: "本机", n: counts.local || 0 });
+            for (const h of hosts) {
+                if (h.id === "local") continue;
+                opts.push({ id: h.id, name: h.name || h.id, n: counts[h.id] || 0 });
+            }
+            // 选中项已不存在（主机被删/实例清空）时回落到全部，避免空白列表。
+            if (hostFilter !== "all" && !opts.some(o => o.id === hostFilter)) {
+                hostFilter = "all"; saveHostFilter();
+            }
+            $("hostFilter").innerHTML = opts.map(o =>
+                '<button class="' + (hostFilter === o.id ? 'on' : '') + '"' +
+                    ' title="只看' + esc(o.name) + '的实例"' +
+                    ' onclick="setHostFilter(' + jsArg(o.id) + ')">' +
+                    esc(o.name) + ' ' + o.n + '</button>'
+            ).join("");
+        }
+
+        // 临时 / 持久分组的折叠状态：刷新后保持用户上次的展开选择。
+        function loadGroups() {
+            try {
+                const v = JSON.parse(localStorage.getItem(GROUP_STATE_KEY) || "{}");
+                groupsCollapsed = {
+                    temp: v.temp === true, persist: v.persist === true,
+                    profiles: v.profiles === true,
+                };
+            } catch (e) { groupsCollapsed = { temp: false, persist: false, profiles: false }; }
+        }
+        function saveGroups() {
+            try { localStorage.setItem(GROUP_STATE_KEY, JSON.stringify(groupsCollapsed)); } catch (e) {}
+        }
+        function toggleGroup(key) {
+            groupsCollapsed[key] = !groupsCollapsed[key];
+            saveGroups();
+            const sec = $("group-" + key);
+            if (sec) sec.classList.toggle("collapsed", !!groupsCollapsed[key]);
+            pushPrefs();
+        }
+        // 「持久用户目录」区独立于实例分组的折叠，状态同样持久化。
+        function toggleProfiles() {
+            groupsCollapsed.profiles = !groupsCollapsed.profiles;
+            saveGroups();
+            applyProfilesCollapse();
+            pushPrefs();
+        }
+        function applyProfilesCollapse() {
+            const head = $("profileHead");
+            const list = $("profileList");
+            if (head) head.classList.toggle("collapsed", !!groupsCollapsed.profiles);
+            if (list) list.classList.toggle("collapsed", !!groupsCollapsed.profiles);
+        }
+        function renderInstGroup(key, name, items, actionBtn, emptyText) {
+            const row = i => {
+                const cdpInfoUrl = cdpVersionUrl(i);
+                return '<div class="item' + (i.sid === selectedSid ? ' active' : '') + '" draggable="true"' +
+                    ' data-sid="' + esc(i.sid) + '"' +
+                    ' ondragstart="dragStart(event,' + jsArg(i.sid) + ')" ondragend="dragEnd(event)"' +
+                    ' onclick="selectSid(' + jsArg(i.sid) + ')">' +
+                    '<div class="sid-row"><div class="sid">' + esc(i.sid.slice(0, 8)) + '</div>' +
+                        '<label class="mon-toggle switch-wrap" title="加入/移出监控主面板"' +
+                            ' onclick="event.stopPropagation()">' +
+                            '<span>预览</span>' +
+                            '<input type="checkbox"' + (monitorSids.includes(i.sid) ? ' checked' : '') +
+                                ' onchange="toggleMonitorSid(' + jsArg(i.sid) + ', this.checked)">' +
+                            '<span class="switch"></span>' +
+                        '</label>' +
+                        // 红框位置：sid 行右端的 CDP 信息入口，点它不切换当前实例。
+                        (cdpInfoUrl
+                            ? '<button class="inst-cdp-link"' +
+                                ' title="浏览器版本、UA、WS 地址等 CDP 信息"' +
+                                ' onclick="event.stopPropagation(); openCdpInfo(' + jsArg(i.sid) + ')">CDP 信息 ↗</button>'
+                            : '') +
+                    '</div>' +
+                    '<div class="meta">' + statusBadge(i) + kernelBadge(i) + profileBadge(i) +
+                        (i.host && i.host !== "local"
+                            ? (instancePanelBase(i)
+                                ? '<a class="badge host badge-host-link"' +
+                                    ' href="' + esc(instancePanelBase(i) + "/") + '"' +
+                                    ' target="_blank" rel="noopener"' +
+                                    ' title="在新标签页打开 ' + esc(i.host_name || i.host) +
+                                    ' 的面板" onclick="event.stopPropagation()">' +
+                                    esc(i.host_name || i.host) + ' ↗</a>'
+                                : '<span class="badge host">' + esc(i.host_name || i.host) + '</span>')
+                            : '') +
+                        '<span>CDP ' + esc(i.debug_port || "-") + '</span>' +
+                    '</div>' +
+                '</div>';
+            };
+            return '<section class="inst-group' + (groupsCollapsed[key] ? ' collapsed' : '') + '"' +
+                    ' id="group-' + key + '">' +
+                '<div class="group-head" onclick="toggleGroup(\'' + key + '\')" title="点击折叠/展开">' +
+                    '<span class="chev">▾</span>' +
+                    '<span class="gname">' + esc(name) + '</span>' +
+                    '<span class="gcount">' + items.length + '</span>' +
+                    '<span class="gspacer"></span>' +
+                    actionBtn +
+                '</div>' +
+                '<div class="group-body">' +
+                    (items.length ? items.map(row).join("")
+                        : '<div class="side-empty">' + esc(emptyText) + '</div>') +
+                '</div>' +
+            '</section>';
+        }
+
+        function render() {
+            // 排序：本机在前、远端主机在后，各自按创建时间倒序（最新在前）。
+            const all = Object.values(instances).sort((a, b) => {
+                const ha = (a.host && a.host !== "local") ? 1 : 0;
+                const hb = (b.host && b.host !== "local") ? 1 : 0;
+                if (ha !== hb) return ha - hb;
+                return (b.created_at || 0) - (a.created_at || 0);
+            });
+            renderHostFilter(all);
+            const list = all.filter(i =>
+                hostFilter === "all" ||
+                (hostFilter === "local"
+                    ? (!i.host || i.host === "local")
+                    : i.host === hostFilter)
+            );
+            $("sideStat").textContent = hostFilter === "all"
+                ? list.length
+                : list.length + "/" + all.length;
+
+            if (!list.some(i => i.sid === selectedSid)) {
+                const first = list.find(i => i.status === "running") || list[0];
+                selectedSid = first ? first.sid : null;
+                saveLastView();
+            }
+
+            // 按用户目录模式分两组：临时实例 / 持久目录实例。筛选后各自独立计数。
+            const tempList = list.filter(i => i.profile_mode !== "persistent");
+            const persistList = list.filter(i => i.profile_mode === "persistent");
+            const busyAttr = busy ? ' disabled' : '';
+            // 每组都放「新建 + 停止」两个图标，且只作用于本组：临时组不碰持久实例，反之亦然。
+            const groupBtns = (key, name) =>
+                '<button class="grp-btn btn-primary" data-grp-action="create"' + busyAttr +
+                    ' title="新建' + esc(name) + '" onclick="event.stopPropagation(); openCreate(\'' + key + '\')">' +
+                    '<svg class="ico"><use href="#i-plus"/></svg></button>' +
+                '<button class="grp-btn btn-danger" data-grp-action="stop"' + busyAttr +
+                    ' title="停止' + esc(name) + '（默认全选，可勾选）"' +
+                    ' onclick="event.stopPropagation(); openStopDialog(\'' + key + '\')">' +
+                    '<svg class="ico"><use href="#i-stop"/></svg></button>';
+            $("instanceList").innerHTML =
+                renderInstGroup("temp", "临时实例", tempList,
+                    groupBtns("temp", "临时实例"),
+                    hostFilter === "all" ? "暂无临时实例 · 点 + 新建" : "该主机暂无临时实例") +
+                renderInstGroup("persist", "持久实例", persistList,
+                    groupBtns("persist", "持久实例"),
+                    hostFilter === "all" ? "暂无持久实例 · 点 + 新建" : "该主机暂无持久实例");
+
+            // 持久目录：本机 + 各远端主机合并展示。排序与实例一致——本机在前、
+            // 远端在后，各自按创建时间倒序；同样受顶部主机筛选器约束。
+            const allProfiles = profiles.map(p => Object.assign({}, p, { host: "local" }))
+                .concat(remoteProfiles);
+            const shownProfiles = allProfiles.filter(p =>
+                hostFilter === "all" ||
+                (hostFilter === "local" ? p.host === "local" : p.host === hostFilter)
+            ).sort((a, b) => {
+                const ha = a.host === "local" ? 0 : 1;
+                const hb = b.host === "local" ? 0 : 1;
+                if (ha !== hb) return ha - hb;
+                return String(b.created || "").localeCompare(String(a.created || ""));
+            });
+            $("profileStat").textContent = hostFilter === "all"
+                ? shownProfiles.length
+                : shownProfiles.length + "/" + allProfiles.length;
+            // 拉取失败的远端主机单独标注，别让用户把「离线/未授权」误当成「没目录」。
+            const offlineHosts = (hosts || []).filter(h =>
+                h.id !== "local" && remoteProfileFail[h.id] &&
+                (hostFilter === "all" || hostFilter === h.id));
+            const offlineHint = offlineHosts.length
+                ? '<div class="side-empty profile-offline" title="' +
+                    esc(offlineHosts.map(h => h.name || h.id).join("、")) + '">⚠ ' +
+                    offlineHosts.length + ' 台主机目录无法获取（离线/未授权）</div>'
+                : '';
+            if (!shownProfiles.length) {
+                $("profileList").innerHTML =
+                    (offlineHosts.length
+                        ? '<div class="side-empty">' + esc(offlineHosts[0].name || offlineHosts[0].id) +
+                          ' 目录无法获取（主机离线/未授权）</div>'
+                        : '<div class="side-empty">' +
+                          (hostFilter === "all" ? "暂无持久目录" : "该主机暂无持久目录") + '</div>');
+            } else {
+                $("profileList").innerHTML = shownProfiles.map(p =>
+                    '<div class="profile-item">' +
+                        '<span class="pname" title="' + esc(p.volume) + '">' + esc(p.name) + '</span>' +
+                        (p.host === "local"
+                            ? ''
+                            : '<span class="badge host" title="' + esc(p.volume) + '">' +
+                                esc(p.host_name || p.host) + '</span>') +
+                        (p.used_by
+                            ? '<span class="badge running badge-jump" title="点击定位到占用该目录的实例 ' +
+                                esc(p.used_by) + '" onclick="jumpToInstance(' + jsArg(p.used_by) + ')">使用中 ↗</span>'
+                            : '<button class="btn-danger btn-mini" onclick="deleteProfile(' +
+                                jsArg(p.name) + ', ' + jsArg(p.host) + ')">删除</button>') +
+                        (p.host !== "local"
+                            ? '<button class="btn-mini" title="复制该目录到本机" onclick="openImportProfile(' +
+                                jsArg(p.host) + ', ' + jsArg(p.name) + ')">导入</button>'
+                            : '') +
+                    '</div>'
+                ).join("") + offlineHint;
+            }
+
+            const sel = selectedSid ? instances[selectedSid] : null;
+            if (!sel) {
+                $("detail").innerHTML = "";
+            } else {
+                const cdp = sel.cdp_addr_proxy || sel.cdp_addr ||
+                    (location.hostname + "/" + sel.debug_port);
+                // 新后端同时给出同源代理与旧直连字段时，两种地址都列出来，方便分别复制
+                const cdpProxyFull = sel.cdp_http_proxy || "";
+                const cdpDirectFull = sel.cdp_http || "";
+                const mode = effectiveMode(sel);
+                const headless = isHeadless(sel);
+                // CDP 端点统一基于对应主机的代理地址（远端实例也走代理，不暴露容器内网）。
+                // 同源地址优先；旧后端无 proxy 字段时回退到旧字段（直连格式）。
+                const cdpRoot = (sel.cdp_http_proxy || sel.cdp_http ||
+                    (location.origin + "/" + sel.debug_port)).replace(/\/$/, "");
+                const versionUrl = cdpRoot + "/json/version";
+                const pinfo = sel.profile_mode === "persistent"
+                    ? '<span class="kv">目录 <b>' + esc(sel.profile_name) + '</b></span>'
+                    : '';
+                // 点档位即全局热改：对所有主机所有运行实例生效，服务端记住选择。
+                const vncInfo = !headless
+                    ? '<span class="kv">VNC 刷新 <select class="vnc-sel" title="全局档位，对所有实例生效；切换即刻热改，无需重建" onchange="setVncRefresh(this.value)">' +
+                        Object.keys(VNC_REFRESH_LABELS).map(k =>
+                            '<option value="' + k + '"' + (k === vncRefresh ? ' selected' : '') + '>' +
+                            VNC_REFRESH_LABELS[k] + '</option>'
+                        ).join('') + '</select></span>'
+                    : '';
+                const qseg =
+                    '<span class="seg qseg" title="全局画质档位，对所有实例生效">' +
+                        ['low', 'medium', 'high'].map(k =>
+                            '<button class="' + (settings.quality === k ? "on" : "") + '"' +
+                            ' title="' + QUALITY_LABELS[k] + '"' +
+                            ' onclick="setQuality(\'' + k + '\')">' + QUALITY_LABELS[k] + '</button>'
+                        ).join('') +
+                    '</span>';
+                // 抓屏方式只在「抓屏」模式下有意义：Cast 变化推帧 / Snap 定时截图。
+                const cm = settings.captureMode === "snap" ? "snap" : "cast";
+                const capseg = mode !== "cast" ? '' :
+                    '<span class="seg qseg" title="全局抓屏方式：Cast 变化推帧，Snap 定时截图">' +
+                        ['cast', 'snap'].map(k =>
+                            '<button class="' + (cm === k ? "on" : "") + '"' +
+                            ' title="' + (k === "cast" ? "变化推帧 + 定时保底，最跟手" : "纯定时截图，帧率固定") + '"' +
+                            ' onclick="setCaptureMode(\'' + k + '\')">' + CAPTURE_LABELS[k] + '</button>'
+                        ).join('') +
+                    '</span>' +
+                    // 两模式共用定时节奏：Snap 是抓帧间隔，Cast 是保底心跳（变化推帧更快）。
+                    '<span class="seg qseg" title="定时抓帧节奏：Snap 的抓图间隔 / Cast 的保底心跳，全局生效">' +
+                        ['fast', 'normal', 'eco'].map(k =>
+                            '<button class="' + (settings.snapRate === k ? "on" : "") + '"' +
+                            ' title="每 ' + ({ fast: "0.2", normal: "0.5", eco: "1" }[k]) + ' 秒抓一帧"' +
+                            ' onclick="setSnapRate(\'' + k + '\')">' + SNAP_RATE_LABELS[k] + '</button>'
+                        ).join('') + '</span>';
+                const seg =
+                    '<span class="seg">' +
+                        '<button class="' + (mode === "vnc" ? "on" : "") + '"' +
+                            (headless ? ' disabled title="无头实例无 VNC"' : '') +
+                            ' onclick="setPreview(\'vnc\')">完整浏览器</button>' +
+                        '<button class="' + (mode === "cast" ? "on" : "") + '"' +
+                            ' onclick="setPreview(\'cast\')">抓屏</button>' +
+                    '</span>' + qseg + capseg +
+                    '<span class="qhint">' + esc(qualityHint(mode, settings.quality, cm, settings.snapRate)) + '</span>';
+                // 常用 CDP 端点快捷链接：版本 / 标签 / 协议 / 文档。
+                // VNC 直达与 noVNC 画面两个链接已移除——VNC 画面入口由详情栏那个
+                // 随模式变化的「VNC画面 ↗」按钮承担，不在快捷链接区重复。
+                const cdpLinks = [
+                    { label: "版本信息", url: versionUrl,
+                      tip: "浏览器版本与浏览器级 webSocketDebuggerUrl，脚本连接入口" },
+                    { label: "标签列表", url: cdpRoot + "/json/list",
+                      tip: "所有标签的 id / url / 页面级 webSocketDebuggerUrl" },
+                    { label: "协议定义", url: cdpRoot + "/json/protocol",
+                      tip: "完整 CDP 协议 JSON，文件较大，打开会慢" },
+                ];
+                cdpLinks.push({ label: "协议文档",
+                    url: "https://chromedevtools.github.io/devtools-protocol/",
+                    tip: "Chrome DevTools Protocol 官方文档（新窗口）" });
+                const endpointLinks = cdpLinks.filter(l => l.url).map(l =>
+                    '<a class="lk" href="' + esc(l.url) + '" target="_blank" rel="noopener"' +
+                    ' title="' + esc(l.tip) + '">' + esc(l.label) + ' ↗</a>'
+                ).join('');
+                const toolLinks =
+                    '<button class="lk" onclick="copyBrowserWs()"' +
+                    ' title="读取版本信息并复制浏览器级 webSocketDebuggerUrl，脚本连接常用">' +
+                    '复制浏览器 WS</button>' +
+                    '<button class="lk" onclick="copyCurrentPageWs()"' +
+                    ' title="复制当前选中标签的页面级 webSocketDebuggerUrl，操作具体页面用">' +
+                    '复制当前页 WS</button>' +
+                    '<button class="lk" onclick="openSnippet()"' +
+                    ' title="打开脚本代码生成面板：pydoll / websocket-client / Playwright / nodriver / DrissionPage，自动附带 API_KEY">' +
+                    'Python 代码</button>' +
+                    '<button class="lk" onclick="openDev()"' +
+                    ' title="打开同屏开发者工具：左侧浏览器画面 + 右侧原生 DevTools（F12 同款，支持复制 cURL / Python）">' +
+                    '开发者工具</button>';
+                const linksHtml = '<div class="detail-links">' +
+                    '<span class="lk-group"><span class="lk-label">CDP 端点</span>' + endpointLinks + '</span>' +
+                    '<span class="lk-group"><span class="lk-label">工具</span>' + toolLinks + '</span>' +
+                    '</div>';
+                $("detail").innerHTML =
+                    '<div class="detail-main">' +
+                        '<span class="detail-identity">' +
+                            '<span class="sid">' + esc(sel.sid.slice(0, 8)) + '</span>' +
+                            statusBadge(sel) + kernelBadge(sel) + profileBadge(sel) +
+                        '</span>' +
+                        '<span class="detail-connection">' +
+                            '<span class="kv">' + (cdpProxyFull ? "CDP(域名)" : "CDP") +
+                                ' <b id="cdpVal">' + esc(cdp) + '</b>' +
+                                '<button class="copy" onclick="copyCdp(\'domain\')">复制</button></span>' +
+                            (cdpProxyFull && cdpDirectFull
+                                ? '<span class="kv">CDP(直连) <b>' + esc(sel.cdp_addr || cdpDirectFull) + '</b>' +
+                                    '<button class="copy" onclick="copyCdp(\'direct\')">复制</button></span>'
+                                : '') +
+                        '</span>' +
+                        '<span class="spacer"></span>' +
+                        seg +
+                        // 只留一个画面按钮：文字与点击都跟当前模式走（VNC / 抓屏），不再有下拉。
+                        (mode === "vnc" && vncUrl(sel)
+                            ? '<button class="btn-mini" onclick="openVncPage()"' +
+                                ' title="在新窗口打开该实例的 VNC 画面">VNC画面 ↗</button>'
+                            : '<button class="btn-mini" onclick="openCastPage()"' +
+                                ' title="在新窗口打开该实例的抓屏画面">抓屏画面 ↗</button>') +
+                        '<button class="btn-danger" onclick="stop(' + jsArg(sel.sid) + ')">停止</button>' +
+                    '</div>' +
+                    ((pinfo || vncInfo) ? '<div class="detail-meta">' + pinfo + vncInfo + '</div>' : '') +
+                    linksHtml;
+            }
+
+            // 右侧日志抽屉与画面并存：开关决定抽屉是否滑出，画面区独立按实例状态渲染。
+            $("logToggle").checked = logsOpen;
+            $("logDrawer").classList.toggle("open", logsOpen);
+            if (logsOpen) loadLogs();
+
+            // 监控主面板打开时，普通视图整块隐藏，不挂载/重连画面 WS，省资源。
+            if (monitorViewOpen) return;
+            if (!sel || sel.status !== "running") {
+                clearFrame();
+                $("frameWrap").style.display = "none";
+                $("viewerEmpty").style.display = "flex";
+            } else {
+                $("viewerEmpty").style.display = "none";
+                if (frameSid !== sel.sid) mountFrame(sel);
+            }
+        }
+
+        function selectSid(sid) {
+            if (selectedSid === sid) return;
+            selectedSid = sid;
+            saveLastView();
+            render();
+        }
+
+        // 从持久目录的「使用中」徽标跳到占用它的实例：实例可能属于别的主机、
+        // 当前筛选/折叠状态会把它藏起来，这里一次性切好筛选、展开分组、选中并滚动定位。
+        function jumpToInstance(sid) {
+            const inst = (instances || {})[sid];
+            if (!inst) { toast("该实例已不存在或尚未加载", "error"); return; }
+            const owner = (inst.host && inst.host !== "local") ? inst.host : "local";
+            if (hostFilter !== "all" && hostFilter !== owner) {
+                hostFilter = owner; saveHostFilter();
+            }
+            const gkey = inst.profile_mode === "persistent" ? "persist" : "temp";
+            if (groupsCollapsed[gkey]) { groupsCollapsed[gkey] = false; saveGroups(); }
+            selectedSid = sid;
+            saveLastView();
+            render();
+            const el = document.querySelector('.item[data-sid="' + sid + '"]');
+            if (el && el.scrollIntoView) el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        }
+
+        // 实例的 CDP 根地址：代理优先，远端实例也走代理。
+        function cdpRootOf(i) {
+            return ((i && (i.cdp_http_proxy || i.cdp_http ||
+                (location.origin + "/" + i.debug_port))) || "").replace(/\/$/, "");
+        }
+        // 统一复制入口：剪贴板不可用时退回 textarea 选中复制。
+        async function copyTextValue(text, label) {
+            if (!text) return;
+            try { await navigator.clipboard.writeText(text); }
+            catch (e) {
+                const ta = document.createElement("textarea");
+                ta.value = text; document.body.appendChild(ta); ta.select();
+                document.execCommand("copy"); document.body.removeChild(ta);
+            }
+            toast("已复制" + (label ? " " + label : ""), "ok");
+        }
+
+        async function copyCdp(kind) {
+            const sel = selectedSid ? instances[selectedSid] : null;
+            if (!sel) return;
+            // domain: 完整同源 URL（https://域名/端口），域名访问下可直接连接；
+            // direct: 旧格式 http://主机:端口，给老项目/局域网直连用。
+            const text = kind === "direct"
+                ? (sel.cdp_http || "")
+                : (sel.cdp_http_proxy || (location.origin + "/" + sel.debug_port));
+            if (!text) return;
+            const label = kind === "direct" ? "CDP 直连地址" : "CDP 域名地址";
+            try {
+                await navigator.clipboard.writeText(text);
+                toast("已复制 " + label + ": " + text, "ok");
+            } catch (e) {
+                const ta = document.createElement("textarea");
+                ta.value = text;
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand("copy");
+                document.body.removeChild(ta);
+                toast("已复制 " + label, "ok");
+            }
+        }
+
+        // 详情栏「VNC 画面」：在新窗口打开当前实例的 noVNC 画面地址，
+        // 跟随当前画质/缩放设置；无头实例没有 VNC 服务，按钮不渲染。
+        function openVncPage() {
+            const sel = currentSel();
+            if (!sel || isHeadless(sel)) return;
+            const url = vncUrl(sel);
+            if (!url) { toast("该实例没有可用的 VNC 地址"); return; }
+            window.open(url, "_blank", "noopener");
+        }
+        // 「抓屏画面」打开独立抓屏页 /cast?sid=..&tid=..（纯画面 + 简易导航条，像 vnc_lite 一样直接访问）。
+        // 远端实例跳到那台主机自己的面板（跟「远程」列表的地址跳转一致，不经本机代理）。
+        function openCastPage() {
+            const sel = currentSel();
+            if (!sel) return;
+            const q = "?sid=" + encodeURIComponent(sel.sid) +
+                (castState && castState.sid === sel.sid && castState.tid
+                    ? "&tid=" + encodeURIComponent(castState.tid) : "");
+            const base = instancePanelBase(sel) || location.origin;
+            window.open(base + "/cast" + q, "_blank", "noopener");
+        }
+
+        // 从版本信息读取浏览器级 webSocketDebuggerUrl 并复制（脚本连接常用入口）。
+        async function copyBrowserWs() {
+            const sel = currentSel();
+            if (!sel) return;
+            const base = (sel.cdp_http_proxy || sel.cdp_http || "").replace(/\/$/, "");
+            if (!base) { toast("没有可用的 CDP 地址"); return; }
+            try {
+                const data = await cdpFetch(base + "/json/version");
+                const ws = data.webSocketDebuggerUrl || "";
+                if (!ws) throw new Error("版本信息里没有 webSocketDebuggerUrl");
+                try { await navigator.clipboard.writeText(ws); }
+                catch (e2) {
+                    const ta = document.createElement("textarea");
+                    ta.value = ws; document.body.appendChild(ta); ta.select();
+                    document.execCommand("copy"); document.body.removeChild(ta);
+                }
+                toast("已复制浏览器 WS 地址", "ok");
+            } catch (e) {
+                // 远端主机跨源代理可能取不到；引导从「版本信息」页手动复制。
+                toast("自动复制失败（" + e.message + "），可在「版本信息」页手动复制", "error");
+            }
+        }
+
+        // ---- CDP 信息弹窗：结构化展示版本信息，不必读原始 JSON ----
+        let cdpInfoSid = "";
+        let cdpInfoGen = 0;   // 刷新代数：异步补页面 UA 时防止写回已过期的弹窗内容
+        async function openCdpInfo(sid) {
+            const i = instances[sid || selectedSid];
+            if (!i) return;
+            cdpInfoSid = i.sid;
+            const host = i.host && i.host !== "local" ? " · " + (i.host_name || i.host) : "";
+            $("cdpInfoSid").textContent = i.sid.slice(0, 8) + host;
+            $("cdpInfoMask").classList.add("open");
+            await refreshCdpInfo();
+        }
+        function closeCdpInfo() { $("cdpInfoMask").classList.remove("open"); }
+        async function refreshCdpInfo() {
+            const i = instances[cdpInfoSid];
+            if (!i) return;
+            const gen = ++cdpInfoGen;
+            const body = $("cdpInfoBody");
+            body.textContent = "加载中…";
+            try {
+                const d = await cdpFetch(cdpRootOf(i) + "/json/version");
+                // Browser / User-Agent 是浏览器进程级原始值（/json/version 写死，
+                // 没有 CDP 命令能覆盖），页面伪装改不到它——标注「原始」避免误读成
+                // 伪装失败。真正反映反爬所见的是下面异步读的「页面 UA」。
+                const rows = [
+                    ["浏览器·原始", d.Browser, "浏览器进程原始身份，CDP 写死、网站读不到"],
+                    ["协议版本", d["Protocol-Version"], ""],
+                    ["UA·原始", d["User-Agent"], "浏览器进程原始 User-Agent，网站读不到"],
+                    ["V8 版本", d["V8-Version"], ""],
+                    ["Blink", d["WebKit-Version"], ""],
+                    ["浏览器 WS", d.webSocketDebuggerUrl, ""],
+                ];
+                body.innerHTML = rows.map(([k, v, tip]) =>
+                    '<div class="cdp-info-row"><span class="k"' + (tip ? ' title="' + esc(tip) + '"' : '') + '>' + esc(k) + '</span>' +
+                    '<span class="v">' + esc(v || "—") + '</span>' +
+                    (v ? '<button class="btn-mini" onclick="copyTextValue(' + jsArg(v) + ',' + jsArg(k) + ')">复制</button>' : '') +
+                    '</div>'
+                ).join("") +
+                '<div class="cdp-info-row"><span class="k" title="网站 JS 读到的 navigator.userAgent，身份伪装作用在这里">' +
+                '页面 UA</span><span class="v" id="cdpPageUa">读取中…</span></div>';
+                // 页面 UA 走实例级 API（/cmd 的 Runtime.evaluate 已在后端白名单），
+                // scopeUrl 自动给远端实例加 /remote/<host> 前缀，同源继承密钥。
+                refreshPageUa(i.sid, gen);
+            } catch (e) {
+                body.innerHTML = '<div class="hint">读取失败：' + esc(e.message) +
+                    '。远端主机跨源时可能取不到，可到「版本信息」页手动复制。</div>';
+            }
+        }
+        // 用任一 page 标签读 navigator.userAgent，标出伪装是否真的生效。
+        async function refreshPageUa(sid, gen) {
+            const set = (text) => {
+                if (gen !== cdpInfoGen) return;
+                const el = $("cdpPageUa");
+                if (el) el.textContent = text;
+            };
+            try {
+                const tl = await api("/api/instance/" + encodeURIComponent(sid) + "/targets");
+                if (gen !== cdpInfoGen) return;
+                const pages = (tl.targets || []).filter(t => t.type === "page");
+                const tid = pages[0] && pages[0].id;
+                if (!tid) { set("（该实例没有可用标签页）"); return; }
+                const r = await api("/api/instance/" + encodeURIComponent(sid) + "/cmd", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        target_id: tid,
+                        method: "Runtime.evaluate",
+                        params: { expression: "navigator.userAgent", returnByValue: true },
+                    }),
+                }, 20000);
+                if (gen !== cdpInfoGen) return;
+                const ua = r && r.result && r.result.result && r.result.result.value;
+                if (!ua || typeof ua !== "string") { set("（读取失败，守护可能未连上 CDP）"); return; }
+                const masked = !/HeadlessChrome/i.test(ua);
+                set(ua + (masked ? "  [已伪装]" : "  [未伪装]"));
+                if (gen !== cdpInfoGen) return;
+                const row = $("cdpPageUa") && $("cdpPageUa").parentNode;
+                if (row && !row.querySelector("button")) {
+                    const btn = document.createElement("button");
+                    btn.className = "btn-mini";
+                    btn.textContent = "复制";
+                    btn.onclick = () => copyTextValue(ua, "页面 UA");
+                    row.appendChild(btn);
+                }
+            } catch (e) {
+                set("（读取失败：" + e.message + "）");
+            }
+        }
+
+        // 当前标签的页面级 WS：代理返回的 /json/list 里 WS 已被后端重写成外网可连地址。
+        async function copyCurrentPageWs() {
+            const sel = currentSel();
+            if (!sel) return;
+            const tid = castState && castState.sid === sel.sid ? castState.tid : "";
+            if (!tid) { toast("请先选中一个标签"); return; }
+            try {
+                const list = await cdpFetch(cdpRootOf(sel) + "/json/list");
+                const t = (Array.isArray(list) ? list : []).find(x => x.id === tid);
+                const ws = t && (t.webSocketDebuggerUrl || t.wssUrl || t.wsUrl);
+                if (!ws) throw new Error("没找到当前标签的 WS 地址");
+                await copyTextValue(ws, "当前页 WS 地址");
+            } catch (e) {
+                toast("复制失败（" + e.message + "），可在「标签列表」页手动复制", "error");
+            }
+        }
+
+        // ---- 脚本代码生成弹窗（类 curlconverter）：选库实时生成连接代码 ----
+        // 各库的 code(ws) 都基于「浏览器级 WS + 已附 API_KEY」，粘贴即可连当前实例。
+        const SNIPPET_LIBS = [
+            {
+                key: "pydoll", label: "pydoll", sub: "纯 Python · 无 Node",
+                install: "pip install pydoll-python",
+                note: "✅ 已验证：connect(ws) 直接吃带 key 的完整 WS 地址，无需 WebDriver/Node。close() 只断开连接、不关浏览器（别用 stop()）。它的 Playwright 兼容层支持改一行 import 复用你现有的 Playwright 脚本。",
+                code: function (ws) {
+                    return '# ' + this.install + '\nfrom pydoll.sync import Chrome\n\nWS = ' + JSON.stringify(ws) + '\n\nbrowser = Chrome()\ntab = browser.connect(WS)   # 返回第一个已打开的标签\nprint(tab.title)\ntab.go_to("https://example.com")\nbrowser.close()   # 只断开连接，不要 stop()\n';
+                }
+            },
+            {
+                key: "websocket", label: "websocket-client", sub: "零依赖 · 裸 CDP",
+                install: "pip install websocket-client",
+                note: "✅ 零依赖、最稳：裸 WebSocket + 手写 CDP，唯一确定能直接连带 key 的地址。命令 id / 事件队列要自己管理。",
+                code: function (ws) {
+                    return '# ' + this.install + '\nimport json, websocket\n\nWS = ' + JSON.stringify(ws) + '\n\nws = websocket.create_connection(WS)\nws.send(json.dumps({"id": 1, "method": "Target.getTargets"}))\nprint(ws.recv())\nws.close()\n';
+                }
+            },
+            {
+                key: "playwright", label: "Playwright Python", sub: "主流 · 跨平台",
+                install: "pip install playwright",
+                note: "⚠️ 需实测：官方 connect_over_cdp 通常吃 http://host:port（它会自己去拉 /json/version）。这里喂的是带 key 的路径式 wss，可能要改成 CDP(域名) 根地址再试；CDP 附加模式的部分 API（如 console、pdf）保真度低于原生连接。",
+                code: function (ws) {
+                    return '# ' + this.install + '\nfrom playwright.sync_api import sync_playwright\n\nWS = ' + JSON.stringify(ws) + '\n\nwith sync_playwright() as p:\n    browser = p.chromium.connect_over_cdp(WS)\n    ctx = browser.contexts[0]\n    page = ctx.pages[0]\n    print(page.title())\n    page.goto("https://example.com")\n    browser.close()   # 只断开连接，不关浏览器\n';
+                }
+            },
+            {
+                key: "nodriver", label: "nodriver", sub: "异步 · 反检测",
+                install: "pip install nodriver",
+                note: "⚠️ 需实测：nodriver 主要设计给自己启动浏览器，也能连已有调试会话，但连「带 key 的路径式 wss」没有可靠先例。若 connect 不支持该地址，需改用 SSH 隧道把远端 9222 转到本地再连。",
+                code: function (ws) {
+                    return '# ' + this.install + '\nimport nodriver as uc\n\nWS = ' + JSON.stringify(ws) + '\n\nasync def main():\n    browser = await uc.connect(WS)   # ⚠️ 若报错，改用本地端口转发后的地址\n    page = await browser.get("https://example.com")\n    print(await page.get_content())\n    browser.stop()\n\nuc.loop().run_until_complete(main())\n';
+                }
+            },
+            {
+                key: "drission", label: "DrissionPage", sub: "国产 · 语法极简",
+                install: "pip install DrissionPage",
+                note: "⚠️ 需实测：DrissionPage 用 addr=host:port 连浏览器，不认带 key 的路径式 wss，也没有 key 参数。要连本面板的实例，需先把 CDP 端口通过 SSH 隧道转到本地（且不启用 API_KEY）。商用需作者授权。",
+                code: function (ws) {
+                    return '# ' + this.install + '\nfrom DrissionPage import Chromium\n\n# ⚠️ DrissionPage 只认 host:port，不认带 key 的 wss；\n# 请先做端口转发：ssh -L 9222:127.0.0.1:9222 user@host\nbrowser = Chromium(addr="127.0.0.1:9222")\ntab = browser.latest_tab\nprint(tab.title)\n';
+                }
+            }
+        ];
+        let snippetLibKey = "pydoll";
+        let snippetSid = "";
+
+        function openSnippet() {
+            const sel = currentSel();
+            if (!sel) { toast("请先选中一个实例"); return; }
+            snippetSid = sel.sid;
+            const host = sel.host && sel.host !== "local" ? " · " + (sel.host_name || sel.host) : "";
+            $("snippetSid").textContent = sel.sid.slice(0, 8) + host;
+            $("snippetMask").classList.add("open");
+            $("snippetWs").value = "读取中…";
+            renderSnippetLibs();
+            selectSnippetLib(snippetLibKey);
+            loadSnippetWs();
+        }
+        function closeSnippet() { $("snippetMask").classList.remove("open"); }
+
+        // 读取当前实例浏览器级 WS，并附上面板保存的 API_KEY。
+        async function loadSnippetWs() {
+            const sel = instances[snippetSid];
+            if (!sel) return;
+            try {
+                const d = await cdpFetch(cdpRootOf(sel) + "/json/version");
+                let ws = d.webSocketDebuggerUrl || "";
+                if (!ws) throw new Error("版本信息里没有 webSocketDebuggerUrl");
+                $("snippetWs").value = keyQuery(ws);
+                renderSnippetCode();
+            } catch (e) {
+                $("snippetWs").value = "";
+                $("snippetWsHint").textContent = "读取失败：" + e.message +
+                    "。可到「版本信息」页手动复制 webSocketDebuggerUrl 粘贴到上方。";
+                renderSnippetCode();
+            }
+        }
+        async function copySnippetWs() {
+            const ws = $("snippetWs").value.trim();
+            if (!ws || ws === "读取中…") { toast("WS 地址还没准备好"); return; }
+            await copyTextValue(ws, "WS 地址");
+        }
+        function renderSnippetLibs() {
+            $("snippetLibs").innerHTML = SNIPPET_LIBS.map(l =>
+                '<button class="snippet-lib' + (l.key === snippetLibKey ? ' on' : '') + '"' +
+                ' onclick="selectSnippetLib(' + jsArg(l.key) + ')">' +
+                esc(l.label) + '<small>' + esc(l.sub) + '</small></button>'
+            ).join("");
+        }
+        function selectSnippetLib(key) {
+            snippetLibKey = key;
+            const lib = SNIPPET_LIBS.find(l => l.key === key) || SNIPPET_LIBS[0];
+            $("snippetLibName").textContent = lib.label + " · " + lib.install;
+            $("snippetNote").textContent = lib.note;
+            renderSnippetLibs();
+            renderSnippetCode();
+        }
+        function renderSnippetCode() {
+            const lib = SNIPPET_LIBS.find(l => l.key === snippetLibKey) || SNIPPET_LIBS[0];
+            const ws = $("snippetWs").value.trim();
+            $("snippetCode").textContent = (ws && ws !== "读取中…")
+                ? lib.code(ws)
+                : "# 正在读取 WS 地址，或读取失败——可手动粘贴 webSocketDebuggerUrl 到上方";
+        }
+        async function copySnippetCode() {
+            const code = $("snippetCode").textContent || "";
+            if (!code || code.startsWith("# ")) { toast("代码还没生成，请先看 WS 地址是否读取成功"); return; }
+            await copyTextValue(code, libLabel() + " 连接代码");
+        }
+        function libLabel() {
+            const lib = SNIPPET_LIBS.find(l => l.key === snippetLibKey);
+            return lib ? lib.label : "脚本";
+        }
+
+        async function deleteProfile(name, host) {
+            if (busy) return;
+            const isRemote = host && host !== "local";
+            const hostName = isRemote
+                ? ((remoteProfiles.find(p => p.host === host && p.name === name) || {}).host_name || host)
+                : "";
+            const where = isRemote
+                ? "（远端主机 " + hostName + " — 删除的是那台主机上的目录）"
+                : "";
+            if (!await ask("确定删除持久目录「" + name + "」" + where + "？\n其中的登录态、Cookie、浏览数据将永久丢失，无法恢复。", {
+                title: "删除持久目录", danger: true, okText: "删除",
+            })) return;
+            setBusy(true);
+            try {
+                // 删除前实时复核 used_by：列表里的占用状态是 60 秒前的缓存，远端可能
+                // 刚好启动了占用该目录的实例。远端走 /remote/<host>/api/profiles 读
+                // 那台主机自己的实例表，本机走 /api/profiles，确保检查的是对应主机。
+                const listUrl = isRemote
+                    ? "/remote/" + encodeURIComponent(host) + "/api/profiles"
+                    : "/api/profiles";
+                try {
+                    const check = await api(listUrl, {}, 10000);
+                    const cur = (check.profiles || []).find(p => p.name === name);
+                    if (cur && cur.used_by) {
+                        toast((isRemote ? "远端主机 " + hostName + " 的" : "") +
+                            "实例 " + String(cur.used_by).slice(0, 8) +
+                            " 正在使用该目录，请先停止实例再删除", "error");
+                        return;   // 有占用直接拦下，不发 DELETE
+                    }
+                } catch (e) {
+                    // 复核失败（主机离线/鉴权）不阻止删除：后端 remove_profile 仍会
+                    // 用实例表挡 409，作为最后一道防线。
+                }
+                const url = isRemote
+                    ? "/remote/" + encodeURIComponent(host) + "/profile/" + encodeURIComponent(name)
+                    : "/profile/" + encodeURIComponent(name);
+                await api(url, { method: "DELETE" });
+                toast(isRemote
+                    ? "远端主机 " + hostName + " 的目录「" + name + "」已删除"
+                    : "目录「" + name + "」已删除", "ok");
+                await load();
+                // force：若此刻 60 秒定时器那轮正在跑，排队等它落地后再刷一遍，
+                // 避免刚删的目录残留在列表里直到下个刷新周期。只刷对应主机。
+                await loadRemoteProfiles(true, isRemote ? host : null);
+            } catch (e) {
+                toast("删除失败: " + e.message, "error");
+            } finally {
+                setBusy(false);
+            }
+        }
+
+        // 导入远端持久目录到本机：默认沿用远端名字，本机同名则提示改名。
+        let importCtx = { host: "", source: "" };
+        function openImportProfile(host, source) {
+            importCtx = { host: host, source: source };
+            const hName = ((hosts || []).find(h => h.id === host) || {}).name || host;
+            $("importSource").textContent = "远端主机 " + hName + " / 目录「" + source + "」";
+            $("importName").value = source;
+            checkImportName();
+            $("importMask").classList.add("open");
+        }
+        function closeImportProfile() { $("importMask").classList.remove("open"); }
+        function checkImportName() {
+            const name = $("importName").value.trim();
+            const hint = $("importNameHint");
+            const btn = $("btnConfirmImport");
+            if (!name) { hint.textContent = "请填写本机目录名。"; hint.className = "hint error"; btn.disabled = true; return; }
+            if (!/^[A-Za-z0-9_.-]{1,48}$/.test(name)) {
+                hint.textContent = "目录名只能包含字母、数字、下划线、点和短横线（1-48 位）。";
+                hint.className = "hint error"; btn.disabled = true; return;
+            }
+            const dup = (profiles || []).some(p => p.name === name);
+            if (dup) {
+                hint.textContent = "⚠ 本机已存在同名目录「" + name + "」，导入会失败，请换一个名字。";
+                hint.className = "hint error"; btn.disabled = true;
+            } else {
+                hint.textContent = "可导入为新目录「" + name + "」。";
+                hint.className = "hint"; btn.disabled = false;
+            }
+        }
+        async function confirmImportProfile() {
+            if (busy) return;
+            const name = $("importName").value.trim();
+            checkImportName();
+            if ($("btnConfirmImport").disabled) return;
+            setBusy(true);
+            const btn = $("btnConfirmImport");
+            const original = btn.textContent;
+            btn.textContent = "导入中…";
+            try {
+                await api("/profile/import", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        host: importCtx.host, source_name: importCtx.source, name: name,
+                    }),
+                }, 300000);
+                closeImportProfile();
+                toast("目录「" + name + "」已导入本机", "ok");
+                await load();
+            } catch (e) {
+                toast("导入失败: " + e.message, "error");
+            } finally {
+                btn.textContent = original;
+                setBusy(false);
+            }
+        }
+
+        async function stop(sid) {
+            if (busy) return;
+            setBusy(true);
+            try {
+                const stoppedHost = (instances[sid] || {}).host || "local";
+                await api("/instance/" + encodeURIComponent(sid) + "/stop", { method: "POST" });
+                if (selectedSid === sid) { selectedSid = null; resetFrameState(true); }
+                toast("实例已停止", "ok");
+                await load();
+                // 停止远端实例后，它占用的持久目录应立即从「使用中」变回可删除。
+                if (stoppedHost !== "local") await loadRemoteProfiles(true, stoppedHost);
+            } catch (e) {
+                toast("停止失败: " + e.message, "error");
+            } finally {
+                setBusy(false);
+            }
+        }
+
+        // ---- 停止实例确认弹窗：默认全选，逐条展示完整浏览器信息供勾选 ----
+        function stopItemHtml(i) {
+            const isLocal = !i.host || i.host === "local";
+            const host = isLocal ? "本机" : (i.host_name || i.host);
+            const dir = i.profile_mode === "persistent"
+                ? "持久目录 " + (i.profile_name || "-") : "临时目录";
+            const created = i.created_at ? new Date(i.created_at * 1000).toLocaleString() : "-";
+            return '<label class="stop-item">' +
+                '<input type="checkbox" data-sid="' + esc(i.sid) + '" checked onchange="syncStopAllCheck()">' +
+                '<div class="sbody">' +
+                    '<div class="sid-full">' + esc(i.sid) + '</div>' +
+                    '<div class="srow">' + statusBadge(i) + kernelBadge(i) + profileBadge(i) +
+                        (isLocal
+                            ? '<span class="badge">本机</span>'
+                            : '<span class="badge host">' + esc(host) + '</span>') +
+                        '<span>CDP <b>' + esc(i.debug_port || "-") + '</b></span>' +
+                        '<span>VNC <b>' + esc(i.vnc_port || "-") + '</b></span>' +
+                        '<span>noVNC <b>' + esc(i.novnc_port || "-") + '</b></span>' +
+                    '</div>' +
+                    '<div class="srow">' +
+                        '<span>用户目录 <b>' + esc(dir) + '</b></span>' +
+                        '<span>刷新档 <b>' + esc(i.vnc_refresh || "-") + '</b></span>' +
+                        '<span>创建于 <b>' + esc(created) + '</b></span>' +
+                    '</div>' +
+                    '<div class="srow"><span class="url">CDP 地址 <b>' +
+                        esc(i.cdp_http_proxy || i.cdp_http || "-") + '</b></span></div>' +
+                    '<div class="srow"><span class="url">VNC 地址 <b>' +
+                        esc(i.vnc_url_proxy || i.vnc_url || "-") + '</b></span></div>' +
+                    '<div class="srow"><span>容器 <b>' + esc(i.container_name || "-") + '</b></span></div>' +
+                '</div>' +
+            '</label>';
+        }
+        // 只列当前分组的实例：临时组的停止按钮不碰持久实例，持久组同理。
+        function openStopDialog(group) {
+            const persist = group === "persist";
+            const all = Object.values(instances)
+                .filter(i => persist ? i.profile_mode === "persistent" : i.profile_mode !== "persistent")
+                .sort((a, b) => {
+                    const ha = (a.host && a.host !== "local") ? 1 : 0;
+                    const hb = (b.host && b.host !== "local") ? 1 : 0;
+                    if (ha !== hb) return ha - hb;
+                    return (b.created_at || 0) - (a.created_at || 0);
+                });
+            if (!all.length) { toast(persist ? "当前没有持久实例可停止" : "当前没有临时实例可停止"); return; }
+            $("stopTitle").textContent = persist ? "停止持久实例" : "停止临时实例";
+            $("stopHint").textContent = persist
+                ? "默认全选本组全部持久实例；持久用户目录会保留，下次新建可复用登录态。"
+                : "默认全选本组全部临时实例；停止后临时目录自动清理。";
+            $("stopList").innerHTML = all.map(stopItemHtml).join("");
+            $("stopSelectAll").checked = true;
+            $("stopMask").classList.add("open");
+        }
+        function closeStopDialog() { $("stopMask").classList.remove("open"); }
+        function toggleStopAll(checked) {
+            $("stopList").querySelectorAll("input[data-sid]").forEach(el => { el.checked = !!checked; });
+        }
+        function syncStopAllCheck() {
+            const boxes = Array.from($("stopList").querySelectorAll("input[data-sid]"));
+            $("stopSelectAll").checked = boxes.length > 0 && boxes.every(el => el.checked);
+        }
+        async function confirmStopSelected() {
+            if (busy) return;
+            const sids = Array.from($("stopList").querySelectorAll("input[data-sid]:checked"))
+                .map(el => el.dataset.sid);
+            if (!sids.length) { toast("请至少勾选一个实例"); return; }
+            closeStopDialog();
+            setBusy(true);
+            try {
+                // 停止前先记下涉及的远端主机：load() 后实例会被移除，到时候再取 host 就是 local。
+                const remoteHosts = new Set(
+                    sids.map(sid => (instances[sid] || {}).host || "local")
+                        .filter(h => h !== "local")
+                );
+                // scopeUrl 按实例所属主机自动加 /remote/<host> 前缀，本机与远端一起停。
+                const results = await Promise.allSettled(sids.map(sid =>
+                    api("/instance/" + encodeURIComponent(sid) + "/stop", { method: "POST" })
+                ));
+                const failed = results.map((r, idx) => r.status === "rejected" ? sids[idx] : "")
+                    .filter(Boolean);
+                if (sids.some(sid => sid === selectedSid)) {
+                    selectedSid = null;
+                    resetFrameState(true);
+                }
+                if (failed.length) {
+                    toast("已停止 " + (sids.length - failed.length) + " 个；失败 " + failed.length +
+                        " 个（" + failed.map(s => s.slice(0, 8)).join("、") + "）", "error");
+                } else {
+                    const hasPersist = sids.some(sid =>
+                        (instances[sid] || {}).profile_mode === "persistent");
+                    toast("已停止 " + sids.length + " 个实例" +
+                        (hasPersist ? "，持久目录已保留" : ""), "ok");
+                }
+                await load();
+                // 批量停止可能涉及多台远端主机：用停止前记下的主机集合，逐台精确刷新。
+                for (const h of remoteHosts) await loadRemoteProfiles(true, h);
+            } finally {
+                setBusy(false);
+            }
+        }
+
+        // ---- 只读分享：拖动实例加入观看列表，生成带有效期的链接 ----
+        function openShare() {
+            $("shareMask").classList.add("open");
+            loadShareConfig();
+        }
+        function closeShare() { $("shareMask").classList.remove("open"); }
+        async function loadShareConfig() {
+            try {
+                const r = await api("/api/share");
+                shareConfig = r;
+                shareDirty = false;
+                $("shareTtl").value = String(r.ttl || 86400);
+                renderSharePanel();
+            } catch (e) { toast("读取分享配置失败: " + e.message, "error"); }
+        }
+        function renderSharePanel() {
+            const all = Object.values(instances).sort((a, b) => {
+                const ha = (a.host && a.host !== "local") ? 1 : 0;
+                const hb = (b.host && b.host !== "local") ? 1 : 0;
+                if (ha !== hb) return ha - hb;
+                return (b.created_at || 0) - (a.created_at || 0);
+            });
+            const chosen = Array.isArray(shareConfig.sids) ? shareConfig.sids : [];
+            // 左侧只列「可分享」实例：已加入分享的立即从左侧消失（拖回左侧会重新出现）。
+            const pending = all.filter(i => !chosen.includes(i.sid));
+            $("shareAllCount").textContent = pending.length;
+            $("shareAllList").innerHTML = pending.length
+                ? pending.map(i => shareItemHtml(i, false, false)).join("")
+                : '<div class="drop-hint">' +
+                    (all.length ? '全部实例已加入分享<br>拖回左侧可移出' : '暂无实例') + '</div>';
+            const selected = chosen.map(sid => instances[sid]).filter(Boolean);
+            $("shareCount").textContent = selected.length;
+            $("shareList").innerHTML = selected.map(i => shareItemHtml(i, true, true)).join("");
+            $("shareDropHint").style.display = selected.length ? "none" : "block";
+            const box = $("shareLinkBox");
+            box.style.display = shareConfig.token ? "block" : "none";
+            if (shareConfig.token) $("shareUrl").textContent = shareConfig.url || "";
+        }
+        function shareItemHtml(i, inShare, removable) {
+            // 与左侧实例列表一致：完整信息才便于区分多个实例（状态/内核/目录/端口/主机）。
+            const host = (i.host && i.host !== "local") ? (i.host_name || i.host) : "本机";
+            return '<div class="share-item" draggable="true" data-sid="' + esc(i.sid) + '"' +
+                ' title="' + esc(i.sid) + '"' +
+                ' ondragstart="dragStart(event,' + jsArg(i.sid) + ')" ondragend="dragEnd(event)"' +
+                (removable
+                    ? ' ondragover="allowDrop(event)" ondrop="dropOnShareItem(event,' + jsArg(i.sid) + ')"'
+                    : '') +
+                '>' +
+                '<svg class="ico"><use href="#i-grid"/></svg>' +
+                '<div class="grow">' +
+                    '<div class="share-top">' +
+                        '<span class="share-sid">' + esc(i.sid.slice(0, 8)) + '</span>' +
+                        '<span class="share-host">' + esc(host) + '</span>' +
+                        (inShare ? '<span class="badge host">已分享</span>' : '') +
+                    '</div>' +
+                    '<div class="share-meta">' +
+                        statusBadge(i) + kernelBadge(i) + profileBadge(i) +
+                        '<span>CDP ' + esc(i.debug_port || "-") + '</span>' +
+                    '</div>' +
+                '</div>' +
+                (removable ? '<button title="移出分享" onclick="removeFromShare(' + jsArg(i.sid) + ')">×</button>' : '') +
+                '</div>';
+        }
+        function dragStart(ev, sid) {
+            dragSid = sid || "";
+            if (ev.dataTransfer) {
+                ev.dataTransfer.setData("text/plain", dragSid);
+                ev.dataTransfer.effectAllowed = "move";
+            }
+            if (ev.currentTarget && ev.currentTarget.classList) ev.currentTarget.classList.add("dragging");
+        }
+        function dragEnd() {
+            dragSid = "";
+            document.querySelectorAll(".dragging").forEach(el => el.classList.remove("dragging"));
+            document.querySelectorAll(".over").forEach(el => el.classList.remove("over"));
+        }
+        function allowDrop(ev) {
+            ev.preventDefault();
+            if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+            const t = ev.currentTarget;
+            if (t && t.classList) t.classList.add("over");
+        }
+        function dropToShare(ev) {
+            ev.preventDefault(); ev.stopPropagation();
+            const sid = (ev.dataTransfer && ev.dataTransfer.getData("text/plain")) || dragSid;
+            if (!sid || !instances[sid]) return;
+            const list = Array.isArray(shareConfig.sids) ? shareConfig.sids.slice() : [];
+            if (!list.includes(sid)) list.push(sid);
+            shareConfig.sids = list;
+            shareDirty = true;
+            renderSharePanel();
+        }
+        function dropToShareAll(ev) {
+            ev.preventDefault();
+            const sid = (ev.dataTransfer && ev.dataTransfer.getData("text/plain")) || dragSid;
+            if (sid) removeFromShare(sid);
+        }
+        function removeFromShare(sid) {
+            shareConfig.sids = (shareConfig.sids || []).filter(x => x !== sid);
+            shareDirty = true;
+            renderSharePanel();
+        }
+        function dropOnShareItem(ev, targetSid) {
+            ev.preventDefault(); ev.stopPropagation();
+            const sid = (ev.dataTransfer && ev.dataTransfer.getData("text/plain")) || dragSid;
+            if (!sid || sid === targetSid) return;
+            const list = (shareConfig.sids || []).filter(x => x !== sid);
+            const at = list.indexOf(targetSid);
+            if (at < 0) return;
+            list.splice(at, 0, sid);
+            shareConfig.sids = list;
+            shareDirty = true;
+            renderSharePanel();
+        }
+        function dropToMonitor(ev) {
+            ev.preventDefault();
+            const sid = (ev.dataTransfer && ev.dataTransfer.getData("text/plain")) || dragSid;
+            if (!sid || !instances[sid] || !monitorSids.includes(sid)) toggleMonitorSid(sid, true);
+            if (ev.currentTarget) ev.currentTarget.classList.remove("over");
+        }
+        function dropOnMonitorCard(ev, targetSid) {
+            ev.preventDefault(); ev.stopPropagation();
+            const sid = (ev.dataTransfer && ev.dataTransfer.getData("text/plain")) || dragSid;
+            if (!sid || sid === targetSid) return;
+            const list = monitorSids.filter(x => x !== sid);
+            const at = list.indexOf(targetSid);
+            if (at < 0) return;
+            list.splice(at, 0, sid);
+            monitorSids = list;
+            saveMonitorSids();
+            syncMonitorOrder();
+        }
+        function syncMonitorOrder() {
+            const grid = $("monitorGrid");
+            if (!grid) return;
+            for (const sid of monitorSids) {
+                const c = monitorCards[sid];
+                if (c && c.el) grid.appendChild(c.el);
+            }
+        }
+        async function saveShareConfig() {
+            const btn = $("btnSaveShare");
+            btn.disabled = true;
+            try {
+                const r = await api("/api/share", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        sids: shareConfig.sids || [],
+                        ttl: Number($("shareTtl").value) || 86400,
+                    }),
+                });
+                shareConfig = r;
+                shareDirty = false;
+                $("shareTtl").value = String(r.ttl || 86400);
+                renderSharePanel();
+                toast("分享设置已保存，观看链接已续期", "ok");
+            } catch (e) { toast("分享保存失败: " + e.message, "error"); }
+            finally { btn.disabled = false; }
+        }
+        async function renewShareToken() {
+            if (!await ask("重置后旧链接立即失效，确定继续？", { title: "重置分享链接", danger: true, okText: "重置" })) return;
+            try {
+                shareConfig = await api("/api/share/renew", { method: "POST" });
+                renderSharePanel();
+                toast("已生成新的观看链接，旧链接已失效", "ok");
+            } catch (e) { toast("重置失败: " + e.message, "error"); }
+        }
+        async function copyShareUrl() {
+            const text = shareConfig.url || "";
+            if (!text) { toast("请先保存分享设置生成链接"); return; }
+            try { await writeClipboard(text); toast("观看链接已复制", "ok"); }
+            catch (e) { toast("复制失败，请手动选中链接复制", "error"); }
+        }
+        function openShareInNewTab() {
+            if (shareConfig.url) window.open(shareConfig.url, "_blank", "noopener");
+        }
+
+        // 顶栏滑动开关：打开右侧日志抽屉 / 收起后画面占满。
+        function toggleLogs(open) {
+            logsOpen = !!open;
+            if (!logsOpen) { switchSideView("log"); $("logDrawer").style.width = ""; }
+            if (logsOpen) { logsLoadedAt = 0; loadLogs(true); }
+            render();
+        }
+
+        // 只加载 manager 全局运行日志。轮询自动调用，3 秒节流；force 用于手动刷新/刚打开。
+        async function loadLogs(force = false) {
+            if (!logsOpen) return;
+            const now = Date.now();
+            if (!force && now - logsLoadedAt < 3000) return;
+            logsLoadedAt = now;
+            const body = $("logBody");
+            if (force) body.textContent = "刷新中...";
+            try {
+                const data = await api("/api/logs/global?tail=300", {}, 15000);
+                if (!logsOpen) return; // 期间抽屉被收起，丢弃结果
+                $("logInfo").textContent = "来源: " + (data.source || "-") + " · 每 10 秒自动刷新";
+                const atBottom = body.scrollTop + body.clientHeight >= body.scrollHeight - 40;
+                body.textContent = data.logs || "(无日志输出)";
+                if (atBottom || force) body.scrollTop = body.scrollHeight;
+            } catch (e) {
+                if (!logsOpen) return;
+                body.textContent = "读取日志失败: " + (e.message || e);
+            }
+        }
+
+        // 写入剪贴板：HTTP 页面（如 http://IP:8000）下 navigator.clipboard 不可用，
+        // 需用隐藏 textarea + execCommand 兜底，保证复制按钮在公网部署也能用。
+        function writeClipboard(text) {
+            if (navigator.clipboard && window.isSecureContext) {
+                return navigator.clipboard.writeText(text);
+            }
+            return new Promise(function (resolve, reject) {
+                const ta = document.createElement("textarea");
+                ta.value = text;
+                ta.setAttribute("readonly", "");
+                ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+                document.body.appendChild(ta);
+                ta.focus();
+                ta.select();
+                let ok = false;
+                try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+                document.body.removeChild(ta);
+                ok ? resolve() : reject(new Error("copy failed"));
+            });
+        }
+
+        // 复制日志：优先复制当前显示内容；若为占位/错误文本则重新拉取最新日志。
+        async function copyLogs() {
+            let text = ($("logBody").textContent || "").trim();
+            if (!text || text.indexOf("刷新中") === 0 || text.indexOf("读取日志失败") === 0) {
+                try {
+                    const data = await api("/api/logs/global?tail=300", {}, 15000);
+                    text = (data.logs || "").trim();
+                } catch (e) { /* 拉取失败则用当前内容兜底 */ }
+            }
+            if (!text) { toast("没有可复制的日志", "error"); return; }
+            try {
+                await writeClipboard(text);
+                toast("已复制 " + text.split("\n").length + " 行日志", "ok");
+            } catch (e) {
+                toast("复制失败，请手动选中日志复制", "error");
+            }
+        }
+
+        applyScreenLock();
+        loadClosedTabs();
+        monitorSids = loadMonitorSids();
+        monitorRev = loadMonitorRev();
+        pendingMonitorRestore = loadMonitorView();
+        sidebarHidden = loadSidebarHidden();
+        applySidebar();
+        loadHostFilter();
+        loadGroups();
+        applyProfilesCollapse();
+        initHosts().then(() => {
+            if (!authRequired || apiKey) {
+                load();
+                loadVncRefresh();
+                loadRemoteProfiles();
+                refreshTicket(); // 提前换好短期票据，WS / iframe / 弹窗 URL 不再带长期密钥
+                connectStateWs(); // 状态实时广播；5 秒 pull 仅作断线兜底
+                // 监控勾选跨主机同步：首轮拉取所有主机，取 rev 最大者为准。
+                // 若所有主机都还没有记录（rev=0 且空清单）而本机 localStorage 有
+                // 历史勾选，则把本地清单作为种子 push 上去，避免被空清单冲掉。
+                (async () => {
+                    let best = null, anyData = false;
+                    await Promise.all(monitorHostBases().map(async base => {
+                        try {
+                            const r = await api(base + "/api/monitor/sids", {}, 8000);
+                            if (r && Array.isArray(r.sids) && typeof r.rev === "number") {
+                                if (r.rev > 0 || r.sids.length) anyData = true;
+                                if (!best || r.rev > best.rev) best = r;
+                            }
+                        } catch (e) {}
+                    }));
+                    if (best && anyData) applyRemoteSids(best.sids, best.rev);
+                    else if (monitorSids.length) pushMonitorSids();
+                    // UI 偏好首轮：同样取 rev 最大者；服务端全空时用本地偏好做种子。
+                    let bestPrefs = null, prefsAnyData = false;
+                    await Promise.all(monitorHostBases().map(async base => {
+                        try {
+                            const r = await api(base + "/api/prefs", {}, 8000);
+                            if (r && r.prefs && typeof r.rev === "number") {
+                                if (r.rev > 0) prefsAnyData = true;
+                                if (!bestPrefs || r.rev > bestPrefs.rev) bestPrefs = r;
+                            }
+                        } catch (e) {}
+                    }));
+                    if (bestPrefs && prefsAnyData) applyRemotePrefs(bestPrefs.prefs, bestPrefs.rev);
+                    else if (uiPrefsRev === 0) pushPrefs();
+                })();
+            }
+        });
+        checkImageStatus();
+        // 应用界面语言：从 localStorage 恢复，并即时翻译已渲染的静态 DOM。
+        applyLang();
+        // 页面在后台时暂停轮询，避免标签页一多就持续打 Docker API。
+        setInterval(() => { if (!document.hidden && !bgEcoMode) load(true); }, 10000);
+        // 监控勾选同步兜底：WS 实时广播为主，断线/错过消息时 5 秒 pull 补上。
+        monitorPullTimer = setInterval(() => {
+            if (!document.hidden && !bgEcoMode && (!authRequired || apiKey)) {
+                pullMonitorSids();
+                pullPrefs();
+            }
+        }, 5000);
+        // 远端持久目录独立于 10 秒实例轮询，60 秒刷新一次：远端离线时不会拖慢面板。
+        setInterval(() => { if (!document.hidden && !bgEcoMode) loadRemoteProfiles(); }, 60000);
+        // 标签/地址栏轮询加速：抓屏模式已有 CDP 导航事件实时推地址栏（WS），
+        // 这里是兜底 + VNC 模式（无抓屏 WS）的地址栏更新，2.5 秒能跟上自动化。
+        setInterval(() => { if (!document.hidden && !bgEcoMode) pollCastTargets(); }, 2500);
+        // 镜像更新检测：后端有 10 分钟缓存，这里每 5 分钟问一次即可。
+        setInterval(() => { if (!document.hidden) checkImageStatus(); }, 300000);

@@ -1,0 +1,735 @@
+        // ===================================================================
+        // 扩展功能：开发者工具 / 批量执行 / 脚本库 / 模板 / 定时任务 / 审计 / 监控
+        // ===================================================================
+        function toggleToolMenu() { $("toolMenu").classList.toggle("open"); }
+        document.addEventListener("click", e => {
+            const m = $("toolMenu"), wrap = $("toolMore");
+            if (m && wrap && !wrap.contains(e.target)) m.classList.remove("open");
+        });
+
+        // ---- 开发者工具：打开同屏整合页（/devtools），左侧画面 + 右侧原生 DevTools ----
+        // 该页是套皮壳，内部仍是 CDP 原生 DevTools，本体不改；「开发者工具」按钮与 D 键
+        // 均走 openDev() 打开该页。右侧抽屉只承载运行日志。
+        // openNativeDevTools/devToolsTarget 保留供直链与兼容调用使用。
+        let devSid = null, devTid = null;
+        let devToolsUrlCache = "";
+
+        // 兼容旧调用：抽屉视图切换已废弃，统一回到日志视图。
+        function switchSideView(which) {
+            if ($("sideViewLog")) $("sideViewLog").classList.add("on");
+            if ($("sideTabLog")) $("sideTabLog").classList.add("on");
+            logsLoadedAt = 0;
+            loadLogs(true);
+        }
+
+        function devHasSelection() {
+            if (!devSid || !instances[devSid]) { toast("请先选中一个运行中的实例"); return false; }
+            return true;
+        }
+
+        // 标签 ID：以实时 targets 为准校验，避免用已关闭的缓存/期望标签连出
+        // 「No such target id」导致原生 DevTools/抓包 WS 一开就断。
+        // 优先级：当前 devTid → 画面区标签 → 缓存首项，但都必须出现在实时列表里；
+        // 实时接口失败时才降级信任 devTid，保证断网时仍可用。
+        async function devResolveTid() {
+            const preferred = devTid || castPreferredTid ||
+                (castState && castState.sid === devSid ? castState.tid : "") || "";
+            let cachedFirst = "";
+            try {
+                const cached = JSON.parse(sessionStorage.getItem("tabs_" + devSid) || "[]");
+                if (cached.length && cached[0].id) cachedFirst = cached[0].id;
+            } catch (e) {}
+            try {
+                const list = await api("/api/instance/" + encodeURIComponent(devSid) + "/targets");
+                const pages = (list.targets || []).filter(t => t.type === "page");
+                const ids = pages.map(t => t.id);
+                const pick = [preferred, cachedFirst].find(id => id && ids.includes(id)) ||
+                    (pages[0] && pages[0].id) || "";
+                if (pick) { devTid = pick; return pick; }
+                devTid = "";
+                return "";
+            } catch (e) {
+                if (devTid) return devTid;
+                if (preferred) { devTid = preferred; return preferred; }
+                if (cachedFirst) { devTid = cachedFirst; return cachedFirst; }
+                return "";
+            }
+        }
+
+        // 开发者工具主入口：打开同屏整合页（/devtools?sid=&tid=）。
+        // 该页是套皮壳：内部仍是 CDP 原生 DevTools（inspector.html?ws=），
+        // 左侧并排浏览器画面，视觉与有头模式按 F12 同屏一致；DevTools 本体不改。
+        // 按钮与 D 键统一走这里；新页面负责 activate 标签与两侧 URL 构造。
+        async function openDev() {
+            const sel = instances[selectedSid];
+            if (!sel || sel.status !== "running") { toast("请先选中一个运行中的实例"); return; }
+            devSid = sel.sid;
+            devTid = null;
+            const tid = castPreferredTid || (castState && castState.sid === sel.sid ? castState.tid : "");
+            if (tid) devTid = tid;
+            const resolved = await devResolveTid();
+            const base = instancePanelBase(sel) || location.origin;
+            let url = base + "/devtools?sid=" + encodeURIComponent(sel.sid);
+            if (resolved) url += "&tid=" + encodeURIComponent(resolved);
+            // 本机（或走本机代理）用短期票据；直连远端 origin 时票据不被对方
+            // 认可，回退 key（与拆分前一致）。
+            if (apiKey) {
+                const local = base === location.origin;
+                url += "&" + (local && ticketValid() ? "ticket=" + encodeURIComponent(uiTicket.v)
+                                                     : "key=" + encodeURIComponent(apiKey));
+            }
+            const w = window.open(url, "_blank", "noopener");
+            if (!w) toast("弹窗被拦截，请允许本站点打开新窗口");
+            else toast("已打开同屏开发者工具", "ok");
+        }
+
+        // 兼容旧调用：增强抽屉入口现等价于开发者工具主入口。
+        function openEnhanceDrawer() { openDev(); }
+
+        function closeDev() { switchSideView("log"); }
+
+        // 原生 DevTools：复用同源代理的 inspector.html + CDP WS。
+        // 本机路径 /<port>/devtools/...；远端主机路径 /remote/<host>/<port>/devtools/...。
+        // 远端静态前端由通用远端 HTTP 代理转发，WS 由 remote_ws_proxy 注入远端密钥。
+        async function devToolsTarget() {
+            if (!devHasSelection()) return null;
+            const sel = instances[devSid];
+            const tid = await devResolveTid();
+            if (!tid) {
+                toast("未获取到当前标签，请先在画面区打开一个页面");
+                return null;
+            }
+            const port = sel.debug_port;
+            if (!port) { toast("该实例未暴露 CDP 端口"); return null; }
+            // 关键：必须先把目标标签切到前台再连 DevTools。Chrome 会冻结后台标签
+            // （页面显示「此标签页不活跃」），此时 DevTools 能连上 CDP，但 Network
+            // 面板显示「正在录制网络活动」却抓不到任何请求，等同于不可用。
+            // 画面区 VNC 模式本来就会 activate 当前标签，直接打开 inspector.html
+            // 或从详情栏进 DevTools 时没有这一步，故在此补齐。屏幕锁期间不抢前台。
+            if (!screenLocked) {
+                try {
+                    await api(
+                        "/api/instance/" + encodeURIComponent(devSid) +
+                            "/targets/" + encodeURIComponent(tid) + "/activate",
+                        { method: "POST" }
+                    );
+                    // 等待浏览器把标签切到前台、解除冻结后再让 iframe 建连，
+                    // 否则 DevTools 可能在标签仍冻结时就完成握手而抓不到活动。
+                    await new Promise(r => setTimeout(r, 250));
+                } catch (e) { /* 激活失败不阻断 DevTools，headless 下可能不支持 */ }
+            }
+            const prefix = (sel.host && sel.host !== "local")
+                ? "/remote/" + encodeURIComponent(sel.host) : "";
+            // 关键：Chrome DevTools frontend 的 ?ws= 参数只接受 "主机:端口/路径"，
+            // 它会自行补 ws:// 或 wss:// 前缀。若这里传完整 ws://... URL，frontend
+            // 会拼成 ws://ws//host...，DNS 解析失败并弹「Debugging connection was
+            // closed」（提示 --remote-allow-origins 同样是误导性通用文案）。
+            // 故此处只给 host + 路径；wss 由 frontend 依据页面 https 协议自动选择。
+            // prefix 为空或 /remote/<host> 都由本机 guard 校验——带短期票据即可。
+            const authQ = !apiKey ? "" : (ticketValid()
+                ? "?ticket=" + encodeURIComponent(uiTicket.v)
+                : "?key=" + encodeURIComponent(apiKey));
+            const wsPath = location.host + prefix + "/" + port +
+                "/devtools/page/" + tid + authQ;
+            const url = location.origin + prefix + "/" + port +
+                "/devtools/inspector.html?ws=" + encodeURIComponent(wsPath);
+            return { url: url, ws: wsPath, tid: tid, port: port, prefix: prefix };
+        }
+
+        async function openNativeDevTools() {
+            const t = await devToolsTarget();
+            if (!t) return;
+            devToolsUrlCache = t.url;
+            const w = window.open(t.url, "_blank", "noopener");
+            if (!w) toast("弹窗被拦截，请允许本站点打开新窗口");
+            else toast("已在新窗口打开原生 DevTools", "ok");
+        }
+
+        // ---- 批量执行 ----
+        function openBatch() { $("toolMenu").classList.remove("open"); $("batchMask").classList.add("open"); }
+        function closeBatch() { $("batchMask").classList.remove("open"); }
+        function runBatch() {
+            const expr = $("batchCode").value.trim();
+            if (!expr) { toast("请输入 JS 代码"); return; }
+            const targets = [];
+            for (const i of Object.values(instances)) {
+                let tids = [];
+                try { tids = JSON.parse(sessionStorage.getItem("tabs_" + i.sid) || "[]"); } catch (e) {}
+                const tid = (tids[0] || {}).id;
+                if (tid) targets.push({ sid: i.sid, tid: tid });
+            }
+            if (!targets.length) { toast("暂无可用标签页，请先打开实例画面"); return; }
+            $("batchResult").style.display = "block";
+            $("batchResult").textContent = "执行中…";
+            api("/api/batch/exec", {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ targets: targets, method: "Runtime.evaluate",
+                    params: { expression: expr, returnByValue: true } })
+            }).then(d => {
+                $("batchResult").textContent = (d.results || []).map(r =>
+                    (r.ok ? "✓ " : "✗ ") + r.sid.slice(0, 8) + " " +
+                    (r.ok ? JSON.stringify(r.result && r.result.result && r.result.result.value) : r.error)
+                ).join("\n");
+                toast("批量执行完成", "ok");
+            }).catch(e => { $("batchResult").textContent = "失败: " + e.message; });
+        }
+
+        // ---- 脚本片段库 ----
+        function openSnipLib() { $("toolMenu").classList.remove("open"); $("snipLibMask").classList.add("open"); loadSnippets(); }
+        function closeSnipLib() { $("snipLibMask").classList.remove("open"); }
+        function loadSnippets() {
+            api("/api/snippets").then(d => {
+                const el = $("snipList");
+                el.innerHTML = (d.snippets || []).length ? d.snippets.map(s =>
+                    '<div class="dev-card"><div class="t">' + esc(s.name) + '</div>' +
+                    '<div class="m">' + esc((s.code || "").slice(0, 80)) + '</div>' +
+                    '<div class="dev-toolbar" style="margin-top:8px">' +
+                    '<button class="btn-mini" onclick="useSnippet(' + jsArg(s.id) + ')">载入</button>' +
+                    '<button class="btn-mini" onclick="deleteSnippet(' + jsArg(s.id) + ')">删除</button></div></div>'
+                ).join("") : '<div class="dev-empty">暂无片段，输入代码后点「保存当前」</div>';
+            }).catch(e => toast("加载片段失败: " + e.message, "error"));
+        }
+        function saveSnippet() {
+            const name = $("snipName").value.trim(), code = $("snipCode").value;
+            if (!name) { toast("请输入片段名称"); return; }
+            api("/api/snippets", { method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ name: name, code: code }) })
+                .then(() => { $("snipName").value = ""; toast("片段已保存", "ok"); loadSnippets(); })
+                .catch(e => toast("保存失败: " + e.message, "error"));
+        }
+        function useSnippet(id) {
+            api("/api/snippets").then(d => {
+                const s = (d.snippets || []).find(x => x.id === id);
+                if (s) { $("snipCode").value = s.code; $("snipName").value = s.name; }
+            });
+        }
+        function deleteSnippet(id) {
+            api("/api/snippets/" + encodeURIComponent(id), { method: "DELETE" })
+                .then(() => loadSnippets()).catch(e => toast("删除失败: " + e.message, "error"));
+        }
+
+        // ---- 实例配置模板 ----
+        function openTpl() { $("toolMenu").classList.remove("open"); $("tplMask").classList.add("open"); loadTpls(); }
+        function closeTpl() { $("tplMask").classList.remove("open"); }
+        function loadTpls() {
+            api("/api/templates").then(d => {
+                const el = $("tplList");
+                el.innerHTML = (d.templates || []).length ? d.templates.map(t =>
+                    '<div class="dev-card"><div class="t">' + esc(t.name) + '</div>' +
+                    '<div class="m">' + esc(JSON.stringify(t.config || {}).slice(0, 90)) + '</div>' +
+                    '<div class="dev-toolbar" style="margin-top:8px">' +
+                    '<button class="btn-mini" onclick="applyTpl(' + jsArg(t.id) + ')">应用</button>' +
+                    '<button class="btn-mini" onclick="deleteTpl(' + jsArg(t.id) + ')">删除</button></div></div>'
+                ).join("") : '<div class="dev-empty">暂无模板</div>';
+            }).catch(e => toast("加载模板失败: " + e.message, "error"));
+        }
+        function saveCurrentAsTemplate() {
+            const name = $("tplName").value.trim();
+            if (!name) { toast("请输入模板名称"); return; }
+            const config = {
+                profile_mode: $("createMode") ? $("createMode").value : "new",
+                browser_mode: $("createBrowser") ? $("createBrowser").value : "full",
+                quality: settings.quality, snapRate: settings.snapRate,
+                captureMode: settings.captureMode, proxy: $("createProxy") ? $("createProxy").value : "",
+            };
+            api("/api/templates", { method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ name: name, config: config }) })
+                .then(() => { $("tplName").value = ""; toast("模板已保存", "ok"); loadTpls(); })
+                .catch(e => toast("保存失败: " + e.message, "error"));
+        }
+        let tplCache = [];
+        function applyTpl(id) {
+            api("/api/templates").then(d => {
+                const t = (d.templates || []).find(x => x.id === id);
+                if (!t) return;
+                const c = t.config || {};
+                if ($("createMode") && c.profile_mode) $("createMode").value = c.profile_mode;
+                if ($("createBrowser") && c.browser_mode) $("createBrowser").value = c.browser_mode;
+                if ($("createProxy") && c.proxy != null) $("createProxy").value = c.proxy;
+                if (c.quality) setQuality(c.quality);
+                if (c.snapRate) setSnapRate(c.snapRate);
+                if (c.captureMode) setCaptureMode(c.captureMode);
+                closeTpl(); openCreate(); toast("模板已应用到新建弹窗", "ok");
+            });
+        }
+        function deleteTpl(id) {
+            api("/api/templates/" + encodeURIComponent(id), { method: "DELETE" })
+                .then(() => loadTpls()).catch(e => toast("删除失败: " + e.message, "error"));
+        }
+
+        // ---- 定时任务 ----
+        function openSched() { $("toolMenu").classList.remove("open"); $("schedMask").classList.add("open"); loadScheds(); }
+        function closeSched() { $("schedMask").classList.remove("open"); }
+        function loadScheds() {
+            api("/api/schedules").then(d => {
+                const el = $("schedList");
+                el.innerHTML = (d.schedules || []).length ? d.schedules.map(s =>
+                    '<div class="dev-card"><div class="t">' + esc(s.name) + (s.enabled ? '' : ' (停用)') + '</div>' +
+                    '<div class="m">' + esc(s.action) + ' · 每 ' + s.interval_sec + ' 秒<br>' +
+                    (s.last_run ? '上次: ' + new Date(s.last_run * 1000).toLocaleString() : '尚未运行') + '</div>' +
+                    '<div class="dev-toolbar" style="margin-top:8px">' +
+                    '<button class="btn-mini" onclick="toggleSched(' + jsArg(s.id) + ',' + !s.enabled + ')">' +
+                    (s.enabled ? '停用' : '启用') + '</button>' +
+                    '<button class="btn-mini" onclick="deleteSched(' + jsArg(s.id) + ')">删除</button></div></div>'
+                ).join("") : '<div class="dev-empty">暂无定时任务</div>';
+            }).catch(e => toast("加载任务失败: " + e.message, "error"));
+        }
+        function saveSchedule() {
+            const name = $("schedName").value.trim();
+            if (!name) { toast("请输入任务名称"); return; }
+            const action = $("schedAction").value;
+            const body = { name: name, action: action,
+                interval_sec: parseInt($("schedInterval").value, 10) || 3600, enabled: true };
+            if (action === "eval") {
+                body.expression = $("schedExpr").value.trim();
+                if (!body.expression) { toast("请输入要执行的 JS"); return; }
+                const targets = [];
+                for (const i of Object.values(instances)) {
+                    let tids = []; try { tids = JSON.parse(sessionStorage.getItem("tabs_" + i.sid) || "[]"); } catch (e) {}
+                    const tid = (tids[0] || {}).id || (i.sid === selectedSid ? castPreferredTid : "");
+                    if (tid) targets.push({ sid: i.sid, tid: tid });
+                }
+                body.targets = targets.slice(0, 50);
+            } else {
+                body.sid = selectedSid || "";
+                if (!body.sid) { toast("请先选中一个实例"); return; }
+            }
+            api("/api/schedules", { method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(body) })
+                .then(() => { $("schedName").value = ""; toast("任务已添加", "ok"); loadScheds(); })
+                .catch(e => toast("添加失败: " + e.message, "error"));
+        }
+        function toggleSched(id, enabled) {
+            api("/api/schedules").then(d => {
+                const s = (d.schedules || []).find(x => x.id === id);
+                if (!s) return;
+                s.enabled = enabled;
+                return api("/api/schedules", { method: "POST", headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(s) }).then(() => loadScheds());
+            });
+        }
+        function deleteSched(id) {
+            api("/api/schedules/" + encodeURIComponent(id), { method: "DELETE" })
+                .then(() => loadScheds()).catch(e => toast("删除失败: " + e.message, "error"));
+        }
+
+        // ---- 操作审计 ----
+        function openAudit() { $("toolMenu").classList.remove("open"); $("auditMask").classList.add("open"); loadAudit(); }
+        function closeAudit() { $("auditMask").classList.remove("open"); }
+        function loadAudit() {
+            api("/api/audit").then(d => {
+                const el = $("auditList");
+                el.innerHTML = (d.rows || []).length ? d.rows.map(r =>
+                    '<div class="lvl-info">[' + new Date(r.ts * 1000).toLocaleString() + '] ' +
+                    esc(r.action) + (r.sid ? ' ' + esc(r.sid.slice(0, 8)) : '') +
+                    (r.host && r.host !== "local" ? ' @' + esc(r.host) : '') +
+                    (r.detail ? ' — ' + esc(r.detail) : '') + '</div>'
+                ).join("") : '<div class="dev-empty">暂无操作记录</div>';
+            }).catch(e => toast("加载审计失败: " + e.message, "error"));
+        }
+        function clearAudit() {
+            api("/api/audit", { method: "DELETE" }).then(() => { toast("已清空", "ok"); loadAudit(); });
+        }
+
+        // ---- 资源监控 ----
+        function openRes() { $("toolMenu").classList.remove("open"); $("resMask").classList.add("open"); loadMetrics(); }
+        function closeRes() { $("resMask").classList.remove("open"); }
+        function loadMetrics() {
+            api("/api/metrics").then(d => {
+                const el = $("resList");
+                el.innerHTML = (d.metrics || []).length ? d.metrics.map(m =>
+                    '<div class="dev-card"><div class="t">' + esc(m.sid.slice(0, 8)) + '</div>' +
+                    '<div class="m">CPU ' + m.cpu_pct + '% · 内存 ' +
+                    Math.round(m.mem_used / 1048576) + '/' + Math.round(m.mem_limit / 1048576) + ' MB</div>' +
+                    '<div class="dev-meter"><i style="width:' + Math.min(100, m.mem_pct) + '%"></i></div></div>'
+                ).join("") : '<div class="dev-empty">暂无运行实例</div>';
+            }).catch(e => toast("加载监控失败: " + e.message, "error"));
+        }
+
+        // ---- 快捷键与主题 ----
+        let uiTheme = localStorage.getItem("uiTheme") || "dark";
+        function applyTheme(t) {
+            uiTheme = t;
+            if (t === "light") document.documentElement.setAttribute("data-theme", "light");
+            else document.documentElement.removeAttribute("data-theme");
+            try { localStorage.setItem("uiTheme", t); } catch (e) {}
+        }
+        applyTheme(uiTheme);
+        document.addEventListener("keydown", e => {
+            if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+            if (e.ctrlKey || e.metaKey || e.altKey) return;
+            if (e.key === "l" || e.key === "L") toggleScreenLock();
+            else if (e.key === "d" || e.key === "D") openDev();
+            else if (e.key === "Escape") {
+                if ($("batchMask").classList.contains("open")) closeBatch();
+                else if ($("snipLibMask").classList.contains("open")) closeSnipLib();
+                else if ($("tplMask").classList.contains("open")) closeTpl();
+                else if ($("schedMask").classList.contains("open")) closeSched();
+                else if ($("auditMask").classList.contains("open")) closeAudit();
+                else if ($("resMask").classList.contains("open")) closeRes();
+            }
+        });
+        function toggleTheme() {
+            $("toolMenu").classList.remove("open");
+            applyTheme(uiTheme === "dark" ? "light" : "dark");
+            pushPrefs();
+            toast("已切换到" + (uiTheme === "dark" ? "深色" : "浅色") + "主题", "ok");
+        }
+
+        // ---- 操作录制与回放 ----
+        let recording = false, recEvents = [];
+        function openRec() { $("toolMenu").classList.remove("open"); $("recMask").classList.add("open"); loadRecordings(); }
+        function closeRec() {
+            $("recMask").classList.remove("open");
+            if (recording) toggleRecord();
+        }
+        function toggleRecord() {
+            recording = !recording;
+            const btn = $("recToggle");
+            btn.innerHTML = recording
+                ? '<span class="rec-dot live"></span>停止录制'
+                : '<span class="rec-dot"></span>开始录制';
+            if (recording) {
+                recEvents = [];
+                $("frameHost").addEventListener("click", recOnClick, true);
+                $("frameHost").addEventListener("keydown", recOnKey, true);
+                toast("开始录制，请在画面上操作", "ok");
+            } else {
+                $("frameHost").removeEventListener("click", recOnClick, true);
+                $("frameHost").removeEventListener("keydown", recOnKey, true);
+                toast("已停止录制，共 " + recEvents.length + " 个事件", "ok");
+            }
+            $("recCount").textContent = recEvents.length + " 个事件";
+        }
+        function recOnClick(e) {
+            const host = $("frameHost").getBoundingClientRect();
+            recEvents.push({ t: "click", x: e.clientX - host.left, y: e.clientY - host.top });
+            $("recCount").textContent = recEvents.length + " 个事件";
+        }
+        function recOnKey(e) {
+            recEvents.push({ t: "key", key: e.key });
+            $("recCount").textContent = recEvents.length + " 个事件";
+        }
+        function saveRecording() {
+            const name = $("recName").value.trim() || ("录制 " + new Date().toLocaleString());
+            if (!recEvents.length) { toast("还没有录到事件"); return; }
+            api("/api/recordings", { method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ name: name, events: recEvents }) })
+                .then(() => { $("recName").value = ""; toast("录制已保存", "ok"); loadRecordings(); })
+                .catch(e => toast("保存失败: " + e.message, "error"));
+        }
+        function loadRecordings() {
+            api("/api/recordings").then(d => {
+                const el = $("recList");
+                el.innerHTML = (d.recordings || []).length ? d.recordings.map(r =>
+                    '<div class="dev-card"><div class="t">' + esc(r.name) + '</div>' +
+                    '<div class="m">' + (r.events || []).length + ' 个事件</div>' +
+                    '<div class="dev-toolbar" style="margin-top:8px">' +
+                    '<button class="btn-mini" onclick="replayRecording(' + jsArg(r.id) + ')">回放</button>' +
+                    '<button class="btn-mini" onclick="deleteRecording(' + jsArg(r.id) + ')">删除</button></div></div>'
+                ).join("") : '<div class="dev-empty">暂无录制</div>';
+            }).catch(e => toast("加载录制失败: " + e.message, "error"));
+        }
+        function replayRecording(id) {
+            api("/api/recordings").then(d => {
+                const r = (d.recordings || []).find(x => x.id === id);
+                if (!r || !selectedSid) { toast("请先选中一个实例"); return; }
+                let tids = []; try { tids = JSON.parse(sessionStorage.getItem("tabs_" + selectedSid) || "[]"); } catch (e) {}
+                const tid = (tids[0] || {}).id || castPreferredTid || (castState && castState.tid);
+                if (!tid) { toast("未获取到当前标签"); return; }
+                let chain = Promise.resolve();
+                (r.events || []).forEach(ev => {
+                    chain = chain.then(() => {
+                        if (ev.t === "click") {
+                            return api("/api/instance/" + encodeURIComponent(selectedSid) + "/targets/" +
+                                encodeURIComponent(tid) + "/activate", { method: "POST" }).then(() => {
+                                // 用 Runtime.evaluate 在坐标处派发点击（浏览器内 DOM 坐标近似）
+                                return api("/api/instance/" + encodeURIComponent(selectedSid) + "/cmd", {
+                                    method: "POST", headers: { "Content-Type": "application/json" },
+                                    body: JSON.stringify({ target_id: tid, method: "Runtime.evaluate",
+                                        params: { expression:
+                                            "document.elementFromPoint(" + Math.round(ev.x) + "," + Math.round(ev.y) +
+                                            ") && document.elementFromPoint(" + Math.round(ev.x) + "," + Math.round(ev.y) + ").click()" } })
+                                });
+                            });
+                        }
+                        return Promise.resolve();
+                    }).then(() => new Promise(res => setTimeout(res, 150)));
+                });
+                return chain;
+            }).then(() => toast("回放完成", "ok")).catch(e => toast("回放失败: " + e.message, "error"));
+        }
+        function deleteRecording(id) {
+            api("/api/recordings/" + encodeURIComponent(id), { method: "DELETE" })
+                .then(() => loadRecordings()).catch(e => toast("删除失败: " + e.message, "error"));
+        }
+
+        // ---- CDP 脚本注入 --------------------------------------------------
+        let injectScripts = [];
+        let injectSelected = null;
+        let injectCategory = "全部";
+
+        function injectLog(msg, err) {
+            const box = $("injectLog");
+            const line = document.createElement("div");
+            line.className = err ? "err" : "ok";
+            line.textContent = (err ? "✗ " : "• ") + msg;
+            box.appendChild(line);
+            box.scrollTop = box.scrollHeight;
+        }
+
+        // 脚本库跟随目标实例所在主机：远端走 /remote/<host>/api/scripts，
+        // 通用代理会注入远端 API_KEY；本机则直接读 /api/scripts。
+        function injectScriptsUrl() {
+            const sid = $("injectSid").value;
+            const inst = instances[sid];
+            if (inst && inst.host && inst.host !== "local") {
+                return "/remote/" + encodeURIComponent(inst.host) + "/api/scripts";
+            }
+            return "/api/scripts";
+        }
+
+        async function loadInjectScripts() {
+            const data = await api(injectScriptsUrl());
+            const prevId = injectSelected && injectSelected.id;
+            injectScripts = data.items || [];
+            injectSelected = injectScripts.find(s => s.id === prevId) || null;
+            renderInjectCats();
+            renderInjectList();
+            if (injectSelected) selectInjectScript(injectSelected.id);
+            return injectScripts.length;
+        }
+
+        async function openInject() {
+            $("toolMenu").classList.remove("open");
+            $("injectMask").classList.add("open");
+            $("injectLog").innerHTML = "";
+            try {
+                await refreshInjectSids();
+                const n = await loadInjectScripts();
+                await loadInjections();
+                await loadInjectWatchState();
+                const sid = $("injectSid").value;
+                const inst = instances[sid];
+                const host = inst && inst.host && inst.host !== "local" ? inst.host : "本机";
+                injectLog("已加载 " + n + " 个脚本（来源：" + host + "）");
+            } catch (e) {
+                injectLog("加载脚本库失败: " + e.message, true);
+            }
+        }
+
+        function closeInject() { $("injectMask").classList.remove("open"); }
+
+        function renderInjectCats() {
+            const cats = ["全部"];
+            injectScripts.forEach(s => { if (cats.indexOf(s.category) < 0) cats.push(s.category); });
+            $("injectCats").innerHTML = cats.map(c =>
+                '<button class="' + (c === injectCategory ? "on" : "") + '" onclick="setInjectCat(' + jsArg(c) + ')">' + esc(c) + '</button>'
+            ).join("");
+        }
+
+        function setInjectCat(c) { injectCategory = c; renderInjectCats(); renderInjectList(); }
+
+        function renderInjectList() {
+            const q = ($("injectSearch").value || "").toLowerCase();
+            const items = injectScripts.filter(s =>
+                (injectCategory === "全部" || s.category === injectCategory) &&
+                (!q || (s.name + " " + (s.description || "")).toLowerCase().indexOf(q) >= 0)
+            );
+            $("injectList").innerHTML = items.map(s =>
+                '<div class="inject-item' + (injectSelected && injectSelected.id === s.id ? " active" : "") +
+                '" onclick="selectInjectScript(' + jsArg(s.id) + ')">' +
+                '<span class="n">' + esc(s.name) + '</span><span class="c">' + esc(s.category) +
+                (s.origin === "custom" ? " · 自定义" : "") + '</span>' +
+                '<div class="d">' + esc(s.description || "") + '</div></div>'
+            ).join("") || '<div class="inject-item" style="cursor:default">无匹配脚本</div>';
+        }
+
+        function selectInjectScript(id) {
+            injectSelected = injectScripts.find(s => s.id === id) || null;
+            if (!injectSelected) return;
+            renderInjectList();
+            const s = injectSelected;
+            const isCdp = s.kind === "cdp";
+            $("injectCodeLabel").textContent = isCdp ? "CDP 命令（只读）" : "脚本内容（JavaScript）";
+            $("injectCode").value = isCdp ? (s.method || "") : (s.code || "");
+            $("injectCode").readOnly = isCdp;
+            $("injectParamsRow").style.display = isCdp ? "block" : "none";
+            if (isCdp) $("injectParams").value = JSON.stringify(s.params || {}, null, 2);
+            $("customId").value = s.origin === "custom" ? s.id : "";
+            $("customName").value = s.origin === "custom" ? s.name : "";
+            $("customCategory").value = s.category || "自定义";
+        }
+
+        async function refreshInjectSids() {
+            const running = Object.values(instances).filter(i => i.status === "running");
+            $("injectSid").innerHTML = running.map(i =>
+                '<option value="' + esc(i.sid) + '">' + esc(i.sid.slice(0, 8)) +
+                (i.profile_name ? " · " + esc(i.profile_name) : "") + '</option>'
+            ).join("");
+            if (selectedSid && running.some(i => i.sid === selectedSid)) $("injectSid").value = selectedSid;
+            if (!running.length) injectLog("暂无运行中的实例，请先创建实例", true);
+            await refreshInjectTids();
+        }
+
+        async function refreshInjectTids() {
+            const sid = $("injectSid").value;
+            if (!sid) { $("injectTid").innerHTML = ""; return; }
+            try {
+                const data = await api("/api/instance/" + encodeURIComponent(sid) + "/targets");
+                $("injectTid").innerHTML = (data.targets || []).map(t =>
+                    '<option value="' + esc(t.id) + '">' + esc(t.title || t.url || t.id.slice(0, 8)) + '</option>'
+                ).join("");
+            } catch (e) { injectLog("读取标签失败: " + e.message, true); }
+        }
+
+        function onInjectSidChange() {
+            refreshInjectTids();
+            loadInjectScripts().then(n => injectLog("已切换脚本库：" + n + " 个脚本")).catch(e => injectLog("切换脚本库失败: " + e.message, true));
+            loadInjections();
+            loadInjectWatchState();
+        }
+
+        async function doInject() {
+            if (!injectSelected) { injectLog("请先选择一个脚本", true); return; }
+            const currentSid = $("injectSid").value;
+            if (!currentSid) { injectLog("没有运行中的实例", true); return; }
+            const batch = $("injectHostScope").value === "all";
+            const running = Object.values(instances).filter(i => i.status === "running");
+            const sids = batch ? running.map(i => i.sid) : [currentSid];
+            if (!sids.length) { injectLog("没有运行中的实例", true); return; }
+            const payload = {
+                script_id: injectSelected.id,
+                name: injectSelected.name,
+                kind: injectSelected.kind,
+                mode: $("injectMode").value
+            };
+            // 批量跨实例时目标标签 ID 不通用，逐个实例注入其全部标签。
+            if ($("injectScope").value === "all" || batch) payload.all_targets = true;
+            else payload.target_id = $("injectTid").value;
+            if (injectSelected.kind === "js") payload.code = $("injectCode").value;
+            else {
+                payload.method = $("injectCode").value.trim() || injectSelected.method;
+                try { payload.params = JSON.parse($("injectParams").value); }
+                catch (e) { injectLog("CDP 参数不是合法 JSON", true); return; }
+            }
+            let okCount = 0, failCount = 0;
+            for (const sid of sids) {
+                const inst = instances[sid];
+                const label = (inst && inst.host && inst.host !== "local" ? inst.host + "/" : "") + sid.slice(0, 8);
+                try {
+                    const res = await api("/api/instance/" + encodeURIComponent(sid) + "/inject", {
+                        method: "POST", headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(payload)
+                    });
+                    (res.results || []).forEach(r => {
+                        injectLog(label + " " + (r.ok ? "注入成功 " : "注入失败 ") + r.tid.slice(0, 8) + (r.error ? ": " + r.error : ""), !r.ok);
+                        if (r.ok) okCount++; else failCount++;
+                    });
+                } catch (e) {
+                    injectLog(label + " 注入失败: " + e.message, true);
+                    failCount++;
+                }
+            }
+            injectLog((batch ? "批量完成：" : "") + okCount + " 成功，" + failCount + " 失败");
+            await loadInjections();
+        }
+
+        async function loadInjections() {
+            const sid = $("injectSid").value;
+            if (!sid) { $("injectRecords").innerHTML = ""; return; }
+            try {
+                const data = await api("/api/instance/" + encodeURIComponent(sid) + "/injections");
+                $("injectRecords").innerHTML = (data.items || []).map(r =>
+                    '<div class="inject-rec"><span>' + esc(r.name || r.script_id) + '</span>' +
+                    '<span>' + esc((r.tid || "").slice(0, 8)) + '</span><span>' + esc(r.mode) + '</span>' +
+                    '<span class="spacer"></span><button class="btn-mini btn-danger" onclick="removeInjection(' +
+                    jsArg(r.id) + ')">撤销</button></div>'
+                ).join("") || '<div class="hint">暂无注入记录</div>';
+            } catch (e) { injectLog("读取注入记录失败: " + e.message, true); }
+        }
+
+        async function removeInjection(id) {
+            const sid = $("injectSid").value;
+            try {
+                await api("/api/instance/" + encodeURIComponent(sid) + "/injections/" + encodeURIComponent(id), { method: "DELETE" });
+                injectLog("已撤销注入 " + id);
+                await loadInjections();
+            } catch (e) { injectLog("撤销失败: " + e.message, true); }
+        }
+
+        async function loadInjectWatchState() {
+            const sid = $("injectSid").value;
+            if (!sid) return;
+            try {
+                const d = await api("/api/instance/" + encodeURIComponent(sid) + "/watch");
+                $("watchState").textContent = d.running ? ("运行中：" + (d.scripts || []).join(", ")) : "未开启";
+            } catch (e) { $("watchState").textContent = "读取失败"; }
+        }
+
+        async function toggleInjectWatch() {
+            const sid = $("injectSid").value;
+            if (!sid) { injectLog("没有运行中的实例", true); return; }
+            const url = "/api/instance/" + encodeURIComponent(sid) + "/watch";
+            try {
+                const d = await api(url);
+                if (d.running) {
+                    await api(url, { method: "DELETE" });
+                    injectLog("已关闭自动跟随");
+                } else {
+                    if (!injectSelected) { injectLog("请先选择要跟随的脚本", true); return; }
+                    await api(url, {
+                        method: "POST", headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ scripts: [injectSelected.id] })
+                    });
+                    injectLog("已开启自动跟随：" + injectSelected.name + "（仅对新开标签生效，已打开的标签需刷新或单独注入）");
+                }
+                await loadInjectWatchState();
+            } catch (e) { injectLog("切换自动跟随失败: " + e.message, true); }
+        }
+
+        async function saveCustomScript() {
+            const id = $("customId").value.trim();
+            const name = $("customName").value.trim();
+            if (!id || !name) { injectLog("请填写脚本 ID 和名称", true); return; }
+            const isCdp = injectSelected && injectSelected.kind === "cdp";
+            const payload = {
+                id: id, name: name,
+                category: $("customCategory").value.trim() || "自定义",
+                kind: isCdp ? "cdp" : "js",
+                description: injectSelected ? (injectSelected.description || "") : ""
+            };
+            if (isCdp) {
+                payload.method = $("injectCode").value.trim() || injectSelected.method;
+                try { payload.params = JSON.parse($("injectParams").value); }
+                catch (e) { injectLog("CDP 参数不是合法 JSON", true); return; }
+            } else {
+                payload.code = $("injectCode").value;
+            }
+            try {
+                await api(injectScriptsUrl(), {
+                    method: "POST", headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(payload)
+                });
+                injectLog("已保存自定义脚本 " + id + " 到目标主机");
+                await loadInjectScripts();
+                injectSelected = injectScripts.find(s => s.id === id) || null;
+                renderInjectList();
+            } catch (e) { injectLog("保存失败: " + e.message, true); }
+        }
+
+        async function deleteCustomScript() {
+            const id = $("customId").value.trim();
+            if (!id) { injectLog("请填写要删除的脚本 ID", true); return; }
+            const ok = await ask("确定删除自定义脚本「" + id + "」？", { title: "删除脚本", okText: "删除", danger: true });
+            if (!ok) return;
+            try {
+                await api(injectScriptsUrl() + "/" + encodeURIComponent(id), { method: "DELETE" });
+                injectLog("已删除自定义脚本 " + id);
+                await loadInjectScripts();
+                injectSelected = null;
+                renderInjectList();
+                $("injectCode").value = "";
+                $("customId").value = ""; $("customName").value = "";
+            } catch (e) { injectLog("删除失败: " + e.message, true); }
+        }

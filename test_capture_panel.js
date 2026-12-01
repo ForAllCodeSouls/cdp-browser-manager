@@ -6,10 +6,11 @@
  */
 const fs = require("fs");
 const path = require("path");
+const { readMainSource, loadPanelScripts } = require("./test_support");
 const { JSDOM, VirtualConsole } = require("jsdom");
 
 const html = fs.readFileSync(path.join(__dirname, "app", "templates", "index.html"), "utf8");
-const main = fs.readFileSync(path.join(__dirname, "app", "main.py"), "utf8");
+const main = readMainSource();
 
 let passed = 0, failed = 0;
 function ok(cond, msg) {
@@ -44,6 +45,7 @@ ok(main.includes("await r.requestFormData()"), "异步请求体读取保留");
     }
   });
   const w = dom.window;
+  loadPanelScripts(w);
   w.eval(`
     instances = { sid1: { sid:"sid1", status:"running", debug_port:9333, host:"local" } };
     selectedSid = "sid1";
