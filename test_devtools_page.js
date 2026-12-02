@@ -17,7 +17,10 @@ const TARGETS = [
 
 function makeEnv(opts) {
   opts = opts || {};
-  const url = 'http://156.233.226.94:8001/devtools?sid=sid-full-001&tid=' + TARGETS[0].id + '&key=testkey';
+  // 本机：06-boot.js 传 ticket，长期 key 只留在 localStorage，不进 URL。
+  // 远端（remoteKeyOnly）：只传 key，且 manager 换票失败 → 必须保留 key 回退。
+  const auth = opts.remoteKeyOnly ? '&key=remotekey' : '&ticket=testticket';
+  const url = 'http://156.233.226.94:8001/devtools?sid=sid-full-001&tid=' + TARGETS[0].id + auth;
   const vc = new VirtualConsole();
   const errors = [];
   vc.on('jsdomError', e => errors.push(String(e && e.message || e)));
@@ -25,6 +28,7 @@ function makeEnv(opts) {
     url, runScripts: 'outside-only', pretendToBeVisual: true, virtualConsole: vc,
   });
   const w = dom.window;
+  if (!opts.remoteKeyOnly) w.localStorage.setItem('cdpManagerApiKey', 'testkey');
 
   // 结构断言依赖的 DOM（jsdom 解析 html 已带，确认关键节点存在）
   const calls = [];
@@ -34,7 +38,10 @@ function makeEnv(opts) {
     const clean = full.split('?')[0];
     calls.push({ url: full, clean: clean, method: o.method || 'GET', headers: o.headers, body: o.body });
     let data;
-    if (clean.endsWith('/api/list')) {
+    if (clean.endsWith('/api/ticket')) {
+      if (opts.remoteKeyOnly) return { ok: false, status: 401, json: async () => ({ detail: 'no ticket' }) };
+      data = { ticket: 'testticket', ttl: 60 };
+    } else if (clean.endsWith('/api/list')) {
       data = { instances: { 'sid-full-001': opts.inst || {
         sid: 'sid-full-001', status: 'running', debug_port: 9223, novnc_port: 6080,
         novnc_url_proxy: 'http://156.233.226.94:8001/6080', host: 'local', browser_mode: 'full',
@@ -95,14 +102,18 @@ function makeEnv(opts) {
   const w = e.w;
   ok(e.calls.some(c => c.clean.endsWith('/api/list')), '读取实例列表');
   ok(e.calls.some(c => /\/targets\/[^/]+\/activate$/.test(c.clean)), '初始化 activate 目标标签');
+  ok(e.calls.some(c => c.clean.endsWith('/api/ticket') && c.method === 'POST'), '进页先 POST /api/ticket 换票');
+  ok(e.calls.some(c => c.clean.endsWith('/api/list') && c.url.includes('ticket=testticket')), '实例列表 API 用 ticket');
+  ok(e.calls.every(c => !c.url.includes('key=testkey')), '所有请求 URL 不含长期 key');
   const devSrc0 = w.document.getElementById('devFrame').getAttribute('src') || '';
   ok(devSrc0.includes('/devtools/inspector.html?cdmp_bare=1&cdmp_lang=zh&ws='), 'DevTools 用 inspector.html?cdmp_bare=1&cdmp_lang=zh&ws=');
-  ok(devSrc0.includes(encodeURIComponent('156.233.226.94:8001/9223/devtools/page/' + TARGETS[0].id + '?key=testkey')), 'DevTools ws 指向当前标签');
-  ok(devSrc0.includes('ws=' + encodeURIComponent('156.233.226.94:8001/9223/devtools/page/' + TARGETS[0].id + '?key=testkey')),
-    'ws 参数只给 host:port/path + key，无协议前缀');
+  ok(devSrc0.includes(encodeURIComponent('156.233.226.94:8001/9223/devtools/page/' + TARGETS[0].id + '?ticket=testticket')), 'DevTools ws 指向当前标签并带 ticket');
+  ok(devSrc0.includes('ws=' + encodeURIComponent('156.233.226.94:8001/9223/devtools/page/' + TARGETS[0].id + '?ticket=testticket')),
+    'ws 参数只给 host:port/path + ticket，无协议前缀');
+  ok(!decodeURIComponent(devSrc0).includes('testkey'), 'DevTools ws 不泄漏长期 key');
   ok(w.stageSrc && w.stageSrc.includes('/cast?sid='), '有头画面也走 /cast CDP 抓屏（非 VNC）');
   ok(!w.stageSrc.includes('vnc') && !w.stageSrc.includes('6080'), '有头画面不出现 noVNC 整窗');
-  ok(w.stageSrc.includes('key=testkey'), '抓屏 URL 带 key');
+  ok(w.stageSrc.includes('ticket=testticket') && !w.stageSrc.includes('testkey'), '抓屏 URL 带 ticket 而非长期 key');
   const chips = w.document.querySelectorAll('#tabRow .chip');
   ok(chips.length === 2, '标签栏渲染两个标签');
   ok(chips[0].classList.contains('on'), '当前标签高亮');
@@ -134,13 +145,17 @@ function makeEnv(opts) {
   const stageBefore = w.stageSrc;
   langSel.value = 'en';
   langSel.dispatchEvent(new w.Event('change', { bubbles: true }));
+  await new Promise(r => setTimeout(r, 0));  // change 处理改为 async（续期后再重载）
   const devSrcEn = w.document.getElementById('devFrame').getAttribute('src') || '';
+  ok(devSrcEn.includes('ticket=testticket') || decodeURIComponent(devSrcEn).includes('ticket=testticket'),
+    '语言切换重载右侧 iframe 时仍带有效票据');
   ok(devSrcEn.includes('cdmp_lang=en'), '切英文：右侧 DevTools URL 带 cdmp_lang=en');
   ok(langSel.value === 'en', '下拉值同步为英文');
   ok(w.stageSrc === stageBefore, '切语言时左侧抓屏画面 src 不变（不中断）');
   ok(e.opened.length === 0, '切语言不新开窗口');
   langSel.value = 'ja';
   langSel.dispatchEvent(new w.Event('change', { bubbles: true }));
+  await new Promise(r => setTimeout(r, 0));
   ok((w.document.getElementById('devFrame').getAttribute('src') || '').includes('cdmp_lang=ja'),
     '再切日文：右侧 DevTools URL 带 cdmp_lang=ja');
   // 后端注入：cdmp_lang 覆盖 navigator.language（幂等，所有 inspector.html 注入）
@@ -172,9 +187,22 @@ function makeEnv(opts) {
     novnc_url_proxy: 'http://156.233.226.94:8001/remote/rhost/6080', host: 'rhost', browser_mode: 'full',
   } });
   await new Promise(r => setTimeout(r, 500));
-  ok(rem.calls.some(c => c.clean.includes('/api/devtools/9223/tabs') && !c.clean.includes('/remote/')), '标签 API 按端口路由（本机即可）');
+  ok(rem.calls.some(c => c.clean === '/remote/rhost/api/devtools/9223/tabs'), '远端标签 API 走 /remote/<host> 前缀（M-07）');
+  ok(!rem.calls.some(c => c.clean.startsWith('/api/devtools/')), '远端环境不再直连本机标签 API');
   ok(rem.calls.some(c => c.clean.startsWith('/remote/rhost/api/instance/')), '远端 instance 级 API 走 /remote 前缀');
   ok((rem.w.document.getElementById('devFrame').getAttribute('src') || '').includes('/remote/rhost/9223/devtools/inspector.html'), '远端 DevTools URL 带前缀');
+  ok(e.calls.some(c => c.clean.startsWith('/api/devtools/') && !c.clean.includes('/remote/')), '本机标签 API 不加 /remote 前缀');
+
+  // 8b. 远端跨源：URL 只带 key、manager 换票失败时保留 key 回退（不破坏远端 DevTools）
+  const rk = makeEnv({ remoteKeyOnly: true, inst: {
+    sid: 'sid-full-001', status: 'running', debug_port: 9223, novnc_port: 6080,
+    novnc_url_proxy: 'http://156.233.226.94:8001/remote/rhost/6080', host: 'rhost', browser_mode: 'full',
+  } });
+  await new Promise(r => setTimeout(r, 500));
+  const rkSrc = rk.w.document.getElementById('devFrame').getAttribute('src') || '';
+  ok(rk.calls.some(c => c.clean.endsWith('/api/ticket')), '远端场景仍尝试换票');
+  ok(decodeURIComponent(rkSrc).includes('?key=remotekey'), '换票失败后远端 DevTools ws 回退 key');
+  ok(rk.w.stageSrc && rk.w.stageSrc.includes('key=remotekey'), '换票失败后远端画面 URL 回退 key');
 
   // 9. 无 jsdom 报错
   ok(e.errors.length === 0, '页面脚本无运行时错误：' + e.errors.join('; '));

@@ -33,7 +33,7 @@ RUN apt update \
       libxdamage1 libxext6 libxfixes3 libxi6 libxkbcommon0 \
       libxrandr2 libxrender1 libxss1 libxtst6 \
       socat fonts-wqy-microhei \
- && curl -fsSL \
+ && curl --retry 3 --retry-delay 5 -fsSL \
       "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-headless-shell-linux64.zip" \
       -o /tmp/shell.zip \
  && unzip -q /tmp/shell.zip -d /opt \

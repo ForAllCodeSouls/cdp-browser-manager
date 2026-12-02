@@ -410,6 +410,36 @@
             recEvents.push({ t: "key", key: e.key });
             $("recCount").textContent = recEvents.length + " 个事件";
         }
+        // 由录制到的 ev.key 推导 CDP Input.dispatchKeyEvent 参数（keyDown 用）。
+        // 老录制数据只记了 e.key、没有修饰键：按键按单键回放，组合键暂不支持精确
+        // 还原（见 README）；能推导 code / windowsVirtualKeyCode 的常见键推导之，
+        // 推导不出的省略这两个字段，交给 DevTools/CDP 按 key/text 兜底。
+        function keyDispatchParams(ev, down) {
+            const key = String(ev.key || "");
+            const params = { type: down ? "keyDown" : "keyUp", key: key };
+            const special = {
+                "Enter": ["Enter", 13], "Backspace": ["Backspace", 8], "Tab": ["Tab", 9],
+                "Escape": ["Escape", 27], " ": ["Space", 32],
+                "ArrowUp": ["ArrowUp", 38], "ArrowDown": ["ArrowDown", 40],
+                "ArrowLeft": ["ArrowLeft", 37], "ArrowRight": ["ArrowRight", 39],
+                "Delete": ["Delete", 46], "Home": ["Home", 36], "End": ["End", 35],
+                "PageUp": ["PageUp", 33], "PageDown": ["PageDown", 34],
+            }[key];
+            if (special) {
+                params.code = special[0];
+                params.windowsVirtualKeyCode = special[1];
+            } else if (/^[a-zA-Z]$/.test(key)) {
+                const up = key.toUpperCase();
+                params.code = "Key" + up;
+                params.windowsVirtualKeyCode = up.charCodeAt(0);
+            } else if (/^[0-9]$/.test(key)) {
+                params.code = "Digit" + key;
+                params.windowsVirtualKeyCode = key.charCodeAt(0);
+            }
+            // 可打印字符由 keyDown 的 text 触发实际输入；keyUp 不带 text，避免重复输入。
+            if (down && key.length === 1 && key >= " ") params.text = key;
+            return params;
+        }
         function saveRecording() {
             const name = $("recName").value.trim() || ("录制 " + new Date().toLocaleString());
             if (!recEvents.length) { toast("还没有录到事件"); return; }
@@ -431,6 +461,8 @@
             }).catch(e => toast("加载录制失败: " + e.message, "error"));
         }
         function replayRecording(id) {
+            // 屏幕锁期间禁止回放：与画面输入拦截同一语义，防止误触发自动化操作。
+            if (screenLocked) { toast("屏幕锁定期间禁止回放，请先解锁"); return; }
             api("/api/recordings").then(d => {
                 const r = (d.recordings || []).find(x => x.id === id);
                 if (!r || !selectedSid) { toast("请先选中一个实例"); return; }
@@ -452,6 +484,15 @@
                                             ") && document.elementFromPoint(" + Math.round(ev.x) + "," + Math.round(ev.y) + ").click()" } })
                                 });
                             });
+                        }
+                        // 按键：keyDown → keyUp 两条 Input.dispatchKeyEvent 按序下发，
+                        // 不再静默丢弃（此前回放只处理 click，按键被空 Promise 吞掉）。
+                        if (ev.t === "key") {
+                            const send = (params) => api("/api/instance/" + encodeURIComponent(selectedSid) + "/cmd", {
+                                method: "POST", headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({ target_id: tid, method: "Input.dispatchKeyEvent", params: params })
+                            });
+                            return send(keyDispatchParams(ev, true)).then(() => send(keyDispatchParams(ev, false)));
                         }
                         return Promise.resolve();
                     }).then(() => new Promise(res => setTimeout(res, 150)));

@@ -83,6 +83,17 @@ function makeDom() {
     w.close();
   }
 
+  // 1b. 本机有有效票据时 openDev 透传 ticket 而非长期 key（M-04 生产端）
+  {
+    const w = makeDom();
+    w.eval('uiTicket = { v: "tk-dev", exp: Date.now() + 30000, ttl: 60 };');
+    await w.openDev();
+    await tick();
+    ok(openUrls[0].includes("ticket=tk-dev"), "本机有票据时透传 ticket=");
+    ok(!openUrls[0].includes("key=testkey"), "本机有票据时 URL 不带长期 key");
+    w.close();
+  }
+
   // 2. 原生 DevTools URL 走同源代理、page 级 CDP、带 API_KEY、ws 不带协议前缀
   {
     const w = makeDom();
@@ -161,6 +172,62 @@ function makeDom() {
     ok(d.body.textContent.includes("ログ"), "ja 即时生效");
     eq(w.localStorage.getItem("cdpLang"), "ja", "语言持久化");
     eq(w.__reloadHits, 0, "语言切换零刷新");
+    w.close();
+  }
+
+  // 7. 录制回放：click+key 混合事件，按键按序下发 keyDown→keyUp 两条 CDP 命令
+  {
+    const w = makeDom();
+    w.eval(`
+      window.__cmdCalls = [];
+      api = async (url, opts) => {
+        if (url === "/api/recordings") {
+          return { recordings: [{ id: "rec1", events: [
+            { t: "click", x: 10, y: 20 },
+            { t: "key", key: "Enter" },
+            { t: "key", key: "a" },
+          ] }] };
+        }
+        if (url.endsWith("/cmd")) { window.__cmdCalls.push(JSON.parse((opts || {}).body || "{}")); return { ok: true }; }
+        if (url.includes("/activate")) return { ok: true };
+        return {};
+      };
+    `);
+    await w.replayRecording("rec1");
+    await new Promise(r => setTimeout(r, 700));  // 3 个事件 × 150ms 间隔
+    const cmds = w.eval("window.__cmdCalls");
+    const keys = cmds.filter(c => c.method === "Input.dispatchKeyEvent");
+    eq(cmds.filter(c => c.method === "Runtime.evaluate").length, 1, "点击仍走 Runtime.evaluate");
+    eq(keys.length, 4, "两个按键各下发 keyDown+keyUp 两条命令");
+    ok(keys[0].params.type === "keyDown" && keys[1].params.type === "keyUp" && keys[0].params.key === "Enter",
+      "Enter 先 keyDown 后 keyUp");
+    eq(keys[0].params.windowsVirtualKeyCode, 13, "Enter 推导 windowsVirtualKeyCode=13");
+    eq(keys[0].params.code, "Enter", "Enter 推导 code");
+    ok(keys[0].params.text === undefined, "非打印键 keyDown 不带 text");
+    ok(keys[2].params.code === "KeyA" && keys[2].params.windowsVirtualKeyCode === 65 && keys[2].params.text === "a",
+      "可打印字符 a 推导 code/vk 并带 text");
+    ok(keys[3].params.type === "keyUp" && keys[3].params.text === undefined, "keyUp 不带 text（避免重复输入）");
+    eq(cmds.map(c => c.method).join(","),
+      "Runtime.evaluate,Input.dispatchKeyEvent,Input.dispatchKeyEvent,Input.dispatchKeyEvent,Input.dispatchKeyEvent",
+      "按录制顺序回放：click → Enter(keyDown,up) → a(keyDown,up)");
+    ok(cmds.every(c => c.target_id === "tid123"), "命令都指向当前标签");
+    w.close();
+  }
+
+  // 7b. 屏幕锁定期间禁止回放（与画面输入拦截同一语义）
+  {
+    const w = makeDom();
+    w.eval(`
+      window.__cmdCalls = [];
+      api = async (url, opts) => {
+        if (url.endsWith("/cmd")) { window.__cmdCalls.push(JSON.parse((opts || {}).body || "{}")); return { ok: true }; }
+        return { recordings: [{ id: "rec1", events: [{ t: "key", key: "a" }, { t: "click", x: 1, y: 2 }] }] };
+      };
+      screenLocked = true;
+    `);
+    await w.replayRecording("rec1");
+    await new Promise(r => setTimeout(r, 100));
+    eq(w.eval("window.__cmdCalls.length"), 0, "屏幕锁定期间回放不下发任何命令");
     w.close();
   }
 

@@ -108,19 +108,28 @@ class DtPersistTests(unittest.TestCase):
             self.core.DT_PERSIST_ENABLED = True
         self.assertFalse(self.core._dt_persist_path().exists())
 
-    # ---- 6. 节流：间隔内只落一次 ----
+    # ---- 6. 节流：间隔内只置脏，多次 put 合并为一次落盘 ----
     def test_06_throttle(self):
         self.core.DT_PERSIST_INTERVAL = 60  # 60 秒内只落一次
         try:
             calls = []
             with mock.patch.object(self.core, "_dt_persist_flush_now",
-                                   side_effect=lambda: calls.append(1)):
+                                   side_effect=lambda: (calls.append(1) or True)):
                 self.core._dt_event_put((9301, "T-TH"), "{}")
                 self.core._dt_event_put((9301, "T-TH"), "{}")
                 self.core._dt_event_put((9301, "T-TH"), "{}")
+                # B-15：put 热路径只置脏标记，不再同步落盘（磁盘 IO 移出事件泵线程）。
+                self.assertEqual(calls, [], "put 热路径不得直接落盘")
+                self.assertTrue(self.core._dt_persist_dirty[0])
+                # 把上次落盘时刻拨回 120 秒前，确保「到间隔」判定稳定成立。
+                self.core._dt_persist_last[0] = self.core._time.monotonic() - 120
+                self.assertTrue(self.core._dt_persist_flush_if_due())
+                self.assertEqual(len(calls), 1, "60 秒间隔内三次 put 只应合并为一次落盘")
+                # 刚落盘后脏标记已清、间隔未到，不应再次落盘。
+                self.assertFalse(self.core._dt_persist_flush_if_due())
+                self.assertEqual(len(calls), 1)
         finally:
             self.core.DT_PERSIST_INTERVAL = 0
-        self.assertEqual(len(calls), 1, "60 秒间隔内三次 put 只应触发一次落盘")
 
     # ---- 7. clear 后不再恢复已清目标 ----
     def test_07_clear_persisted(self):

@@ -9,6 +9,7 @@ main.UI_HOSTS_FILE、main.LINK_TOKENS 等打桩因此仍然生效。
 
 import sys
 import json
+import hashlib
 import re
 import secrets
 import time
@@ -139,10 +140,12 @@ async def api_hosts_delete(host_id: str, request: Request):
 
 
 async def api_link_tokens(request: Request):
-    """列出本机接入令牌（被控端）。已生成令牌的掩码摘要不回传完整值。"""
-    if _m().API_KEY and not _m().key_ok(
-        request.headers.get("x-api-key") or request.query_params.get("key", "")
-    ):
+    """列出本机接入令牌（被控端）。
+
+    只接受长期凭据：短期票据若也能列/建/吊销令牌，就构成
+    「60 秒票据 -> 永久接入令牌」的提权链。
+    """
+    if not _m().long_lived_key_ok(_m().request_credential(request)):
         raise HTTPException(status_code=401, detail="API 密钥无效或缺失")
     with _m()._STORE_LOCK:
         tokens = [
@@ -154,9 +157,7 @@ async def api_link_tokens(request: Request):
 
 async def api_link_token_create(request: Request):
     """生成本机接入令牌：给其他主机的面板粘贴连接串（本机地址|令牌）用。"""
-    if _m().API_KEY and not _m().key_ok(
-        request.headers.get("x-api-key") or request.query_params.get("key", "")
-    ):
+    if not _m().long_lived_key_ok(_m().request_credential(request)):
         raise HTTPException(status_code=401, detail="API 密钥无效或缺失")
     token = secrets.token_hex(24)
     with _m()._STORE_LOCK:
@@ -173,9 +174,7 @@ async def api_link_token_create(request: Request):
 
 async def api_link_token_revoke(request: Request, token: str = ""):
     """吊销接入令牌：token 为空时吊销全部。吊销后旧连接串立即失效。"""
-    if _m().API_KEY and not _m().key_ok(
-        request.headers.get("x-api-key") or request.query_params.get("key", "")
-    ):
+    if not _m().long_lived_key_ok(_m().request_credential(request)):
         raise HTTPException(status_code=401, detail="API 密钥无效或缺失")
     with _m()._STORE_LOCK:
         if token:
@@ -185,7 +184,9 @@ async def api_link_token_revoke(request: Request, token: str = ""):
         else:
             _m().LINK_TOKENS.clear()
         _m().save_link_tokens()
-    _m().log.info("吊销接入令牌%s（剩余 %d 个）", "全部" if not token else " " + token[:10] + "…", len(_m().LINK_TOKENS))
+    # 不把可关联的令牌前缀写进日志，改记短哈希，便于排障又无法还原/串联令牌。
+    digest = hashlib.sha256(str(token).encode("utf-8")).hexdigest()[:8]
+    _m().log.info("吊销接入令牌%s（剩余 %d 个）", "全部" if not token else " #" + digest, len(_m().LINK_TOKENS))
     return {"ok": True}
 
 def register(app):

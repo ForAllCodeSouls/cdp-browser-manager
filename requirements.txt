@@ -1,10 +1,15 @@
 # 约束主版本，避免上游破坏性更新导致升级后管理器起不来。
 fastapi>=0.110,<1
-uvicorn>=0.27,<1
+# uvicorn 0.35+ 才有 websockets SansIO 实现；配合 Dockerfile.manager 显式
+# `--ws websockets-sansio`，避免旧 uvicorn 与 websockets 15 的 legacy API 移除窗口
+# 导致 /ws/cast、/ws/state、DevTools 代理整体失效。
+uvicorn>=0.35,<1
 # uvicorn 裸装不带 WebSocket 协议实现，/ws/cast 抓屏通道会 404
 # （日志：No supported WebSocket library detected）。
-websockets>=12,<16
-jinja2>=3.1,<4
+# websockets-sansio 实现依赖 websockets>=13 的新 asyncio API，下限必须 >=13。
+websockets>=13,<16
+# jinja2 3.1.4 修复 CVE-2024-22195 / CVE-2024-34064（xmlattr 属性注入 XSS）。
+jinja2>=3.1.4,<4
 docker>=7.0,<8
 starlette>=0.36,<1
 websocket-client>=1.7,<2

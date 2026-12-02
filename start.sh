@@ -24,6 +24,14 @@ fi
 # 启动自检：直接打到 stdout，让 manager 的实例日志/全局日志能看到。
 # 之前 chrome 报错被重定向进文件，崩溃时只剩 exit 127 无从排查。
 echo "=== browser start: mode=$BROWSER_MODE bin=$CHROME_BIN ==="
+# headless-new 依赖完整 Chrome；headless 镜像只装了 chrome-headless-shell，
+# 若不在此处明确报错，manager 只能看到 exit 127 并无限重启。
+if [ "$BROWSER_MODE" = "headless-new" ] && [ ! -e "$CHROME_BIN" ]; then
+    echo "FATAL: 当前镜像未安装完整 chrome（$CHROME_BIN 不存在），headless-new 需使用 full 镜像。" >&2
+    echo "       请把该实例改用 BROWSER_IMAGE_FULL 对应镜像，或将 BROWSER_MODE 改为 headless。" >&2
+    ls -l /usr/bin/chrome* >&2 2>&1 || true
+    exit 127
+fi
 if [ ! -x "$CHROME_BIN" ]; then
     echo "FATAL: 浏览器二进制不存在或不可执行: $CHROME_BIN" >&2
     ls -l "$CHROME_BIN" >&2 2>&1 || true

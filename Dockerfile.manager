@@ -21,4 +21,6 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
     CMD python3 -c "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2).status == 200 else 1)"
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+# 显式指定 WS 实现：websockets>=13 下 legacy API 已移除，必须用 SansIO 实现
+# （requirements.txt 已把 uvicorn 下限提到 0.35，0.35 起才内置 websockets-sansio）。
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--ws", "websockets-sansio"]

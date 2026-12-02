@@ -9,6 +9,7 @@ import re
 import json
 import gzip
 import hashlib
+import atexit
 import posixpath
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -170,22 +171,54 @@ refresh();
 </script>"""
 
 
-# DevTools 界面语言热切换：DevTools 的 locale 只在 frontend 启动时确定一次
-# （devtools-frontend 源码 DevToolsLocale 注释：determined once during startup and
-# guaranteed to never change），默认取自 navigator.language。原生 Settings 里切
-# 语言必须 Reload DevTools 就是这个原因。我们在 inspector.html 主文档最前面注入
-# 这段脚本，按 URL 里的 cdmp_lang 覆盖 navigator.language / languages，于是下次
-# （重新）加载 DevTools 前端时就直接用目标语言，无需进 DevTools 设置里点 Reload。
-# 同屏页切换语言时只重载右侧 DevTools iframe，左侧抓屏/顶栏/主页面全不动。
+# DevTools 界面语言热切换。
+#
+# 语言是怎么定的（依据本地 DevTools 前端 bundle 与 devtools-frontend 源码）：
+#   entrypoints/main/main.js:
+#     settingLanguage = Settings.instance().resolve(MainSettings.languageSettingDescriptor).get()
+#     DevToolsLocale.instance({create:true, data:{navigatorLanguage:navigator.language, settingLanguage, ...}})
+#   core/i18n/i18n.js:
+#     settingLanguage === 'browserLanguage' ? locale = navigatorLanguage || 'en-US'
+#                                           : locale = settingLanguage
+#     （browserLanguage 分支另有 zh-CN -> zh-Hans、zh-TW -> zh-Hant 的硬映射）
+#   ui/settings/settings.js:
+#     languageSettingDescriptor = {name:'language', type:'enum', defaultValue:'en-US', storageType:'Synced'}
+#   core/host/host.js:
+#     getPreference(n, cb){ cb(window.localStorage[n]) } / setPreference(n, v){ window.localStorage[n] = v }
+#
+# 结论：**设置值优先**，navigator.language 只有在设置值等于 'browserLanguage' 时才生效；
+# 而设置默认值就是 'en-US'，且前端持久化键名就是 localStorage['language']（storagePrefix
+# 仅在以 devtools://devtools-remote|custom|bundled 加载时非空，经 manager 的 http 代理为空）。
+# 所以此前只覆盖 navigator.language 的写法对默认状态无效——顶栏选中文、DevTools 仍英文，
+# 浏览器还会弹「Switch DevTools to Chinese」提示条。现在两处一起写：navigator.* 供
+# browserLanguage 分支与浏览器层提示条用，localStorage['language'] 供前端真正决策用。
+# 注：本前端不读 lang= query（只读 can_dock/debugFrontend/firstLaunch 等），故无需对齐 lang=。
+#
+# locale 只在 frontend 启动时确定一次（DevToolsLocale 注释：determined once during startup
+# and guaranteed to never change），所以切换语言仍必须重载 DevTools 前端；同屏页只重载右侧
+# iframe，左侧抓屏/顶栏/主页面全不动。脚本必须在 devtools_app JS 之前落盘 localStorage，
+# 顺带让 Settings 的首次迁移（syncedStorage 无 'language' 时写入 'browserLanguage'）不再
+# 覆盖我们的值。整段幂等（同样入参重复执行结果一致）、全程 try/catch、无 cdmp_lang 直接返回
+# 零副作用。
+#
+# 序列化格式（frontend-fixer 实地取证，.workbuddy/output/audit/devtools-fix/）：
+# SettingsStorage 落盘的值是 **JSON 序列化后的字符串**——DevTools 自写的默认值实测为
+# `"browserLanguage"`（带双引号），读取时走 JSON.parse。裸写 zh-Hans 会在 parse 失败后
+# 被迁移覆盖回 `"browserLanguage"`，界面仍是英文；必须写 JSON.stringify(dtv)，
+# 即 `"zh-Hans"`（含引号）。实测改用 JSON 写法后首次加载 UI 即中文，且不再被覆盖。
 DEVTOOLS_LANG_SNIPPET = r"""<script id="__cdmpLang">/*__cdmpLang*/
 (function(){
 try{
-var lang=new URLSearchParams(location.search).get('cdmp_lang');
+var q=new URLSearchParams(location.search);
+var lang=q.get('cdmp_lang');
 if(!lang)return;
-var map={zh:'zh-CN',en:'en-US',ja:'ja',ko:'ko-KR',ru:'ru',de:'de-DE',fr:'fr-FR',es:'es-ES'};
-var lv=map[lang]||lang;
-Object.defineProperty(navigator,'language',{get:function(){return lv},configurable:true});
-Object.defineProperty(navigator,'languages',{get:function(){return [lv]},configurable:true});
+var navMap={zh:'zh-CN',en:'en-US',ja:'ja',ko:'ko-KR',ru:'ru',de:'de-DE',fr:'fr-FR',es:'es-ES'};
+var dtMap={zh:'zh-Hans',en:'en-US',ja:'ja',ko:'ko',ru:'ru',de:'de',fr:'fr',es:'es'};
+var nav=navMap[lang]||lang;
+var dtv=dtMap[lang]||lang;
+try{Object.defineProperty(navigator,'language',{get:function(){return nav},configurable:true});}catch(e1){}
+try{Object.defineProperty(navigator,'languages',{get:function(){return [nav]},configurable:true});}catch(e2){}
+try{window.localStorage.setItem('language',JSON.stringify(dtv));}catch(e3){}
 }catch(e){}
 })();
 </script>"""
@@ -310,7 +343,7 @@ def _dt_event_replay(key: tuple) -> list:
 def _dt_event_clear(key: tuple) -> None:
     with _dt_event_lock:
         _dt_event_cache.pop(key, None)
-    _dt_persist_mark_dirty()  # 清了就落盘，避免重启后恢复已停实例的陈旧缓存
+    _dt_persist_mark_dirty()  # 清了就置脏，由后台线程落盘，避免重启后恢复陈旧缓存
 
 
 def _dt_event_is_replayable(raw: str) -> bool:
@@ -383,6 +416,10 @@ DT_PERSIST_ENABLED = os.environ.get("DT_PERSIST", "1") != "0"
 DT_PERSIST_INTERVAL = float(os.environ.get("DT_PERSIST_INTERVAL", "10"))  # 秒
 DT_PERSIST_MAX_TARGETS = int(os.environ.get("DT_PERSIST_MAX_TARGETS", "24"))
 DT_PERSIST_MAX_BODY_BYTES = int(os.environ.get("DT_PERSIST_MAX_BODY_BYTES", str(512 * 1024)))
+# dt_cache.json 总字节预算（B-15）：默认 32MB；超预算时从最旧 target 开始先丢
+# body、再丢事件，防止高频抓包把缓存文件撑到数百 MB 拖垮磁盘。
+DT_CACHE_DISK_MAX = int(os.environ.get("DT_CACHE_DISK_MAX", str(32 * 1024 * 1024)))
+DT_FLUSH_POLL_SEC = float(os.environ.get("DT_FLUSH_POLL_SEC", "0.5"))
 _DT_PERSIST_PATH = None  # 惰性解析 DATA_DIR（见 _dt_persist_path）
 _dt_persist_lock = threading.Lock()
 _dt_persist_dirty = [False]
@@ -414,40 +451,95 @@ def _dt_persist_parse_key(text: str):
 
 
 def _dt_persist_mark_dirty() -> None:
-    """put 后调用：置脏 + 到间隔就落一次盘（快照在锁外序列化）。"""
+    """put 后调用：只置脏标记（B-15）。
+
+    旧实现每 10 秒在事件泵线程里同步 json.dumps 全量快照，高流量时磁盘 IO
+    直接卡住事件转发。现在热路径只置位，落盘由后台 flush 线程按间隔执行。
+    """
     if not DT_PERSIST_ENABLED:
         return
     with _dt_persist_lock:
         _dt_persist_dirty[0] = True
-        due = _time.monotonic() - _dt_persist_last[0] >= DT_PERSIST_INTERVAL
-        if not due:
-            return
+
+
+def _dt_persist_flush_if_due() -> bool:
+    """脏且到间隔才落一次盘（快照在锁外序列化）。供后台线程与测试直接调用。"""
+    with _dt_persist_lock:
+        if not _dt_persist_dirty[0]:
+            return False
+        if _time.monotonic() - _dt_persist_last[0] < DT_PERSIST_INTERVAL:
+            return False
         _dt_persist_dirty[0] = False
         _dt_persist_last[0] = _time.monotonic()
-    _dt_persist_flush_now()
+    return _dt_persist_flush_now()
+
+
+def _dt_persist_flush_loop() -> None:
+    """后台 flush 线程：轮询脏标记，到间隔就落盘，绝不占用事件泵线程。"""
+    while True:
+        _time.sleep(DT_FLUSH_POLL_SEC)
+        try:
+            _dt_persist_flush_if_due()
+        except Exception as e:
+            log.warning("DevTools 缓存后台落盘异常: %s", e)
 
 
 def _dt_persist_flush_now() -> bool:
-    """把当前缓存快照原子写入 dt_cache.json。返回是否写入成功。"""
+    """把当前缓存快照原子写入 dt_cache.json。返回是否写入成功。
+
+    受 DT_CACHE_DISK_MAX 字节预算约束：从最新的 target 往旧逐个塞入（先事件、
+    后 body），超出预算的 target 直接丢弃——最旧的数据最先被丢，
+    文件大小有硬上限。
+    """
     try:
+        if not (_sys.modules.get("app.main") or _sys.modules.get("main")):
+            # 单独 import 本模块（单测 / 工具脚本）时没有 DATA_DIR，落盘无从谈起：
+            # 静默跳过，避免后台线程/atexit 刷一条伪失败日志。
+            return False
         with _dt_event_lock:
             events = {k: list(v) for k, v in _dt_event_cache.items()}
         with _dt_body_lock:
             bodies = {k: dict(v) for k, v in _dt_body_cache.items()}
-        payload = {"v": 1, "ts": _time.time(), "events": {}, "bodies": {}}
         ev_items = list(events.items())[-DT_PERSIST_MAX_TARGETS:]
         bd_items = list(bodies.items())[-DT_PERSIST_MAX_TARGETS:]
-        for k, frames in ev_items:
-            payload["events"][_dt_persist_key(k)] = frames
-        for k, m in bd_items:
+
+        def _cost(obj) -> int:
+            try:
+                return len(json.dumps(obj, ensure_ascii=False))
+            except Exception:
+                return DT_CACHE_DISK_MAX + 1  # 序列化失败的内容视为超预算
+
+        def _clean_bodies(m):
             clean = {}
-            for rid, obj in m.items():
+            for rid, obj in (m or {}).items():
                 try:
                     if len(json.dumps(obj, ensure_ascii=False)) <= DT_PERSIST_MAX_BODY_BYTES:
                         clean[rid] = obj
                 except Exception:
                     continue
-            payload["bodies"][_dt_persist_key(k)] = clean
+            return clean
+
+        ev_map = dict(ev_items)
+        bd_map = {k: _clean_bodies(v) for k, v in bd_items}
+        seen = set(ev_map)
+        keys = list(ev_map) + [k for k in bd_map if k not in seen]
+        keys.reverse()  # 新 -> 旧：预算不足时最旧的先被丢
+        used = 256  # 外层结构 / 时间戳等元数据的粗估开销
+        ev_out, bd_out = {}, {}
+        for k in keys:
+            frames = ev_map.get(k)
+            if frames is not None:
+                cost = _cost(frames)
+                if used + cost <= DT_CACHE_DISK_MAX:
+                    ev_out[_dt_persist_key(k)] = frames
+                    used += cost
+            clean = bd_map.get(k)
+            if clean is not None:
+                cost = _cost(clean)
+                if used + cost <= DT_CACHE_DISK_MAX:
+                    bd_out[_dt_persist_key(k)] = clean
+                    used += cost
+        payload = {"v": 1, "ts": _time.time(), "events": ev_out, "bodies": bd_out}
         path = _dt_persist_path()
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -456,6 +548,13 @@ def _dt_persist_flush_now() -> bool:
     except Exception as e:
         log.warning("DevTools 缓存落盘失败: %s", e)
         return False
+
+
+# 模块级启动（与 main 的后台循环一致）：测试以 Thread.start 打桩方式导入时
+# 线程不会真正运行，直接调用 _dt_persist_flush_if_due / _dt_persist_flush_now 即可。
+threading.Thread(target=_dt_persist_flush_loop, daemon=True, name="dt-persist-flush").start()
+# daemon 线程不保证跑完最后一轮，进程退出前强制落盘一次（幂等）。
+atexit.register(_dt_persist_flush_now)
 
 
 def _dt_persist_restore() -> int:
@@ -711,8 +810,8 @@ def _dt_prewarm(port: int, cid: str, ip: str) -> None:
 
 # 进程启动：从上次落盘的 dt_cache.json 恢复事件 / body 缓存（重启后重连
 # DevTools 列表不再为空）；进程退出（含 SIGTERM 后的正常清理路径）强制落盘。
-_dt_persist_restore()
-
-import atexit as _atexit
-
-_atexit.register(_dt_persist_flush_now)
+# 单独 import 本模块（没有 main，如单测 / 工具脚本）时拿不到 DATA_DIR，
+# 恢复与落盘都静默跳过，避免在 atexit 时刷一行伪失败日志。
+if _sys.modules.get("app.main") or _sys.modules.get("main"):
+    _dt_persist_restore()
+    atexit.register(_dt_persist_flush_now)

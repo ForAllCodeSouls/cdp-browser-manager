@@ -421,6 +421,11 @@
                 autoSwitchTab: $("setAutoSwitchTab").checked,
                 // 画质由详情栏的全局快捷切换维护，saveSettings 不要覆盖它。
                 quality: settings.quality,
+                // 抓屏方式（Cast/Snap）与 Snap 间隔同样由详情栏维护，设置弹窗里
+                // 没有这两个控件；重建对象时必须原样保留，否则保存设置会静默
+                // 把用户选的 Snap/省档退回 Cast/标准（castWsUrl 读取这两个字段）。
+                captureMode: settings.captureMode,
+                snapRate: settings.snapRate,
             };
             // 锁定期间改了设置，就把它当作新的「锁定前状态」，解锁后按它恢复。
             if (screenLocked) autoSwitchBeforeLock = settings.autoSwitchTab;

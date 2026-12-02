@@ -114,7 +114,9 @@
 <script>
 /* 同屏开发者工具页：套皮壳，内部仍是 CDP 原生 DevTools（inspector.html?ws=）。
    本页不改 DevTools 本体，只负责：画面 + DevTools 并排、标签栏联动、dock/折叠/拖拽。
-   鉴权与远端路径沿用 /cast 页的做法（同源 localStorage + URL key + /remote 前缀）。 */
+   鉴权：本机用短期票据（URL ticket 或 POST /api/ticket 现换），iframe src / ws 参数 /
+   fetch URL 只拼 ticket；远端 manager 不认本机票据，换票失败时回退 key（与旧版一致）。
+   远端路径沿用 /remote/<host> 前缀。 */
 (function () {
     "use strict";
     const QS = new URLSearchParams(location.search);
@@ -123,6 +125,7 @@
     const KEY_STORAGE = "cdpManagerApiKey";
     const LANG_STORAGE = "cdpLang";
     let apiKey = QS.get("key") || "";
+    let urlTicket = QS.get("ticket") || "";
     // DevTools 界面语言：跟随主应用 cdpLang；切语言只重载右侧 DevTools iframe，
     // 左侧抓屏画面、顶部标签栏、主页面全都不动，也不新开窗口。
     let uiLang = "zh";
@@ -132,6 +135,60 @@
     } catch (e) {}
     try { if (!apiKey) apiKey = localStorage.getItem(KEY_STORAGE) || ""; } catch (e) {}
     if (QS.get("key")) { try { localStorage.setItem(KEY_STORAGE, apiKey); } catch (e) {} }
+
+    /* 短期票据：与 cast.html / 02-core.js 同策略。URL 里的 ticket 由本机 manager
+       签发（06-boot.js 只在本机场景传 ticket，远端传 key），签发时刻未知，先按
+       TTL 上限给一个窗口，进页后立刻 POST /api/ticket 换一张新鲜的。换不到票据
+       时 keyQuery 回退 key——远端跨源 manager 不认本机票据，DevTools 不受影响。 */
+    const TICKET_SKEW_MS = 5000;
+    let uiTicket = { v: urlTicket, exp: urlTicket ? Date.now() + 60000 : 0, ttl: 60 };
+    let uiTicketTimer = null;
+    let uiTicketPending = null;
+    function ticketValid() { return !!(uiTicket.v && Date.now() < uiTicket.exp); }
+    function scheduleTicketRenewal() {
+        if (uiTicketTimer) clearTimeout(uiTicketTimer);
+        if (!apiKey) return;
+        // TTL 过半续期，保证任意时刻重载 iframe 都有有效票据可拼；失败时稍后再试。
+        const wait = ticketValid()
+            ? Math.max(5000, Math.floor((uiTicket.exp - Date.now()) / 2))
+            : 30000;
+        uiTicketTimer = setTimeout(refreshTicket, wait);
+    }
+    async function refreshTicket() {
+        if (!apiKey) return;                 // 无 key 可换票：沿用 URL 票据或免鉴权
+        if (uiTicketPending) return uiTicketPending;  // in-flight 守卫，避免旧票覆盖新票
+        uiTicketPending = (async function () {
+            try {
+                const res = await fetch("/api/ticket", {
+                    method: "POST", headers: authHeaders()
+                });
+                if (res.ok) {
+                    const r = await res.json();
+                    if (r && r.ticket) {
+                        uiTicket.v = r.ticket;
+                        uiTicket.ttl = Math.max(10, parseInt(r.ttl, 10) || 60);
+                        uiTicket.exp = Date.now() + uiTicket.ttl * 1000;
+                    }
+                }
+            } catch (e) { /* 远端 / 无票据接口：回退 key，不中断 DevTools */ }
+            finally {
+                uiTicketPending = null;
+                scheduleTicketRenewal();
+            }
+        })();
+        return uiTicketPending;
+    }
+    // 切标签 / 切语言 / 断线重连都会重载 iframe：重载前确认票据还有效，
+    // 落在 TTL 末段就先续期，避免新 iframe 拿到过期票据直接鉴权失败。
+    async function ensureTicket() {
+        if (!apiKey) return;
+        if (!ticketValid() || (uiTicket.exp - Date.now()) <= TICKET_SKEW_MS) {
+            await refreshTicket();
+        }
+    }
+    window.addEventListener("beforeunload", function () {
+        if (uiTicketTimer) clearTimeout(uiTicketTimer);
+    });
 
     const $ = (id) => document.getElementById(id);
     let inst = null;
@@ -145,15 +202,24 @@
     }
     function authHeaders() { return apiKey ? { "X-API-Key": apiKey } : {}; }
     function keyQuery(url) {
-        if (!apiKey) return url;
-        return url + (url.includes("?") ? "&" : "?") + "key=" + encodeURIComponent(apiKey);
+        const useTicket = ticketValid();
+        if (!useTicket && !apiKey) return url;
+        // 有效票据优先拼 ticket=；换不到票据（含远端跨源）时回退 key=，行为与旧版一致。
+        const k = useTicket ? "ticket" : "key";
+        const v = useTicket ? uiTicket.v : apiKey;
+        return url + (url.includes("?") ? "&" : "?") + k + "=" + encodeURIComponent(v);
     }
     function scopeUrl(url) {
-        const m = String(url).match(/^\/(?:api\/)?instance\/([^/?]+)/);
+        // 实例级 API 与按端口的 DevTools 标签 API 都挂在实例所在主机上：
+        // 远端实例必须走本机 /remote/<host> 前缀由 manager 代理（与 devUrl 的
+        // /remote/<host>/<port>/devtools/... 一致），本机实例不加前缀。
+        // /api/list 是本机聚合清单，不在此列。
+        const s = String(url);
+        const m = s.match(/^\/(?:api\/)?instance\/([^/?]+)/) || s.match(/^\/api\/devtools\//);
         if (!m || !inst) return url;
         const host = inst.host;
         return host && host !== "local"
-            ? "/remote/" + encodeURIComponent(host) + url : url;
+            ? "/remote/" + encodeURIComponent(host) + s : s;
     }
     async function api(url, options = {}, timeoutMs = 15000) {
         const ctrl = new AbortController();
@@ -186,9 +252,8 @@
        抓屏正好与右侧 DevTools 调试的页面一一对应，也不会出现 VNC 连接栏。 */
     function stageUrl(targetTid) {
         if (!inst) return "";
-        return location.origin + "/cast?sid=" + encodeURIComponent(SID) +
-            "&tid=" + encodeURIComponent(targetTid) +
-            (apiKey ? "&key=" + encodeURIComponent(apiKey) : "");
+        return location.origin + keyQuery("/cast?sid=" + encodeURIComponent(SID) +
+            "&tid=" + encodeURIComponent(targetTid));
     }
 
     /* 原生 DevTools URL：与面板 devToolsTarget() 完全一致，只给 host:port/path，
@@ -199,9 +264,8 @@
         if (!port) return "";
         const prefix = (inst.host && inst.host !== "local")
             ? "/remote/" + encodeURIComponent(inst.host) : "";
-        const wsPath = location.host + prefix + "/" + port +
-            "/devtools/page/" + targetTid +
-            (apiKey ? "?key=" + encodeURIComponent(apiKey) : "");
+        const wsPath = keyQuery(location.host + prefix + "/" + port +
+            "/devtools/page/" + targetTid);
         // cdmp_bare=1：告诉后端不要往这个 iframe 里注入标签栏（顶部由本页统一提供），
         // 让 iframe 内是纯净原生 DevTools，外观与按 F12 一致。
         return location.origin + prefix + "/" + port +
@@ -229,6 +293,7 @@
     async function switchTo(targetTid) {
         if (!inst || !targetTid) return;
         const token = ++devToken;
+        await ensureTicket();   // 切标签重载两侧 iframe 前先确认票据有效
         await activateAndWait(targetTid);
         if (token !== devToken) return;   // 期间又切到别的标签，放弃这次旧结果
         tid = targetTid;
@@ -348,11 +413,12 @@
     // DevTools 的 locale 在前端启动时定死，换语言必须重载前端；这里把重载
     // 限制在右侧 iframe，左侧画面/标签栏/主页面完全不动，用户无感。
     $("langSelect").value = uiLang;
-    $("langSelect").addEventListener("change", function () {
+    $("langSelect").addEventListener("change", async function () {
         const next = this.value;
         if (next === uiLang) return;
         uiLang = next;
         try { localStorage.setItem(LANG_STORAGE, uiLang); } catch (e) {}
+        await ensureTicket();   // 只重载右侧 iframe，也要用未过期票据
         const dUrl = devUrl(tid);
         if (dUrl) $("devFrame").setAttribute("src", dUrl);
     });
@@ -377,12 +443,16 @@
         const d = e.data;
         if (!d || (d.__cdmpWs !== "open" && d.__cdmpWs !== "close")) return;
         if (e.source !== $("devFrame").contentWindow) return;
+        // S6：只接受同源包装层的状态上报；iframe 被导航/注入后不再采信伪造消息。
+        // DevTools 前端走 manager 同源代理（含 /remote 前缀），origin 必与 location.origin 一致。
+        if (e.origin !== location.origin) return;
         devWsState = d.__cdmpWs === "open" ? "open" : "closed";
     });
-    document.addEventListener("visibilitychange", function () {
+    document.addEventListener("visibilitychange", async function () {
         if (document.visibilityState !== "visible") return;
         // 回前台：若右侧已断线则自动重载 iframe（重连）。刚加载时 connecting 不算断。
         if (devWsState === "closed" && tid) {
+            await ensureTicket();   // 断线重连重载前先续期
             const dUrl = devUrl(tid);
             if (dUrl) $("devFrame").setAttribute("src", dUrl);
         }
@@ -404,6 +474,9 @@
 
     async function init() {
         if (!SID) { setState("缺少实例参数", "err"); return; }
+        // URL 票据的签发时刻未知：进页先用 localStorage/URL 的 key 换一张新鲜的，
+        // 之后所有 fetch / iframe / ws URL 都拼 ticket，不再泄漏长期 key。
+        await refreshTicket();
         try {
             const list = await api("/api/list");
             const all = list.instances || {};

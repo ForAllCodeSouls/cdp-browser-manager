@@ -42,7 +42,7 @@ RUN apt update \
       libxdamage1 libxext6 libxfixes3 libxi6 libxkbcommon0 \
       libxrandr2 libxrender1 libxss1 libxtst6 \
       xvfb x11vnc novnc websockify socat fonts-wqy-microhei \
- && curl -fsSL \
+ && curl --retry 3 --retry-delay 5 -fsSL \
       "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-linux64.zip" \
       -o /tmp/chrome.zip \
  && unzip -q /tmp/chrome.zip -d /opt \

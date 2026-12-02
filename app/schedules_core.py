@@ -5,15 +5,24 @@
 后台线程 `schedule_loop` 仍从 main 命名空间取（重导出可见）。
 """
 
+import os
 import sys
 import json
 import threading
 import time
+import urllib.request
+import uuid
+from urllib.parse import quote
 from fastapi import Request
 
 
 def _m():
     return sys.modules.get("app.main") or sys.modules["main"]
+
+
+# 定时任务 stop 动作自调用 manager 的地址。默认沿用历史行为（容器内 127.0.0.1:8000），
+# 非默认端口或 socket 挂载部署可用 SCHEDULE_SELF_BASE_URL 覆盖。
+SELF_BASE_URL = os.environ.get("SCHEDULE_SELF_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 
 
 # ---- 定时任务：轻量调度器，持久化到 schedules.json ----
@@ -26,16 +35,17 @@ def schedule_run(job: dict) -> None:
     action = job.get("action")
     try:
         if action == "stop":
-            req = urllib.request.Request(
-                "http://127.0.0.1:8000/instance/" + quote(job.get("sid", ""), safe="") + "/stop",
-                method="POST",
-            )
+            url = SELF_BASE_URL + "/instance/" + quote(job.get("sid", ""), safe="") + "/stop"
+            req = urllib.request.Request(url, method="POST")
             if _m().API_KEY:
                 req.add_header("X-API-Key", _m().API_KEY)
             urllib.request.urlopen(req, timeout=10).read()
         elif action == "eval":
             targets = job.get("targets") or []
             for t in targets[:50]:
+                # 存量数据里可能混有非 dict 元素，跳过而非让整个 tick 抛错。
+                if not isinstance(t, dict):
+                    continue
                 _m().cdp_command(t.get("sid", ""), t.get("tid", ""), "Runtime.evaluate",
                             {"expression": job.get("expression", ""), "returnByValue": True})
         _m().audit("schedule.run", detail=job.get("name", ""))
@@ -44,7 +54,7 @@ def schedule_run(job: dict) -> None:
 
 
 def schedule_tick() -> None:
-    now = _m().time._m().time()
+    now = time.time()
     with SCHEDULE_LOCK:
         jobs = _m().store_load("schedules", [])
     for job in jobs:
@@ -89,7 +99,7 @@ async def api_schedules_save(request: Request):
         "sid": str(body.get("sid") or ""),
         "targets": body.get("targets") or [],
         "expression": str(body.get("expression") or "")[:10000],
-        "next_run": _m().time._m().time() + max(60, int(body.get("interval_sec") or 3600)),
+        "next_run": time.time() + max(60, int(body.get("interval_sec") or 3600)),
         "last_run": 0,
     }
     idx = next((i for i, x in enumerate(items) if x.get("id") == item["id"]), -1)

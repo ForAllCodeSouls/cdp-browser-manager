@@ -73,7 +73,13 @@ logging.getLogger().addHandler(_buffer_handler)
 API_KEY = os.environ.get("API_KEY", "").strip()
 
 
-def key_ok(supplied: str) -> bool:
+def long_lived_key_ok(supplied: str) -> bool:
+    """只接受长期凭据（API_KEY 或面板接入令牌），**不接受短期票据**。
+
+    /api/ticket（换票）和 /api/link/token*（令牌管理）必须走这里：
+    否则一张 60 秒票据就能换出永久接入令牌，把泄漏窗口放大到永久。
+    未设置 API_KEY 的部署仍与 key_ok 一样全部放行，行为零变化。
+    """
     if not API_KEY:
         return True
     supplied = str(supplied or "")
@@ -87,6 +93,13 @@ def key_ok(supplied: str) -> bool:
     for tok in tokens:
         if hmac.compare_digest(supplied, tok):
             return True
+    return False
+
+
+def key_ok(supplied: str) -> bool:
+    """通用鉴权：长期凭据或 TTL 内票据。WS 与页面入口继续用它。"""
+    if long_lived_key_ok(supplied):
+        return True
     return ticket_ok(supplied)
 
 
@@ -139,6 +152,18 @@ def query_key_ok(query_params) -> bool:
     """
     supplied = query_params.get("ticket", "") or query_params.get("key", "")
     return key_ok(supplied)
+
+
+def request_credential(request) -> str:
+    """取 HTTP 请求携带的凭据：X-API-Key 头优先，其次 ticket=/key= 查询参数。
+
+    取值顺序与 ApiKeyGuardMiddleware 一致；这里只负责"取"，是否接受票据由
+    调用方决定：普通页面/WS 用 key_ok，换票与令牌管理用 long_lived_key_ok。
+    """
+    supplied = request.headers.get("x-api-key", "")
+    if not supplied:
+        supplied = request.query_params.get("ticket", "") or request.query_params.get("key", "")
+    return supplied
 
 
 # ---------- 多主机聚合（后端代理，浏览器只连本机） ----------
@@ -377,6 +402,30 @@ def ws_is_idle_timeout(exc: BaseException) -> bool:
     return type(exc).__name__ in ("WebSocketTimeoutException", "TimeoutException")
 
 
+def ws_pump_start(pump, name: str = "ws-pump") -> "threading.Thread":
+    """启动 WS 帧泵线程并保留引用（B-21）：只有保留引用，收尾时才能 join。"""
+    t = threading.Thread(target=pump, daemon=True, name=name)
+    t.start()
+    return t
+
+
+async def ws_pump_cleanup(stop, pump_thread, upstream=None):
+    """WS 连接收尾（B-21）：先置停止信号并关闭上游，再限时等帧泵退出。
+
+    顺序很关键：上游 close() 会让阻塞在 recv() 里的泵线程立即返回，而不是
+    干等下一个读超时；join 放线程池执行并限时 1 秒，绝不卡事件循环——
+    超时仍未退出就放弃（daemon 线程随进程退出兜底）。
+    """
+    stop.set()
+    if upstream is not None:
+        try:
+            upstream.close()
+        except Exception:
+            pass
+    if pump_thread is not None and pump_thread.is_alive():
+        await run_in_threadpool(pump_thread.join, 1.0)
+
+
 def auth_exempt(path: str, method: str) -> bool:
     """免鉴权路径：面板首页、健康检查、主机列表（仅 GET），以及 noVNC 静态资源。
 
@@ -447,8 +496,14 @@ app.add_middleware(ApiKeyGuardMiddleware)
 
 
 @app.post("/api/ticket")
-async def api_ticket_create():
-    """用密钥换一张短期票据（鉴权由 ApiKeyGuardMiddleware 把关）。"""
+async def api_ticket_create(request: Request):
+    """用长期凭据换一张短期票据；票据本身不能再换票（防无限续期提权）。
+
+    ApiKeyGuardMiddleware 会先做通用鉴权，这里对「换票」单独收紧：
+    必须持有 API_KEY 或 LINK_TOKENS 中的长期凭据。
+    """
+    if not long_lived_key_ok(request_credential(request)):
+        raise HTTPException(status_code=401, detail="API 密钥无效或缺失（票据不能换票据）")
     return {"ticket": ticket_create(), "ttl": UI_TICKET_TTL}
 
 
@@ -493,10 +548,13 @@ class AuditWriteMiddleware:
             await self.app(scope, receive, send_wrapper)
         finally:
             # 审计绝不影响主操作；即使请求处理抛异常也留痕。
+            # IO 走 audit_async（线程池），2000 行 JSON 的读写不卡事件循环。
             try:
                 if not AUDIT_DONE.get():
-                    audit(f"http.{scope['method'].lower()}", host=host,
-                          detail=f"{scope['method']} {path} -> {status['code'] or 'ERR'}")
+                    await audit_async(
+                        f"http.{scope['method'].lower()}", host=host,
+                        detail=f"{scope['method']} {path} -> {status['code'] or 'ERR'}",
+                    )
             except Exception as e:
                 log.warning("审计中间件写入失败: %s", e)
 
@@ -2177,6 +2235,12 @@ except ImportError:
 _register_hosts_core(app)
 
 
+# 远端聚合并发上限（B-14）：串行时 N 台主机 = N×30s，最慢一台拖垮整个列表。
+# 可用环境变量覆盖；Semaphore 限流避免 fan-out 放大远端压力。
+REMOTE_FETCH_CONCURRENCY = max(1, int(os.environ.get("REMOTE_FETCH_CONCURRENCY", "4")))
+remote_fetch_semaphore = asyncio.Semaphore(REMOTE_FETCH_CONCURRENCY)
+
+
 async def build_list_payload(request: Request) -> dict:
     """本机 + 所有远端主机的实例聚合，管理列表与分享观看页共用。"""
     await run_in_threadpool(sync_instances)
@@ -2190,17 +2254,32 @@ async def build_list_payload(request: Request) -> dict:
         view["host_name"] = "本机"
         instances[sid] = view
 
+    async def fetch_host(host: dict):
+        """单台远端拉取：独立超时由 remote_request 自带；失败返回错误不抛出。"""
+        async with remote_fetch_semaphore:
+            try:
+                _, raw, _ = await run_in_threadpool(remote_request, host, "/api/list")
+                return host, raw, None
+            except Exception as e:
+                return host, None, e
+
+    results = await asyncio.gather(*(fetch_host(h) for h in REMOTE_HOSTS))
     host_errors = []
-    for host in REMOTE_HOSTS:
+    for host, raw, err in results:
+        if err is not None:
+            log.warning("远端主机 %s 拉取实例失败: %s", host["id"], err)
+            host_errors.append({
+                "host": host["id"], "name": host["name"], "error": str(err)[:200]
+            })
+            continue
         try:
-            _, raw, _ = await run_in_threadpool(remote_request, host, "/api/list")
             payload = json.loads(raw.decode("utf-8", "replace"))
             for sid, view in (payload.get("instances") or {}).items():
                 # key 必须等于 view.sid：前端按 sid 索引实例并决定请求前缀。
                 # sid 是 uuid4，跨主机碰撞可忽略；真碰撞时以后端为准覆盖。
                 instances[sid] = remote_view(host, view, request)
         except Exception as e:
-            log.warning("远端主机 %s 拉取实例失败: %s", host["id"], e)
+            log.warning("远端主机 %s 解析实例失败: %s", host["id"], e)
             host_errors.append({
                 "host": host["id"], "name": host["name"], "error": str(e)[:200]
             })
@@ -2407,6 +2486,24 @@ async def api_ui_prefs_get(request: Request, rev: int = 0):
     return payload
 
 
+def _prefs_commit_sync(clean: dict, incoming_rev: int) -> dict:
+    """rev 决策 + 内存修改 + 落盘的单临界区同步函数（B-13）。
+
+    决策与写盘必须在同一临界区内原样保留旧语义（旧写入被拒、rev 单调递增、
+    落盘失败报 500），只是整体挪进池线程，磁盘 IO 不再卡事件循环。
+    返回 {"accepted": bool, "saved": bool, "payload": dict}。
+    """
+    with _STORE_LOCK:
+        current = int(UI_PREFS_STATE["rev"])
+        if incoming_rev < current:
+            # 旧写入被拒，返回当前状态让调用方收敛时钟。
+            return {"accepted": False, "saved": True, "payload": ui_prefs_payload()}
+        UI_PREFS_STATE["prefs"] = clean
+        UI_PREFS_STATE["rev"] = max(current, incoming_rev) + 1
+        saved = save_ui_prefs()
+        return {"accepted": True, "saved": saved, "payload": ui_prefs_payload()}
+
+
 @app.post("/api/prefs")
 async def api_ui_prefs_set(request: Request):
     """更新面板偏好（整份 LWW）。
@@ -2439,19 +2536,13 @@ async def api_ui_prefs_set(request: Request):
         incoming_rev = int(body.get("rev") or 0)
     except Exception:
         incoming_rev = 0
-    with _STORE_LOCK:
-        current = int(UI_PREFS_STATE["rev"])
-        if incoming_rev < current:
-            # 旧写入被拒，返回当前状态让调用方收敛时钟。
-            return ui_prefs_payload()
-        UI_PREFS_STATE["prefs"] = clean
-        UI_PREFS_STATE["rev"] = max(current, incoming_rev) + 1
-        saved = save_ui_prefs()
-        payload = ui_prefs_payload()
-    if not saved:
+    result = await run_in_threadpool(_prefs_commit_sync, clean, incoming_rev)
+    if not result["accepted"]:
+        return result["payload"]
+    if not result["saved"]:
         raise HTTPException(status_code=500, detail="面板偏好保存失败（数据目录不可写）")
     await broadcast_state_event()
-    return payload
+    return result["payload"]
 
 
 @app.get("/api/monitor/sids")
@@ -2462,6 +2553,47 @@ async def api_monitor_sids_get(request: Request, rev: int = 0):
         # 增量查询：无变化只回标记，避免多主机 N×M 轮询反复传整份清单。
         return {"unchanged": True, "rev": payload["rev"]}
     return payload
+
+
+def _monitor_sids_commit_sync(op: str, sid: str, incoming_rev: int, sids) -> dict:
+    """rev 决策 + 内存合并 + 落盘的单临界区同步函数（B-13）。
+
+    与旧实现逐行等价：全局时钟与 sid 级时钟的拒绝规则不变，只是整体挪进
+    池线程执行，磁盘 IO 不再卡事件循环。
+    返回 {"accepted": bool, "saved": bool, "payload": dict}。
+    """
+    with _STORE_LOCK:
+        current = int(MONITOR_SIDS_STATE["rev"])
+        if incoming_rev < current:
+            # 全局时钟更旧：整清单写入直接拒绝。细粒度操作还要看 sid 级时钟，
+            # 因为另一台主机的全局时钟可能更高，但没操作过这个 sid。
+            if op not in ("add", "remove"):
+                return {"accepted": False, "saved": True, "payload": monitor_sids_payload()}
+        ops = MONITOR_SIDS_STATE.setdefault("ops", {})
+        new_rev = max(current, incoming_rev) + 1
+        if op == "add" or op == "remove":
+            sid_rev = int(ops.get(sid) or 0)
+            # sid 级时钟更旧说明是迟到的操作，忽略，避免取消勾选被旧勾选复活。
+            if incoming_rev < sid_rev:
+                return {"accepted": False, "saved": True, "payload": monitor_sids_payload()}
+            ops[sid] = new_rev
+            cur = list(MONITOR_SIDS_STATE["sids"])
+            if op == "add" and sid not in cur:
+                cur.append(sid)
+            elif op == "remove" and sid in cur:
+                cur.remove(sid)
+            MONITOR_SIDS_STATE["sids"] = cur
+        else:
+            # 整清单写入（首启种子/兼容旧客户端）：作为权威快照覆盖。
+            MONITOR_SIDS_STATE["sids"] = sids
+            for old_sid in list(ops.keys()):
+                if old_sid not in sids:
+                    ops[old_sid] = new_rev
+            for new_sid in sids:
+                ops.setdefault(new_sid, new_rev)
+        MONITOR_SIDS_STATE["rev"] = new_rev
+        saved = save_monitor_sids()
+        return {"accepted": True, "saved": saved, "payload": monitor_sids_payload()}
 
 
 @app.post("/api/monitor/sids")
@@ -2493,43 +2625,14 @@ async def api_monitor_sids_set(request: Request):
         if not isinstance(sids, list):
             raise HTTPException(status_code=400, detail="sids 必须是数组")
         sids = [str(x) for x in sids if x][:1000]
-    with _STORE_LOCK:
-        current = int(MONITOR_SIDS_STATE["rev"])
-        if incoming_rev < current:
-            # 全局时钟更旧：整清单写入直接拒绝。细粒度操作还要看 sid 级时钟，
-            # 因为另一台主机的全局时钟可能更高，但没操作过这个 sid。
-            if op not in ("add", "remove"):
-                return monitor_sids_payload()
-        ops = MONITOR_SIDS_STATE.setdefault("ops", {})
-        new_rev = max(current, incoming_rev) + 1
-        if op == "add" or op == "remove":
-            sid_rev = int(ops.get(sid) or 0)
-            # sid 级时钟更旧说明是迟到的操作，忽略，避免取消勾选被旧勾选复活。
-            if incoming_rev < sid_rev:
-                return monitor_sids_payload()
-            ops[sid] = new_rev
-            cur = list(MONITOR_SIDS_STATE["sids"])
-            if op == "add" and sid not in cur:
-                cur.append(sid)
-            elif op == "remove" and sid in cur:
-                cur.remove(sid)
-            MONITOR_SIDS_STATE["sids"] = cur
-        else:
-            # 整清单写入（首启种子/兼容旧客户端）：作为权威快照覆盖。
-            MONITOR_SIDS_STATE["sids"] = sids
-            for old_sid in list(ops.keys()):
-                if old_sid not in sids:
-                    ops[old_sid] = new_rev
-            for new_sid in sids:
-                ops.setdefault(new_sid, new_rev)
-        MONITOR_SIDS_STATE["rev"] = new_rev
-        saved = save_monitor_sids()
-        payload = monitor_sids_payload()
-    if not saved:
+    result = await run_in_threadpool(_monitor_sids_commit_sync, op, sid, incoming_rev, sids)
+    if not result["accepted"]:
+        # 真正写入后才广播；被 rev 拒绝的迟到写入直接返回当前状态，不惊动其它面板。
+        return result["payload"]
+    if not result["saved"]:
         raise HTTPException(status_code=500, detail="监控勾选保存失败（数据目录不可写）")
-    # 真正写入后才广播；被 rev 拒绝的迟到写入直接返回当前状态，不惊动其它面板。
     await broadcast_state_event()
-    return payload
+    return result["payload"]
 
 
 @app.get("/api/share/view")
@@ -2715,19 +2818,25 @@ async def api_global_logs(tail: int = 200):
     return await run_in_threadpool(manager_container_logs, tail)
 
 
+def _instance_diag_sync(container_id: str) -> dict:
+    """诊断全量同步收集（B-13）：manager_network() 与容器查询都是 Docker/网络 IO，
+    必须整体放进池线程执行，不得散落在事件循环里。"""
+    result = container_diag_files(container_id)
+    # 附带网络归属：CDP 超时最常见的原因就是 manager 与浏览器不同网。
+    result["manager_network"] = manager_network()
+    c = client.containers.get(container_id)
+    result["container_networks"] = list(
+        (c.attrs.get("NetworkSettings", {}).get("Networks") or {}).keys()
+    )
+    return result
+
+
 @app.get("/api/instance/{sid}/diag")
 async def api_instance_diag(sid: str):
     """读取实例容器内的重定向日志与动态库缺失检查，用于定位启动崩溃根因。"""
     item = get_instance(sid)
     try:
-        result = await run_in_threadpool(container_diag_files, item["container_id"])
-        # 附带网络归属：CDP 超时最常见的原因就是 manager 与浏览器不同网。
-        result["manager_network"] = manager_network()
-        c = client.containers.get(item["container_id"])
-        result["container_networks"] = list(
-            (c.attrs.get("NetworkSettings", {}).get("Networks") or {}).keys()
-        )
-        return result
+        return await run_in_threadpool(_instance_diag_sync, item["container_id"])
     except docker.errors.NotFound:
         raise HTTPException(status_code=404, detail="容器已不存在")
     except Exception as e:
@@ -3156,6 +3265,7 @@ async def ws_cast(websocket: WebSocket, sid: str, tid: str):
         snap_interval = CAST_KEEPALIVE_SEC
     await websocket.accept()
     upstream = None
+    pump_thread = None
     stop = threading.Event()
     send_lock = threading.Lock()
     loop = asyncio.get_running_loop()
@@ -3345,7 +3455,7 @@ async def ws_cast(websocket: WebSocket, sid: str, tid: str):
                     except Exception:
                         break
 
-        threading.Thread(target=pump, daemon=True).start()
+        pump_thread = ws_pump_start(pump, "cast-pump")
 
         # 前端 -> CDP：输入事件 / viewport / 停止
         while True:
@@ -3393,17 +3503,14 @@ async def ws_cast(websocket: WebSocket, sid: str, tid: str):
         except Exception:
             pass
     finally:
-        stop.set()
         if upstream is not None:
             if capture_mode == "cast":
                 try:
                     upstream_send({"id": 999, "method": "Page.stopScreencast", "params": {}})
                 except Exception:
                     pass
-            try:
-                upstream.close()
-            except Exception:
-                pass
+        # 先 stop + close 上游（让泵的 recv 立即返回），再限时 join 泵线程。
+        await ws_pump_cleanup(stop, pump_thread, upstream)
         try:
             await websocket.close()
         except Exception:
@@ -3489,7 +3596,8 @@ async def remote_http_proxy(host_id: str, rest: str, request: Request):
     if raw and rest.endswith("/devtools/inspector.html"):
         text = raw.decode("utf-8", "replace")
         injected = relax_devtools_csp(text)
-        # 语言覆盖（同本地实例）：按 cdmp_lang 覆盖 navigator.language。
+        # 语言覆盖（同本地实例）：按 cdmp_lang 写 navigator.language 与
+        # localStorage['language']（DevTools 以设置值为准，详见 devtools_core 注释）。
         injected = inject_devtools_lang(injected)
         # 标头页长值横向滚动（同本地实例）。
         injected = inject_devtools_headers_scroll(injected)
@@ -3560,6 +3668,7 @@ async def remote_ws_proxy(websocket: WebSocket, host_id: str, rest: str):
     subprotocol = requested[0] if requested else None
     await websocket.accept(subprotocol=subprotocol)
     upstream = None
+    pump_thread = None
     stop = threading.Event()
     loop = asyncio.get_running_loop()
 
@@ -3589,7 +3698,7 @@ async def remote_ws_proxy(websocket: WebSocket, host_id: str, rest: str):
             upstream_opts["subprotocols"] = [subprotocol]
         upstream = ws_client.create_connection(url, **upstream_opts)
         upstream.settimeout(1)
-        threading.Thread(target=pump, daemon=True).start()
+        pump_thread = ws_pump_start(pump, "remote-ws-pump")
         while True:
             try:
                 msg = await websocket.receive()
@@ -3617,12 +3726,7 @@ async def remote_ws_proxy(websocket: WebSocket, host_id: str, rest: str):
         except Exception:
             pass
     finally:
-        stop.set()
-        if upstream is not None:
-            try:
-                upstream.close()
-            except Exception:
-                pass
+        await ws_pump_cleanup(stop, pump_thread, upstream)
         try:
             await websocket.close()
         except Exception:
@@ -3820,6 +3924,7 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
     replay_snapshot = _dt_event_replay(event_key) if event_key is not None else []
     replayed = [False]  # 本次连接是否已补发缓存，避免重复
     heartbeat_task = None
+    pump_thread = None
     # getResponseBody 命令 id → requestId。pump 收到对应响应时缓存 body；
     # 重连后前端再取同一 requestId 时由代理直接回填，绕过已释放的上游 body。
     body_key = _dt_event_key(port, tid) if (DT_BODY_CACHE_ENABLED and tid) else None
@@ -3907,7 +4012,7 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
         # 上游已在 accept 前建好；这里只调整读超时并启动转发。
         # 1 秒短超时便于及时响应停止信号，超时由 pump 放行，不当作断连。
         upstream.settimeout(1)
-        threading.Thread(target=pump, daemon=True).start()
+        pump_thread = ws_pump_start(pump, "devtools-pump")
         if DT_WS_HEARTBEAT_ENABLED:
             heartbeat_task = asyncio.create_task(heartbeat())
         while True:
@@ -3975,11 +4080,7 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
         stop.set()
         if heartbeat_task is not None:
             heartbeat_task.cancel()
-        if upstream is not None:
-            try:
-                upstream.close()
-            except Exception:
-                pass
+        await ws_pump_cleanup(stop, pump_thread, upstream)
         try:
             await websocket.close()
         except Exception:
@@ -4055,6 +4156,7 @@ async def novnc_ws_proxy(websocket: WebSocket, port: int):
         return
 
     upstream = None
+    pump_thread = None
     stop = threading.Event()
     loop = asyncio.get_running_loop()
 
@@ -4088,7 +4190,7 @@ async def novnc_ws_proxy(websocket: WebSocket, port: int):
             f"ws://{ip}:6080/websockify", **upstream_opts
         )
         upstream.settimeout(1)
-        threading.Thread(target=pump, daemon=True).start()
+        pump_thread = ws_pump_start(pump, "novnc-pump")
         while not stop.is_set():
             try:
                 msg = await websocket.receive()
@@ -4115,12 +4217,7 @@ async def novnc_ws_proxy(websocket: WebSocket, port: int):
             except Exception:
                 break
     finally:
-        stop.set()
-        if upstream is not None:
-            try:
-                upstream.close()
-            except Exception:
-                pass
+        await ws_pump_cleanup(stop, pump_thread, upstream)
         try:
             await websocket.close()
         except Exception:
@@ -4282,6 +4379,7 @@ async def ws_inspect(websocket: WebSocket, sid: str, tid: str):
     await websocket.accept()
 
     upstream = None
+    pump_thread = None
     stop = threading.Event()
     send_lock = threading.Lock()
     loop = asyncio.get_running_loop()
@@ -4350,8 +4448,7 @@ async def ws_inspect(websocket: WebSocket, sid: str, tid: str):
                         loop,
                     )
 
-        t = threading.Thread(target=pump, daemon=True)
-        t.start()
+        pump_thread = ws_pump_start(pump, "inspect-pump")
 
         # 前端 → CDP：转发命令（如 Network.getResponseBody 取响应体）。
         while True:
@@ -4384,12 +4481,7 @@ async def ws_inspect(websocket: WebSocket, sid: str, tid: str):
         except Exception:
             pass
     finally:
-        stop.set()
-        if upstream is not None:
-            try:
-                upstream.close()
-            except Exception:
-                pass
+        await ws_pump_cleanup(stop, pump_thread, upstream)
 
 
 # ---- 批量执行 CDP 命令：对多个实例/标签下发同一 Runtime.evaluate ----
@@ -4418,11 +4510,10 @@ async def api_batch_exec(request: Request):
 
 
 # ---- 资源监控：逐实例容器 CPU/内存/网络 ----
-@app.get("/api/metrics")
-async def api_metrics():
+def _collect_local_metrics(items: list) -> dict:
+    """逐实例拉取容器 CPU/内存指标（B-13：Docker API 调用必须在池线程执行，
+    stats() 单实例可耗数百毫秒，放事件循环里会拖慢所有并发请求）。"""
     out = []
-    with LOCK:
-        items = list(INSTANCES.values())
     for item in items:
         try:
             c = client.containers.get(item["container_id"])
@@ -4450,6 +4541,13 @@ async def api_metrics():
         except Exception:
             continue
     return {"metrics": out}
+
+
+@app.get("/api/metrics")
+async def api_metrics():
+    with LOCK:
+        items = list(INSTANCES.values())
+    return await run_in_threadpool(_collect_local_metrics, items)
 
 
 # 定时任务调度器已拆到 app/schedules_core.py；路由由 register 注册，

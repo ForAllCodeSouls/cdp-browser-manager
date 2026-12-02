@@ -1308,8 +1308,11 @@
                 load();
                 loadVncRefresh();
                 loadRemoteProfiles();
-                refreshTicket(); // 提前换好短期票据，WS / iframe / 弹窗 URL 不再带长期密钥
-                connectStateWs(); // 状态实时广播；5 秒 pull 仅作断线兜底
+                // 先换好短期票据再连 /ws/state：首连 URL 就带 ticket 而非长期密钥
+                // （此前两者并列未 await，WS 首连必带 key，是确定性泄漏窗口）。
+                // refreshTicket 内部已兜错（api 5 秒超时 + catch），失败也会 resolve，
+                // connectStateWs 的 keyQuery 回退保证票据失败时仍可用 key 连上。
+                refreshTicket().then(connectStateWs); // 状态实时广播；5 秒 pull 仅作断线兜底
                 // 监控勾选跨主机同步：首轮拉取所有主机，取 rev 最大者为准。
                 // 若所有主机都还没有记录（rev=0 且空清单）而本机 localStorage 有
                 // 历史勾选，则把本地清单作为种子 push 上去，避免被空清单冲掉。

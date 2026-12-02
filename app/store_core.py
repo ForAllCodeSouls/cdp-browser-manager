@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from typing import Dict
 
 from fastapi import Request
+from starlette.concurrency import run_in_threadpool
 
 
 def _m():
@@ -63,21 +64,44 @@ def store_save(kind: str, data) -> bool:
 AUDIT_DONE = ContextVar("audit_done", default=False)
 
 
-def audit(action: str, sid: str = "", host: str = "local", detail: str = "") -> None:
-    """记一条语义化操作审计，写失败不影响主操作。最多保留 2000 条。"""
-    AUDIT_DONE.set(True)
+def _audit_append_locked(action: str, sid: str, host: str, detail: str) -> None:
+    """审计写入主体（B-13）：load+append+save 合并进单次锁临界区。
+
+    旧实现 store_load/store_save 各自加锁，两次加锁之间其他写者可能插队；
+    合并后「读-改-写」原子完成。IO 失败只告警，绝不影响主操作。
+    """
     try:
-        rows = store_load("audit", [])
-        rows.append({
-            "ts": time.time(),
-            "action": action,
-            "sid": sid,
-            "host": host,
-            "detail": detail[:300],
-        })
-        store_save("audit", rows[-2000:])
+        with _m()._STORE_LOCK:
+            rows = _m()._load_json(STORE_FILES["audit"], [])
+            rows.append({
+                "ts": time.time(),
+                "action": action,
+                "sid": sid,
+                "host": host,
+                "detail": detail[:300],
+            })
+            _m()._save_json(STORE_FILES["audit"], rows[-2000:])
     except Exception as e:
         _m().log.warning("审计日志写入失败: %s", e)
+
+
+def audit(action: str, sid: str = "", host: str = "local", detail: str = "") -> None:
+    """记一条语义化操作审计，写失败不影响主操作。最多保留 2000 条。
+
+    同步版本：供后台线程（定时任务执行、自测等）调用；写完才返回。
+    """
+    AUDIT_DONE.set(True)
+    _audit_append_locked(action, sid, host, detail)
+
+
+async def audit_async(action: str, sid: str = "", host: str = "local", detail: str = "") -> None:
+    """异步版本（B-13）：先在当前协程置 ContextVar，再把磁盘 IO 投到线程池。
+
+    AUDIT_DONE 必须在调用方（请求）上下文里 set——写操作统一审计中间件靠
+    它去重；IO 部分移出事件循环，2000 行 JSON 的读写不再阻塞并发请求。
+    """
+    AUDIT_DONE.set(True)
+    await run_in_threadpool(_audit_append_locked, action, sid, host, detail)
 
 
 async def api_audit_get(limit: int = 200):
@@ -104,7 +128,7 @@ async def api_tags_set(sid: str, request: Request):
     }
     tags[sid] = entry
     store_save("tags", tags)
-    audit("tag.set", sid, detail=entry["label"])
+    await audit_async("tag.set", sid, detail=entry["label"])
     return {"ok": True, "entry": entry}
 
 

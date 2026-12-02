@@ -52,10 +52,12 @@ function makeEnv() {
 
 function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 // 构造来自 devFrame.contentWindow 的 message（jsdom 里 source 就是 contentWindow）
-function postFromDevFrame(env, payload) {
+// origin 默认同源；传自定义值可模拟 iframe 被导航/注入后的伪造消息。
+function postFromDevFrame(env, payload, origin) {
   const devFrame = env.w.document.getElementById('devFrame');
   env.w.dispatchEvent(new env.w.MessageEvent('message', {
     data: payload, source: devFrame.contentWindow,
+    origin: origin === undefined ? env.w.location.origin : origin,
   }));
 }
 
@@ -92,12 +94,39 @@ function postFromDevFrame(env, payload) {
   devFrame.setAttribute('src', src0 + '&marker=keep');
   env.w.dispatchEvent(new env.w.MessageEvent('message', {
     data: { __cdmpWs: 'close' }, source: env.w,  // source 不是 devFrame
+    origin: env.w.location.origin,               // origin 正确，专门验证 source 过滤
   }));
   Object.defineProperty(env.w.document, 'visibilityState', { value: 'visible', configurable: true });
   env.w.document.dispatchEvent(new env.w.Event('visibilitychange'));
   await wait(50);
   ok((devFrame.getAttribute('src') || '').includes('marker=keep'),
     '忽略非 DevTools iframe 来源的状态消息');
+
+  // 4. origin 校验：source 是 devFrame 但 origin 不同也要忽略（S6）
+  postFromDevFrame(env, { __cdmpWs: 'open' });
+  devFrame.setAttribute('src', src0 + '&marker=originkeep');
+  postFromDevFrame(env, { __cdmpWs: 'close' }, 'https://evil.example');
+  Object.defineProperty(env.w.document, 'visibilityState', { value: 'visible', configurable: true });
+  env.w.document.dispatchEvent(new env.w.Event('visibilitychange'));
+  await wait(50);
+  ok((devFrame.getAttribute('src') || '').includes('marker=originkeep'),
+    '忽略非同源 origin 的 WS 状态消息（防 iframe 被注入后伪造）');
+
+  // 5. 换票边界：重载前会先 POST /api/ticket（URL 只带 key 时也能续期）
+  const ticketCalls = [];
+  env.w.fetch = async (u, o) => {
+    const full = String(u);
+    ticketCalls.push({ url: full, method: (o && o.method) || 'GET' });
+    if (full === '/api/ticket') return { ok: true, status: 200, json: async () => ({ ticket: 'tk-re', ttl: 60 }) };
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  postFromDevFrame(env, { __cdmpWs: 'open' });
+  postFromDevFrame(env, { __cdmpWs: 'close' });
+  devFrame.setAttribute('src', src0 + '&marker=renew');
+  env.w.document.dispatchEvent(new env.w.Event('visibilitychange'));
+  await wait(50);
+  ok(ticketCalls.some(c => c.url === '/api/ticket' && c.method === 'POST'), '断线重载前先 POST /api/ticket 续期');
+  ok(!(devFrame.getAttribute('src') || '').includes('marker=renew'), '续期后完成 iframe 重载');
 
   ok(env.errors.length === 0, '页面脚本无运行时错误：' + env.errors.join('; '));
   console.log('DevTools 断线重连测试：' + pass + ' 通过, ' + fail + ' 失败');

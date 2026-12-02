@@ -144,7 +144,7 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 - **定时任务**：按间隔（最小 60 秒）定时执行 JS 或停止指定实例，记录上次运行时间，可启停
 - **操作审计日志**：语义化记录创建/停止/打标签等写操作（时间、动作、sid、主机、详情），最近 2000 条，可清空
 - **资源监控**：逐实例容器实时 CPU / 内存占用与进度条
-- **操作录制回放**：录制画面上的点击与按键序列，保存后选实例回放（点击通过 `elementFromPoint` 近似还原到页面对应位置）
+- **操作录制回放**：录制画面上的点击与按键序列，保存后选实例回放（点击通过 `elementFromPoint` 近似还原到页面对应位置）；按键经 CDP `Input.dispatchKeyEvent`（keyDown→keyUp）下发，组合键暂不支持精确回放（老录制数据未记录修饰键，按键按单键下发）
 - **每实例独立代理**：新建弹窗填 `http://` / `https://` / `socks5://` / `socks4://` 代理地址，仅对当前实例生效；需重建浏览器镜像才能加载新参数
 - **只读分享水印**：分享观看页大画面叠加时间戳水印，防止截屏转播无法追溯
 - **主题与快捷键**：顶栏工具菜单切换深色/浅色主题（存 localStorage）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
@@ -330,6 +330,8 @@ services:
 >
 > **浏览器跟随官网自动更新**：`.github/workflows/chrome-auto-update.yml` 每天检查 [Chrome for Testing 官方稳定版](https://googlechromelabs.github.io/chrome-for-testing/)，发现新版本且 linux64 的 `chrome` 与 `chrome-headless-shell` 都可下载时，自动更新两个 Dockerfile 的 `CHROME_VERSION` 并提交，从而触发 `docker-build.yml` 重建 full/headless 镜像。你只需在服务器上更新 manager 并重建实例即可用上新内核。
 >
+> **manager 依赖下限（2026-12 收紧）**：`requirements.txt` 把 `jinja2` 下限提到 **3.1.4**（修复 CVE-2024-22195 / CVE-2024-34064，xmlattr 属性注入 XSS）；`uvicorn` 下限提到 **0.35**、`websockets` 下限提到 **13**，且 manager 启动命令显式加 `--ws websockets-sansio`——uvicorn 0.35 起才有 websockets SansIO 实现（该实现要求 websockets≥13），否则旧 uvicorn 搭 websockets 15 会触发已移除的 legacy API，导致 `/ws/cast`、`/ws/state`、DevTools 代理整体失效。不经 Docker 裸跑时，请确认 `pip install -r requirements.txt` 后各包满足上述下限。
+>
 > **CI 构建竞态**：推送代码后 GHCR 上的 `latest` 要等 GitHub Actions 跑完才会切换。若在这之前更新镜像，`pull` 会成功但拉到的是**上一版**镜像。现在拉取后会复核本地/远端摘要，发现不一致会在设置里明确提示“拉到旧版本”，并记为待重试状态，定时自动更新下一轮会再试；手动更新则需等 CI 结束后再拉一次。看到该提示时删除旧实例重建即可用上新版本。
 >
 > **内置连接自测**：设置里的「运行自测」用官方 CDP WebSocket 协议在**临时创建**的有头 / 老无头 / 新无头实例上跑一组用例（HTTP 探测、WebSocket 握手、JS 同步/异步求值、导航与刷新、页面源码 `outerHTML`、DOM 节点源码 `getOuterHTML`、盒模型、资源树、控制台事件、视口与布局尺寸、性能指标、Cookie 写入/读取/列举/清理、存储配额、鼠标点击、键盘输入、文本插入、截图并校验 PNG 文件头、抓屏帧、多标签页、UA 读取、身份无 HeadlessChrome、`navigator.webdriver` 已隐藏）。
@@ -337,24 +339,35 @@ services:
 >
 > 兼容旧部署：如果仍只设置了 `BROWSER_IMAGE`，它会被当作 full 镜像使用；headless 镜像始终读 `BROWSER_IMAGE_HEADLESS`。建议尽快换成上面两个新变量。
 
-在 `docker-compose.yml` 所在目录执行。**推荐直接用一键升级脚本**（含拉取镜像、删旧容器、重建、校验）：
+在 `docker-compose.yml` 所在目录执行。**推荐直接用一键升级脚本**（含代码版本检查、镜像 digest 快照、拉取镜像、确认后清理旧容器、重建、校验）：
 
 ```bash
-bash upgrade.sh
+MANAGER_ID=你的部署ID bash upgrade.sh                    # 交互终端：列出容器后输入 y 确认
+MANAGER_ID=你的部署ID CONFIRM=1 bash upgrade.sh          # 非交互/CI：显式确认（--yes 参数等价）
+# 也可用参数形式：bash upgrade.sh 你的部署ID --yes
 ```
 
-等价的手动命令：
+> **升级前请手动 `git pull`**：`upgrade.sh` 不再自行拉取代码，也不会在运行中更新自身。脚本启动时只读比较本地 HEAD 与上游跟踪分支（`@{u}` 为上次 fetch 时的远端状态）；本地落后会提示并退出。请先审阅变更、手动 `git pull`，再运行脚本。
+>
+> **MANAGER_ID 必须显式传入**：脚本取消了原来的 `default` 回退，取不到就报错退出，避免多部署时误删别的容器。可用 `docker compose exec -T cdp-manager printenv MANAGER_ID` 查询当前值。
+>
+> **删容器前会先确认**：脚本只读列出目标容器的 ID/名称/状态；存在运行中容器时明确告警（活跃 CDP 会话会断开、临时目录实例数据会丢失，持久目录 Volume 保留）。交互终端默认需输入 `y`；非交互环境未带 `CONFIRM=1`/`--yes` 时不会删任何容器，直接退出。
+>
+> **回滚**：升级前脚本会在 `./manager-data/rollback-<时间戳>.txt` 保存当前镜像摘要与可直接复制的 `docker tag <旧digest> <仓库>:<标签>` 命令（默认保留最近 5 份，`ROLLBACK_KEEP=N` 可调整）。回滚时执行快照里的 `docker tag` 命令，再 `docker compose up -d --remove-orphans` 并重建实例。
+
+等价的手动命令（同样请先确认 `MANAGER_ID` 并核对容器列表）：
 
 ```bash
 docker compose --profile no-auto-start pull   # 拉取 manager + full/headless 三份镜像（含占位服务）
-docker ps -aq --filter label=cdp.browser.manager | xargs -r docker rm -f   # 升级时清理旧浏览器容器
+docker ps -a --filter label=cdp.browser.manager=你的部署ID   # 先只读查看将要删除的容器
+docker ps -aq --filter label=cdp.browser.manager=你的部署ID | xargs -r docker rm -f   # 确认后再清理旧浏览器容器
 docker compose up -d            # 后台启动 manager
 docker compose ps              # 查看 manager 状态
 docker compose logs -f         # 跟踪日志
 docker compose down            # 停止并移除 manager（browser 实例会保留）
 ```
 
-> **为什么升级必须删旧容器**：browser 容器一旦创建，就固定使用创建时的镜像和 `start.sh`。只更新镜像、不删容器，旧实例仍跑旧代码（典型症状：画面能开但 CDP 连不上、切换实例画面不变）。`upgrade.sh` 已包含这一步。
+> **为什么升级必须删旧容器**：browser 容器一旦创建，就固定使用创建时的镜像和 `start.sh`。只更新镜像、不删容器，旧实例仍跑旧代码（典型症状：画面能开但 CDP 连不上、切换实例画面不变）。`upgrade.sh` 已包含这一步，但会在删除前要求确认。
 
 访问面板：
 

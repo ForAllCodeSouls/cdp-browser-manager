@@ -489,7 +489,8 @@ class IntegratedDevToolsPageTests(unittest.TestCase):
 
     def test_all_modes_use_cast_not_novnc(self):
         # 有头/无头统一走 CDP 抓屏（/cast），同屏页不再接 noVNC 整窗。
-        self.assertIn('location.origin + "/cast?sid="', self.page)
+        # 票据化后 stageUrl 用 keyQuery("/cast?sid=" + ...) 包裹，断言只锁定 /cast 路径本身。
+        self.assertIn('"/cast?sid="', self.page)
         self.assertNotIn("vnc_lite.html", self.page)
         self.assertNotIn("novnc_url_proxy", self.page)
         self.assertNotIn("if (isHeadless(inst))", self.page)
