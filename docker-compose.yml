@@ -4,8 +4,16 @@ services:
     container_name: cdp-manager
     restart: unless-stopped
     ports:
+      # M-16 安全提示：manager 的 8000 端口（面板+管理 API）、实例的 CDP 9222 与
+      # noVNC 6080 都没有 API_KEY 之外的认证层。未启用 API_KEY 时这些端口完全裸奔，
+      # 且本服务挂载了 docker.sock（见下），任何能访问面板的人都可以间接取得宿主机
+      # Docker 控制权。生产环境务必至少做其一：
+      #   1) 启用下方 API_KEY；
+      #   2) 8000/9222/6080 只绑内网网卡，或放在带认证的反向代理之后。
+      # 公网直连属于明确不支持的用法（README「安全提示」章节有完整说明）。
       - "8000:8000"
     volumes:
+      # 挂载 docker.sock 等价于授予宿主机 Docker（≈root）控制权，只能在可信内网使用。
       - /var/run/docker.sock:/var/run/docker.sock
       # 面板里添加的远程主机 / 本机接入令牌的持久化目录（容器重建不丢）
       - ./manager-data:/app/data
@@ -20,7 +28,11 @@ services:
       PUBLIC_HOST: ${PUBLIC_HOST:-}
       # 可选：设置后本机所有管理 API / CDP / WS 都要带同一密钥，前端首次打开时输入一次。
       # 留空 = 完全不启用鉴权，现有单主机部署行为不变。
+      # M-16：生产环境强烈建议取消注释启用——未启用时 manager API 即可操作宿主机 Docker。
       # API_KEY: ${API_KEY:-}
+      # 可选收紧：跨主机聚合时默认放行私网 base（内网多 manager 是合法场景）；
+      # 设为 "1" 后拒绝私网/环回地址，防止内网探测（README「安全提示」有说明）。
+      # REMOTE_HOSTS_DENY_PRIVATE: "1"
       # 可选：多主机聚合。远端主机的地址与密钥只写在服务端，浏览器端看不到。
       # 面板只连本机，/remote/<id>/... 由本机 manager 代理到远端 manager。
       # REMOTE_HOSTS: '[{"id":"b","name":"主机B","base":"https://b.example.com","key":"远端API_KEY"}]'

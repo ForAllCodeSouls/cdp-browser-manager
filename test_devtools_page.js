@@ -9,6 +9,8 @@ function ok(cond, msg) { if (cond) { pass++; } else { fail++; console.log('  FAI
 const root = __dirname;
 const html = fs.readFileSync(path.join(root, 'app', 'templates', 'devtools.html'), 'utf8');
 const js = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+// M-62：模板通过 <script src> 引入共享安全原语；jsdom 不自动加载外部脚本，这里显式注入。
+const sharedJs = fs.readFileSync(path.join(root, 'app', 'static', 'js', '00-shared.js'), 'utf8');
 
 const TARGETS = [
   { id: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', title: '百度一下', url: 'https://www.baidu.com/', type: 'page' },
@@ -36,7 +38,7 @@ function makeEnv(opts) {
     o = o || {};
     const full = String(u);
     const clean = full.split('?')[0];
-    calls.push({ url: full, clean: clean, method: o.method || 'GET', headers: o.headers, body: o.body });
+    calls.push({ url: full, clean: clean, method: o.method || 'GET', headers: o.headers, body: o.body, signal: o.signal });
     let data;
     if (clean.endsWith('/api/ticket')) {
       if (opts.remoteKeyOnly) return { ok: false, status: 401, json: async () => ({ detail: 'no ticket' }) };
@@ -73,6 +75,7 @@ function makeEnv(opts) {
       configurable: true,
     });
   });
+  w.eval(sharedJs);
   w.eval(js);
   return { w, dom, calls, opened, errors };
 }
@@ -160,7 +163,9 @@ function makeEnv(opts) {
     '再切日文：右侧 DevTools URL 带 cdmp_lang=ja');
   // 后端注入：cdmp_lang 覆盖 navigator.language（幂等，所有 inspector.html 注入）
   ok(/cdmp_lang/.test(js), '前端 devUrl 传 cdmp_lang 参数');
-  ok(html.includes('LANG_STORAGE = "cdpLang"'), '语言偏好与主应用 cdpLang 同源');
+  // M-63：语言存储键收敛到共享常量，值仍是 cdpLang（老用户偏好不丢）。
+  ok(html.includes('LANG_STORAGE = CDMP_CONST.STORAGE.lang'), '语言偏好与主应用 cdpLang 同源（键名走共享常量）');
+  ok(/lang:\s*"cdpLang"/.test(sharedJs), '共享常量里 lang 的值仍是 cdpLang');
   ok(!/location\.reload|window\.location\s*=/.test(js), '切语言不整页刷新（只改 iframe src）');
 
   // 6. 新建标签
@@ -203,6 +208,22 @@ function makeEnv(opts) {
   ok(rk.calls.some(c => c.clean.endsWith('/api/ticket')), '远端场景仍尝试换票');
   ok(decodeURIComponent(rkSrc).includes('?key=remotekey'), '换票失败后远端 DevTools ws 回退 key');
   ok(rk.w.stageSrc && rk.w.stageSrc.includes('key=remotekey'), '换票失败后远端画面 URL 回退 key');
+
+  // 8c. M-53：连续切标签时旧 activate 请求被取消，最终只保留最新标签
+  const race = makeEnv();
+  await new Promise(r => setTimeout(r, 300));  // 等首屏 init 完成
+  const raceChips = race.w.document.querySelectorAll('#tabRow .chip');
+  ok(raceChips.length >= 2, '标签栏渲染出两个可切换标签');
+  raceChips[1].dispatchEvent(new race.w.MouseEvent('click', { bubbles: true }));
+  await new Promise(r => setTimeout(r, 30));   // 让第一次 activate 请求发出
+  raceChips[0].dispatchEvent(new race.w.MouseEvent('click', { bubbles: true }));
+  await new Promise(r => setTimeout(r, 450));
+  const acts = race.calls.filter(c => c.clean.endsWith('/activate'));
+  const finalSrc = race.w.document.getElementById('devFrame').getAttribute('src') || '';
+  ok(acts.length >= 2, '两次切换各发出 activate 请求');
+  ok(acts.every(c => !!c.signal), 'activate 请求均携带 AbortSignal（可被取消）');
+  ok(finalSrc.includes(TARGETS[0].id) && !finalSrc.includes(TARGETS[1].id),
+    '旧切换被取消，最终 DevTools 只指向最新标签');
 
   // 9. 无 jsdom 报错
   ok(e.errors.length === 0, '页面脚本无运行时错误：' + e.errors.join('; '));

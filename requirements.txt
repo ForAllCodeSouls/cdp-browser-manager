@@ -1,4 +1,6 @@
 # 约束主版本，避免上游破坏性更新导致升级后管理器起不来。
+# 本文件是"宽松上界"（意图约束）；实际构建与 CI 安装用的是 requirements.lock
+# （精确版本，可复现）。修改本文件的约束后，需重新生成 requirements.lock 并同步提交。
 fastapi>=0.110,<1
 # uvicorn 0.35+ 才有 websockets SansIO 实现；配合 Dockerfile.manager 显式
 # `--ws websockets-sansio`，避免旧 uvicorn 与 websockets 15 的 legacy API 移除窗口

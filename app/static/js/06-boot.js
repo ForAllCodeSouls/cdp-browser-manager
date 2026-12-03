@@ -62,7 +62,7 @@
         // 按钮与 D 键统一走这里；新页面负责 activate 标签与两侧 URL 构造。
         async function openDev() {
             const sel = instances[selectedSid];
-            if (!sel || sel.status !== "running") { toast("请先选中一个运行中的实例"); return; }
+            if (!sel || sel.status !== CDMP_CONST.STATUS_RUNNING) { toast("请先选中一个运行中的实例"); return; }
             devSid = sel.sid;
             devTid = null;
             const tid = castPreferredTid || (castState && castState.sid === sel.sid ? castState.tid : "");
@@ -118,7 +118,7 @@
                     await new Promise(r => setTimeout(r, 250));
                 } catch (e) { /* 激活失败不阻断 DevTools，headless 下可能不支持 */ }
             }
-            const prefix = (sel.host && sel.host !== "local")
+            const prefix = (sel.host && sel.host !== CDMP_CONST.HOST_LOCAL)
                 ? "/remote/" + encodeURIComponent(sel.host) : "";
             // 关键：Chrome DevTools frontend 的 ?ws= 参数只接受 "主机:端口/路径"，
             // 它会自行补 ws:// 或 wss:// 前缀。若这里传完整 ws://... URL，frontend
@@ -322,7 +322,7 @@
                 el.innerHTML = (d.rows || []).length ? d.rows.map(r =>
                     '<div class="lvl-info">[' + new Date(r.ts * 1000).toLocaleString() + '] ' +
                     esc(r.action) + (r.sid ? ' ' + esc(r.sid.slice(0, 8)) : '') +
-                    (r.host && r.host !== "local" ? ' @' + esc(r.host) : '') +
+                    (r.host && r.host !== CDMP_CONST.HOST_LOCAL ? ' @' + esc(r.host) : '') +
                     (r.detail ? ' — ' + esc(r.detail) : '') + '</div>'
                 ).join("") : '<div class="dev-empty">暂无操作记录</div>';
             }).catch(e => toast("加载审计失败: " + e.message, "error"));
@@ -393,7 +393,7 @@
                 recEvents = [];
                 $("frameHost").addEventListener("click", recOnClick, true);
                 $("frameHost").addEventListener("keydown", recOnKey, true);
-                toast("开始录制，请在画面上操作", "ok");
+                toast("开始录制，请在画面上操作；Ctrl+V/IME 组合输入无法完整录制", "ok");
             } else {
                 $("frameHost").removeEventListener("click", recOnClick, true);
                 $("frameHost").removeEventListener("keydown", recOnKey, true);
@@ -407,8 +407,24 @@
             $("recCount").textContent = recEvents.length + " 个事件";
         }
         function recOnKey(e) {
-            recEvents.push({ t: "key", key: e.key });
+            const ev = { t: "key", key: e.key };
+            // 记录修饰键，回放时才能识别 Ctrl+V 等无法精确还原的组合（R2-04）。
+            if (e.ctrlKey) ev.ctrlKey = true;
+            if (e.metaKey) ev.metaKey = true;
+            if (e.altKey) ev.altKey = true;
+            recEvents.push(ev);
             $("recCount").textContent = recEvents.length + " 个事件";
+        }
+        // 无法按原语义还原的按键：IME 组合（Process）、修饰键本身、带修饰键的组合、
+        // 以及老数据里 Ctrl+V 退化成的单按 'v'（整段录制只有这一个按键时）。
+        // 这些键宁可跳过并计数，也不能静默变成普通打字。
+        function unreplayableKey(ev, prevKey, soloV) {
+            const key = String((ev && ev.key) || "");
+            if (key === "Process" || key === "Dead" || key === "Unidentified") return true;
+            if (ev && (ev.ctrlKey || ev.metaKey || ev.altKey)) return true;
+            if (key === "Control" || key === "Meta" || key === "Alt") return true;
+            if (key === "v" && (prevKey === "Control" || soloV)) return true;
+            return false;
         }
         // 由录制到的 ev.key 推导 CDP Input.dispatchKeyEvent 参数（keyDown 用）。
         // 老录制数据只记了 e.key、没有修饰键：按键按单键回放，组合键暂不支持精确
@@ -469,6 +485,10 @@
                 let tids = []; try { tids = JSON.parse(sessionStorage.getItem("tabs_" + selectedSid) || "[]"); } catch (e) {}
                 const tid = (tids[0] || {}).id || castPreferredTid || (castState && castState.tid);
                 if (!tid) { toast("未获取到当前标签"); return; }
+                const keyEvents = (r.events || []).filter(e => e && e.t === "key");
+                const soloV = keyEvents.length === 1 && keyEvents[0].key === "v";
+                let skippedKeys = 0;
+                let prevKey = "";
                 let chain = Promise.resolve();
                 (r.events || []).forEach(ev => {
                     chain = chain.then(() => {
@@ -488,6 +508,10 @@
                         // 按键：keyDown → keyUp 两条 Input.dispatchKeyEvent 按序下发，
                         // 不再静默丢弃（此前回放只处理 click，按键被空 Promise 吞掉）。
                         if (ev.t === "key") {
+                            // R2-04：无法还原的组合键跳过并计数，不静默变成普通打字。
+                            const skip = unreplayableKey(ev, prevKey, soloV);
+                            prevKey = ev.key;
+                            if (skip) { skippedKeys++; return Promise.resolve(); }
                             const send = (params) => api("/api/instance/" + encodeURIComponent(selectedSid) + "/cmd", {
                                 method: "POST", headers: { "Content-Type": "application/json" },
                                 body: JSON.stringify({ target_id: tid, method: "Input.dispatchKeyEvent", params: params })
@@ -497,8 +521,10 @@
                         return Promise.resolve();
                     }).then(() => new Promise(res => setTimeout(res, 150)));
                 });
-                return chain;
-            }).then(() => toast("回放完成", "ok")).catch(e => toast("回放失败: " + e.message, "error"));
+                return chain.then(() => skippedKeys);
+            }).then(skipped => toast(skipped
+                ? "回放完成，已跳过 " + skipped + " 个无法回放的按键"
+                : "回放完成", "ok")).catch(e => toast("回放失败: " + e.message, "error"));
         }
         function deleteRecording(id) {
             api("/api/recordings/" + encodeURIComponent(id), { method: "DELETE" })
@@ -524,7 +550,7 @@
         function injectScriptsUrl() {
             const sid = $("injectSid").value;
             const inst = instances[sid];
-            if (inst && inst.host && inst.host !== "local") {
+            if (inst && inst.host && inst.host !== CDMP_CONST.HOST_LOCAL) {
                 return "/remote/" + encodeURIComponent(inst.host) + "/api/scripts";
             }
             return "/api/scripts";
@@ -552,7 +578,7 @@
                 await loadInjectWatchState();
                 const sid = $("injectSid").value;
                 const inst = instances[sid];
-                const host = inst && inst.host && inst.host !== "local" ? inst.host : "本机";
+                const host = inst && inst.host && inst.host !== CDMP_CONST.HOST_LOCAL ? inst.host : "本机";
                 injectLog("已加载 " + n + " 个脚本（来源：" + host + "）");
             } catch (e) {
                 injectLog("加载脚本库失败: " + e.message, true);
@@ -603,7 +629,7 @@
         }
 
         async function refreshInjectSids() {
-            const running = Object.values(instances).filter(i => i.status === "running");
+            const running = Object.values(instances).filter(i => i.status === CDMP_CONST.STATUS_RUNNING);
             $("injectSid").innerHTML = running.map(i =>
                 '<option value="' + esc(i.sid) + '">' + esc(i.sid.slice(0, 8)) +
                 (i.profile_name ? " · " + esc(i.profile_name) : "") + '</option>'
@@ -636,7 +662,7 @@
             const currentSid = $("injectSid").value;
             if (!currentSid) { injectLog("没有运行中的实例", true); return; }
             const batch = $("injectHostScope").value === "all";
-            const running = Object.values(instances).filter(i => i.status === "running");
+            const running = Object.values(instances).filter(i => i.status === CDMP_CONST.STATUS_RUNNING);
             const sids = batch ? running.map(i => i.sid) : [currentSid];
             if (!sids.length) { injectLog("没有运行中的实例", true); return; }
             const payload = {
@@ -657,7 +683,7 @@
             let okCount = 0, failCount = 0;
             for (const sid of sids) {
                 const inst = instances[sid];
-                const label = (inst && inst.host && inst.host !== "local" ? inst.host + "/" : "") + sid.slice(0, 8);
+                const label = (inst && inst.host && inst.host !== CDMP_CONST.HOST_LOCAL ? inst.host + "/" : "") + sid.slice(0, 8);
                 try {
                     const res = await api("/api/instance/" + encodeURIComponent(sid) + "/inject", {
                         method: "POST", headers: { "Content-Type": "application/json" },

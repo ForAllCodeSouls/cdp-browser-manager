@@ -1,4 +1,4 @@
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PIP_BREAK_SYSTEM_PACKAGES=1
@@ -10,8 +10,9 @@ RUN apt update && apt install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip3 install --no-cache-dir -r requirements.txt
+COPY requirements.lock .
+# M-26：按 lock 精确安装，构建可复现；requirements.txt 仅作宽松上界，不进镜像。
+RUN pip3 install --no-cache-dir -r requirements.lock
 
 COPY app/ /app/
 

@@ -177,12 +177,12 @@
                 </span>
             </div>
             <div class="host-filter" id="hostFilter"></div>
-            <div id="instanceList"></div>
+            <div id="instanceList" data-i18n-raw></div>
             <div class="side-head second" id="profileHead" onclick="toggleProfiles()" title="点击折叠/展开持久用户目录"><span><span class="head-chev">▾</span>持久用户目录（保留登录态）</span><span class="side-stat" id="profileStat">0</span></div>
             <div id="profileList"></div>
         </aside>
         <section class="viewer">
-            <div class="detail" id="detail"></div>
+            <div class="detail" id="detail" data-i18n-raw></div>
             <div class="castbar" id="castBar"></div>
             <div class="stage" id="stage">
                 <div class="stage-main">
@@ -483,7 +483,7 @@
                 <div class="hint" id="snippetWsHint">WS 地址是脚本连接的入口；带 key 才能通过鉴权。远端实例走面板代理，不会暴露容器内网地址。</div>
             </div>
             <div class="snippet-main">
-                <div class="snippet-libs" id="snippetLibs"></div>
+                <div class="snippet-libs" id="snippetLibs" data-i18n-raw></div>
                 <div>
                     <div class="snippet-code-wrap">
                         <div class="snippet-code-head">
@@ -598,7 +598,7 @@
                 <button class="btn-mini" onclick="saveRecording()">保存</button>
                 <span class="hint" id="recCount">0 个事件</span>
             </div>
-            <div class="dev-grid" id="recList" style="margin-top:8px"></div>
+            <div class="dev-grid" id="recList" style="margin-top:8px" data-i18n-raw></div>
             <div class="actions"><button class="btn-primary" onclick="closeRec()">关闭</button></div>
         </div>
     </div>
@@ -625,7 +625,7 @@
                     <div class="hint" id="linkSelfConn" style="background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:8px 10px;user-select:all;word-break:break-all"></div>
                     <button onclick="copyLinkConn()" style="width:100%;margin-top:8px">复制连接串</button>
                 </div>
-                <div class="hint" id="linkTokenList"></div>
+                <div class="hint" id="linkTokenList" data-i18n-raw></div>
             </div>
             <div class="foot">连接串 = 地址|令牌。令牌等同本机完整管理权限，只发给自己的其他主机；保存在服务端数据目录，重启不丢；吊销后旧连接串立即失效。若本机已设置 API_KEY，令牌与它等效。弹窗打开期间主机与令牌列表每 3 秒自动刷新，无需手动刷新。</div>
             <div class="actions">
@@ -732,7 +732,9 @@
         </div>
     </div>
 
+    <script src="/static/js/00-shared.js"></script>
     <script src="/static/js/01-i18n.js"></script>
+    <script src="/static/js/01b-i18n-extra.js"></script>
     <script src="/static/js/02-core.js"></script>
     <script src="/static/js/03-instances.js"></script>
     <script src="/static/js/04-monitor.js"></script>

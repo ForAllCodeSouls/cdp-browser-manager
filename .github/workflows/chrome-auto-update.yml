@@ -1,8 +1,10 @@
 name: Chrome for Testing Auto Update
 
-# 让浏览器内核跟随 Chrome for Testing 官网稳定版自动升级。
-# 每天检查一次：官网版本 > 两个 Dockerfile 里的 CHROME_VERSION 时，
-# 更新版本号并提交，从而触发 docker-build.yml 重新构建 full/headless 镜像。
+# 让浏览器内核跟随 Chrome for Testing 官网稳定版升级。
+# 每天（或手动）检查一次：官网稳定版 > Dockerfile 里的 CHROME_VERSION 时，
+# 创建分支并开 Pull Request，由人工审阅合并——**不再直接 push main**
+# （此前 github-actions[bot] 两次无人审核直推 main，如 77795bd）。
+# PR 合并进 main 后 docker-build.yml 会自动重建 full/headless 镜像。
 on:
   schedule:
     - cron: "17 3 * * *"   # 每天 UTC 03:17（北京时间 11:17）
@@ -12,14 +14,17 @@ concurrency:
   group: chrome-for-testing-update
   cancel-in-progress: false
 
+permissions:
+  contents: write        # 推送自动更新分支（不再推 main）
+  pull-requests: write   # 创建 Pull Request
+
 jobs:
   check-update:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
+      # Action pin：actions/checkout v4 @ 11d5960a326750d5838078e36cf38b85af677262
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: 读取官网稳定版版本号
         id: upstream
@@ -52,27 +57,51 @@ jobs:
           FILES="Dockerfile.browser Dockerfile.browser-headless"
           changed=0
           for f in $FILES; do
-            cur=$(grep -oP '^ARG CHROME_VERSION=\K[^ ]+' "$f" | head -1 || true)
+            # fail-fast：ARG 锚点行必须恰好出现一次，否则立即报错退出。
+            # 旧实现 `grep | head -1 || true` 会在锚点缺失时静默把空值当作当前版本，
+            # sed 又改不到任何行，最终表现为"永远不更新"且无任何告警。
+            count=$(grep -c '^ARG CHROME_VERSION=' "$f" || true)
+            if [ "$count" -ne 1 ]; then
+              echo "FATAL: $f 中 ARG CHROME_VERSION= 出现 $count 次（期望恰好 1 次）。" >&2
+              echo "       自动更新锚点失效，请人工检查 Dockerfile 格式；本次不更新。" >&2
+              exit 1
+            fi
+            cur=$(grep -oP '^ARG CHROME_VERSION=\K[^ ]+' "$f")
             echo "$f 当前版本: $cur"
             if [ "$cur" != "$NEW_VERSION" ]; then
               sed -i "s/^ARG CHROME_VERSION=.*/ARG CHROME_VERSION=$NEW_VERSION/" "$f"
+              # 替换后立即自检，确保改动真的落在了目标行。
+              after=$(grep -oP '^ARG CHROME_VERSION=\K[^ ]+' "$f")
+              if [ "$after" != "$NEW_VERSION" ]; then
+                echo "FATAL: $f 替换后校验失败（期望 $NEW_VERSION，实际 $after）。" >&2
+                exit 1
+              fi
               changed=1
             fi
           done
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
-      - name: 提交版本更新
+      # Action pin：peter-evans/create-pull-request v7 @ 22a9089034f40e5a961c8808d113e2c98fb63676
+      - name: 创建版本更新 Pull Request
         if: steps.apply.outputs.changed == '1'
-        env:
-          NEW_VERSION: ${{ steps.upstream.outputs.version }}
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Dockerfile.browser Dockerfile.browser-headless
-          git commit -m "chore: bump Chrome for Testing to $NEW_VERSION" || {
-            echo "没有可提交的改动，跳过"
-            exit 0
-          }
-          git push
-          echo "已提交 Chrome 版本更新，将触发 docker-build.yml 构建新镜像"
+        uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          # 只提交这两个文件，避免把工作区其它改动带进 PR
+          add-paths: |
+            Dockerfile.browser
+            Dockerfile.browser-headless
+          branch: chore/chrome-${{ steps.upstream.outputs.version }}
+          delete-branch: true
+          title: "chore: bump Chrome for Testing to ${{ steps.upstream.outputs.version }}"
+          commit-message: "chore: bump Chrome for Testing to ${{ steps.upstream.outputs.version }}"
+          body: |
+            自动检测到 Chrome for Testing 官网稳定版更新：**${{ steps.upstream.outputs.version }}**
+
+            变更内容：`Dockerfile.browser` 与 `Dockerfile.browser-headless` 的 `ARG CHROME_VERSION`。
+            合并本 PR 后 `docker-build.yml` 会自动重建 full/headless 镜像并推送 GHCR。
+
+            人工确认点（合并前请核对）：
+            1. 官网 [last-known-good-versions](https://googlechromelabs.github.io/chrome-for-testing/) 确认该版本确为 Stable 且 linux64 的 chrome / chrome-headless-shell 均可下载（workflow 已预检，建议复核）；
+            2. CI 构建通过（尤其浏览器镜像的动态库兼容性，历史上 bookworm-slim 漂移出过 DT_NEEDED 问题）；
+            3. 合并后观察一次下游升级是否正常（可在无实例时段点「立即更新」验证）。

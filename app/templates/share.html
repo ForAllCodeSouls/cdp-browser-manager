@@ -200,13 +200,14 @@
             return;
         }
         grid.innerHTML = list.map(i =>
-            '<div class="card" onclick="openLarge(\'' + i.sid + '\')">' +
+            // M-49：sid 来自服务端分享配置，内联事件与 id 都必须先转义。
+            '<div class="card" onclick="openLarge(' + jsArg(i.sid) + ')">' +
                 '<div class="card-head">' +
                     '<span class="sid">' + esc(i.sid.slice(0, 8)) + '</span>' +
                     '<span class="host">' + esc(i.host_name) + '</span>' +
-                    '<span class="state" id="s-' + i.sid + '">连接中…</span>' +
+                    '<span class="state" id="s-' + esc(i.sid) + '">连接中…</span>' +
                 '</div>' +
-                '<div class="stage"><canvas id="c-' + i.sid + '"></canvas>' +
+                '<div class="stage"><canvas id="c-' + esc(i.sid) + '"></canvas>' +
                     '<div class="wait">' + (i.tid ? "正在接收画面…" : "该实例暂无可观看标签页") + '</div>' +
                 '</div>' +
             '</div>'
@@ -218,6 +219,8 @@
         return String(s == null ? "" : s).replace(/[&<>"']/g, c =>
             ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
     }
+    // 内联 onclick 参数：先 JSON 序列化再按 HTML 属性转义，引号/反斜杠不会破坏处理器。
+    function jsArg(s) { return esc(JSON.stringify(String(s == null ? "" : s))); }
 
     function openLarge(sid) {
         const inst = shared[sid];

@@ -40,7 +40,6 @@
             "安全": {en:"Security", ja:"セキュリティ"},
             "设备": {en:"Devices", ja:"デバイス"},
             "CDP台": {en:"CDP Console", ja:"CDP コンソール"},
-            "工具": {en:"Tools", ja:"ツール"},
             "录制中": {en:"Recording", ja:"録画中"},
             "清空": {en:"Clear", ja:"クリア"},
             "请求操作": {en:"Request actions", ja:"リクエスト操作"},
@@ -51,7 +50,6 @@
             "复制请求地址": {en:"Copy request URL", ja:"リクエスト URL をコピー"},
             "编辑并重新发送": {en:"Edit and resend", ja:"編集して再送信"},
             "扫描此请求敏感信息": {en:"Scan this request for secrets", ja:"このリクエストをスキャン"},
-            "编辑并重新发送": {en:"Edit and resend", ja:"編集して再送信"},
             "发送": {en:"Send", ja:"送信"},
             "取消": {en:"Cancel", ja:"キャンセル"},
             "方法": {en:"Method", ja:"メソッド"},
@@ -71,8 +69,8 @@
             "日文": {en:"Japanese", ja:"日本語"},
             "主题": {en:"Theme", ja:"テーマ"}
         };
-        let currentLang = "zh";
-        try { currentLang = localStorage.getItem("cdpLang") || "zh"; } catch (e) {}
+        let currentLang = CDMP_CONST.LANG_ZH;
+        try { currentLang = localStorage.getItem(CDMP_CONST.STORAGE.lang) || CDMP_CONST.LANG_ZH; } catch (e) {}
         const _i18nText = new WeakMap();
         const _i18nAttr = new WeakMap();
         let _i18nApplying = false;
@@ -85,9 +83,12 @@
             if (node.nodeType === 3) {
                 const raw = _i18nText.has(node) ? _i18nText.get(node) : node.nodeValue;
                 _i18nText.set(node, raw);
-                const translated = currentLang === "zh" ? raw : (i18nLookup(raw) || raw);
+                const translated = currentLang === CDMP_CONST.LANG_ZH ? raw : (i18nLookup(raw) || raw);
                 if (node.nodeValue !== translated) node.nodeValue = translated;
             } else if (node.nodeType === 1) {
+                // M-08 防误翻：标记容器内的文本是运行时数据（实例名、日志、标签标题等），
+                // 即使恰好与字典 key 相同也不翻译，避免用户数据被改成另一种语言。
+                if (node.hasAttribute && node.hasAttribute("data-i18n-raw")) return;
                 ["title", "placeholder"].forEach(function (attr) {
                     if (!node.hasAttribute(attr)) return;
                     const key = "_" + attr;
@@ -95,7 +96,7 @@
                         ? _i18nAttr.get(node)[key] : node.getAttribute(attr);
                     const store = _i18nAttr.get(node) || {};
                     store[key] = raw; _i18nAttr.set(node, store);
-                    const translated = currentLang === "zh" ? raw : (i18nLookup(raw) || raw);
+                    const translated = currentLang === CDMP_CONST.LANG_ZH ? raw : (i18nLookup(raw) || raw);
                     if (node.getAttribute(attr) !== translated) node.setAttribute(attr, translated);
                 });
                 Array.prototype.forEach.call(node.childNodes, i18nWalk);
@@ -103,8 +104,9 @@
         }
         function applyLang(lang) {
             if (lang) currentLang = lang;
-            try { localStorage.setItem("cdpLang", currentLang); } catch (e) {}
-            document.documentElement.setAttribute("lang", currentLang === "zh" ? "zh-CN" : (currentLang === "ja" ? "ja" : "en"));
+            try { localStorage.setItem(CDMP_CONST.STORAGE.lang, currentLang); } catch (e) {}
+            document.documentElement.setAttribute("lang", currentLang === CDMP_CONST.LANG_ZH ? "zh-CN"
+                : (currentLang === CDMP_CONST.LANG_JA ? CDMP_CONST.LANG_JA : CDMP_CONST.LANG_EN));
             const sel = $("langSelect"); if (sel) sel.value = currentLang;
             _i18nApplying = true;
             try { i18nWalk(document.body); } finally { _i18nApplying = false; }
@@ -121,7 +123,7 @@
                         changed = true;
                     }
                 });
-                if (changed && currentLang !== "zh") { /* 文本节点改动由 addedNodes 的 walk 处理 */ }
+                if (changed && currentLang !== CDMP_CONST.LANG_ZH) { /* 文本节点改动由 addedNodes 的 walk 处理 */ }
             });
             _i18nObserver.observe(document.body, { childList: true, subtree: true });
         } catch (e) {}
@@ -139,7 +141,7 @@
         let castHistory = null;     // {sid, tid, index, ids} 当前标签的 CDP 导航历史
         let castPreferredTid = "";  // 用户期望抓屏的标签 id；清帧时保留，避免切换被重置
         // 每个实例最近关闭的标签栈（url+title），供「恢复上次关闭」连续恢复；持久化到本地。
-        const CLOSED_TABS_KEY = "cdpManagerClosedTabs";
+        const CLOSED_TABS_KEY = CDMP_CONST.STORAGE.closedTabs;
         let closedTabs = {};        // sid -> [{url, title}, ...]，末尾为最近关闭
         let castWs = null;          // 抓屏 WebSocket（manager 代理）
         let castGen = 0;            // 抓屏连接代数，切换实例/标签时作废旧连接
@@ -151,11 +153,11 @@
         let frameRetryTimer = null;
         let vncRefresh = "standard"; // 全局 VNC 刷新档（服务端持久化，所有实例统一）
         // 实例列表按主机筛选：all / local / 远端 host id，持久化到 localStorage
-        const HOST_FILTER_KEY = "cdpManagerHostFilter";
+        const HOST_FILTER_KEY = CDMP_CONST.STORAGE.hostFilter;
         let hostFilter = "all";
         // 监控主面板：{sid: {ws, canvas, gen, tid, host}}，勾选列表与面板开关都持久化
-        const MONITOR_KEY = "cdpManagerMonitorSids";
-        const MONITOR_VIEW_KEY = "cdpManagerMonitorView";
+        const MONITOR_KEY = CDMP_CONST.STORAGE.monitorSids;
+        const MONITOR_VIEW_KEY = CDMP_CONST.STORAGE.monitorView;
         let monitorSids = [];
         let monitorCards = {};
         let monitorGen = 0;
@@ -171,7 +173,7 @@
         let monitorPullTimer = null;
         // UI 偏好跨主机同步：主题/语言/主机筛选/分组折叠。整份 LWW，
         // 与 monitor sids 共用 WS 通道和 pull 兜底；applyingRemotePrefs 防止回环。
-        const UI_PREFS_REV_KEY = "cdpManagerUiPrefsRev";
+        const UI_PREFS_REV_KEY = CDMP_CONST.STORAGE.uiPrefsRev;
         let uiPrefsRev = 0;
         let prefsPushing = false;
         let prefsPushAgain = false;
@@ -184,10 +186,10 @@
         // 页面刷新后若上次停在监控面板，等首轮实例数据到位再自动切过去。
         let pendingMonitorRestore = false;
         // 实例列表分组折叠状态：持久化，刷新后保持用户的展开/收起选择。
-        const GROUP_STATE_KEY = "cdpManagerGroups";
+        const GROUP_STATE_KEY = CDMP_CONST.STORAGE.groups;
         let groupsCollapsed = { temp: false, persist: false, profiles: false };
         // 全局侧栏显隐：普通视图与监控面板都生效，持久化到浏览器本地。
-        const SIDEBAR_KEY = "cdpManagerSidebarHidden";
+        const SIDEBAR_KEY = CDMP_CONST.STORAGE.sidebarHidden;
         let sidebarHidden = false;
         // 后台省流：标签页不可见/窗口失焦时断开画面通道，回前台立即重挂。
         let bgEcoMode = false;
@@ -198,10 +200,10 @@
         let busy = false;
 
         // ---- 多主机与鉴权：浏览器只连本机面板，远端由服务端代理 ----
-        const API_KEY_STORAGE = "cdpManagerApiKey";
+        const API_KEY_STORAGE = CDMP_CONST.STORAGE.apiKey;
         let apiKey = "";
         let hosts = [];
         let authRequired = false;
         try { apiKey = localStorage.getItem(API_KEY_STORAGE) || ""; } catch (e) {}
 
-        function authHeaders() { return apiKey ? { "X-API-Key": apiKey } : {}; }
+        function authHeaders() { return CDMP_SHARED.authHeaders(apiKey); }

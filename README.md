@@ -72,7 +72,17 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 | `BROWSER_SHM_SIZE` | `512m` | 每个 browser 容器的 `/dev/shm`；启动参数已带 `--disable-dev-shm-usage` |
 | `CAST_MAX_WIDTH` / `CAST_MAX_HEIGHT` | `1920` / `1080` | 抓屏「高清」档的帧上限（默认与 start.sh 的 1920×1080 窗口一致），避免高分屏帧拖慢 WS 转发 |
 | `CAST_KEEPALIVE_SEC` | `1.5` | 旧版兜底抓帧间隔（秒），仅当客户端未传 `snap` 参数时生效；新版面板始终传档位（默认 0.5 秒），此变量一般无需配置 |
-| `LOG_LEVEL` | `INFO` | manager 日志级别 |
+| `LOG_LEVEL` | `INFO` | manager 日志级别；`DEBUG` 可看到被防御性 except 忽略的异常（按位置记入 `SWALLOWED_ERRORS` 计数器，控制流不变） |
+| `REMOTE_MAX_BODY_BYTES` | `67108864`（64MB） | manager 代理远端响应的单次读取上限，超限返回 413；DevTools 事件缓存回源超限按「回源失败」回退已有缓存 |
+| `REMOTE_HOSTS_DENY_PRIVATE` | `0` | 设 `1` 时远端 base 校验**额外**拒绝私网地址；环回 / 链路本地 / `.internal` 主机名始终默认拒绝 |
+| `REMOTE_HOSTS_ALLOW_LOOPBACK` | `0` | 设 `1` 时允许环回 base（本机联调、嵌套 manager 用） |
+| `WS_MAX_CONNECTIONS` | `64` | 画面 / 远程 / DevTools / noVNC / 监控 WS 共享连接上限（最小 1）；超限以 close 1013 关闭，异常退出自动归还名额 |
+| `STATE_WS_SEND_TIMEOUT` | `2` | `/ws/state` 单客户端广播发送超时（秒）；慢连接被移除，不阻塞其它面板与写接口 |
+| `UI_TICKET_MAX` | `200` | 未过期一次性票据上限（防御性兜底） |
+| `MANAGER_PORT_LOCK` | 空 | 非 uvicorn CLI 启动方式下设 `1` 强制启用端口预占锁（测试 / 自定义入口用） |
+| `PORT` | `8000` | 端口锁文件名使用的端口号；实际监听端口以 uvicorn `--port` 优先 |
+| `TEMP_PROFILE_TTL` | `3600` | profile 导出 / 导入临时容器的残留清理 TTL（秒），仅清理本 manager 的超时残留 |
+| 抓屏档位细项 | 见左列说明 | 均可环境变量覆盖、默认值即原行为：`CAST_LOW_QUALITY=45`、`CAST_LOW_MAX_WIDTH=960`、`CAST_LOW_MAX_HEIGHT=540`、`CAST_MEDIUM_QUALITY=65`、`CAST_MEDIUM_MAX_WIDTH=1280`、`CAST_MEDIUM_MAX_HEIGHT=720`、`CAST_HIGH_QUALITY=80`（高清宽高仍用 `CAST_MAX_WIDTH/HEIGHT`）、`CAST_MONITOR_QUALITY=30`、`CAST_MONITOR_MAX_WIDTH=640`、`CAST_MONITOR_MAX_HEIGHT=360`、`CAST_MONITOR_MIN_INTERVAL=1.0`、`SNAP_FAST_SEC=0.2`、`SNAP_NORMAL_SEC=0.5`、`SNAP_ECO_SEC=1.0`、`AUTO_UPDATE_START_DELAY=5`、`DT_PERSIST_META_BUDGET=256` |
 
 `GET /api/health` 是存活探针：同时检查面板服务与 Docker 守护进程是否可用。镜像内 `HEALTHCHECK` 和 Compose 健康检查都使用它。
 
@@ -98,7 +108,7 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 - **滚动条样式**：管理页与只读观看页统一使用深色细滚动条，覆盖侧栏、弹窗、列表等所有滚动区域，不会在深色界面里出现浏览器默认的亮色滚动条。
 - **实例列表顺序与筛选**：本机实例排在前面、其它主机的排在后面，各自按创建时间倒序（最新创建的在前）；创建时间取容器实际创建时间，manager 重启恢复后排序依然稳定。列表上方有「全部 / 本机 / 各远程主机」筛选标签，点一下只看该主机的实例，选择保存在浏览器本地。列表按用户目录模式分成 **「临时实例」/「持久实例」两组**，点组标题可折叠/展开，折叠状态刷新后保持；**每组标题右侧都有新建 + 停止两个图标按钮**，且只作用于本组：临时组的新建只创建临时实例、停止只列临时实例；持久组的新建只创建持久实例（可选新建目录或复用已有目录）、停止只列持久实例，顶栏不再放这两个按钮。点停止会弹确认框，**默认全选当前组实例**，每条列出完整浏览器信息（完整 sid、状态、内核、目录模式与目录名、所属主机、CDP/VNC/noVNC 端口、CDP 与 VNC 地址、VNC 刷新档、创建时间、容器名），取消勾选即可只停选中实例，本机与远端实例一起处理，持久目录保留不删除。
 - **顶栏精简**：实例状态每 10 秒自动刷新，顶栏的手动「刷新」按钮已移除；「密钥」按钮只在服务端设置了 `API_KEY` 时显示，没设密钥时不占位置。远端主机通过接入令牌连接，远端不用填密钥。「远程」弹窗里也已删掉手动刷新按钮，弹窗打开期间主机列表与令牌列表**每 3 秒自动刷新**，关闭即停止。
-- **后台省流**：页面切到后台标签或窗口失焦时自动进入省流模式——断开普通视图与监控面板的全部画面通道（包括 iframe 里的 VNC），暂停状态轮询，后台不吃流量；一切回前台或重新聚焦**立即重挂画面并刷新状态**，不等下一轮 10 秒轮询。
+- **后台省流**：页面切到后台标签或窗口失焦时自动进入省流模式——断开普通视图与监控面板的全部画面通道（包括 iframe 里的 VNC），暂停状态轮询，后台不吃流量；一切回前台或重新聚焦**立即重挂画面并刷新状态**，不等下一轮 10 秒轮询。轮询定时器集中登记管理：后台自动暂停、回前台恢复、页面卸载统一清理（远端目录列表等 60 秒轮询同样遵循），后台 CPU / 网络占用明显下降。
 - **只读分享**：顶栏「分享」打开管理弹窗，把左侧实例**拖进右侧「分享区」**即加入观看列表——加入后该实例**立即从左侧「可分享实例」列表消失**，不再两边重复；拖回左侧或点 × 即移出分享、重新出现在左侧，卡片可拖动排序。两侧的实例卡片都显示**完整信息**（完整 sid、状态、内核、目录模式、CDP 端口、所属主机），多个实例一眼可区分；选 1 小时 / 6 小时 / 24 小时 / 7 天有效期后保存，生成**一条全局观看链接**（`/share?token=...`）。链接有效期到自动失效，服务端配置保存在 `DATA_DIR/share.json`；保存分享设置只续期不改地址，「重置链接」会作废旧链接并生成新令牌。观看端是独立只读页面：默认网格同屏（低码率档），点卡片进入放大单看（高清档，Esc 返回），顶部显示剩余有效期；**不提供导航、输入、管理任何控件**，后端 WS 对分享令牌直接丢弃输入与视口消息，观看者无法反向操控浏览器。分享链接自带令牌，无需 API_KEY；令牌只授予被勾选实例的观看权，不在列表里的 sid 即使拼出地址也连不上。
 - **屏幕锁（防误操作）**：顶栏「🔓 屏幕锁」可锁定当前画面。锁定后透明遮罩盖住画面、拦截全部鼠标/键盘输入，并禁用导航条（标签、地址栏、关闭等），避免在脚本/自动化执行期间被误点击打断。锁定期间 **VNC 新标签自动切换会临时挂起**（不激活标签、不抢焦点，连「当前标签被外部关掉」的兜底激活也一并跳过）；挂起前会记下用户原来的开关状态，解锁后**自动恢复**，不会覆盖设置面板里的选择。锁定状态持久化到浏览器本地存储，刷新页面后保持；再次点击「🔒 已锁定」或遮罩中的「解锁画面」即可恢复。
 - **用户目录双模式**：
@@ -129,22 +139,25 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
   - **标头页长值横向滚动**：原生 Network → 标头页的 Request URL 等长值用 `word-break:break-all` 折成十几行，而载荷页 DataGrid 天生带横向滚动条，观感不一致。manager 在 `inspector.html` 注入 `!important` CSS（`.row` 改 flex + `overflow-x:auto`、`.header-value` 改 `white-space:nowrap`），让超长值出横向滑块、与载荷页一致；不改 `.payload-value`，载荷页不受影响。纯样式覆盖、不改 DOM 不 hook 原生方法（与已废弃的自研增强面板划界）。由 `DT_HEADER_SCROLL=0` 关闭。该样式经真实 CSS 级联验证（`pre-wrap/break-all` → `nowrap/normal`）
   - **断线自动重连 + 数据恢复**：原生 DevTools 调试连接是 manager 到容器 CDP 的裸 WS 透传，切后台冻结/反代空闲超时被掐断后前端弹「调试连接已关闭」，且数据全在前端内存、重载即空。三层应对：① manager 的 `cdp_devtools_ws` 定期发 WS ping 保活（`DT_WS_HEARTBEAT`，仅对反代空闲超时有效，对浏览器主动冻结无效）；② 在 `inspector.html` 轻量包装 `window.WebSocket` 把 open/close 与回前台时的 `readyState` 经 postMessage 报给父页面（`DT_WS_WATCH`），同屏壳收到「断线 + 回前台」自动重载右侧 iframe 重新建连，免去手动点重连；③ manager 在透传路径上按 `端口+tid` 环形缓存最近 400 条可回放 CDP 事件（`Network.*`/`Runtime.consoleAPICalled`/`Log.entryAdded` 等，`DT_EVENT_REPLAY`/`DT_EVENT_CACHE_MAX`），新连接 `Network.enable` 后延迟补发，让 Network/Console 列表重建——**列表能恢复，但响应体可能取不到**（Chrome 已释放），且补发依赖原生前端按标准事件流程消费，需线上实测确认效果。切标签换目标仍须重载 iframe（Chrome 固有限制），数据恢复程度同上。`node test_devtools_reconnect.js` 验证断线回前台自动重载
   - 自检：`node test_devtools_ui.js`、`node test_capture_panel.js`、`node test_devtools_full.js`、`node test_devtools_tabs.js`、`node test_devtools_page.js`（需 jsdom）验证整合页双栏/标签栏联动/dock 折叠/有头无头画面、原生 URL/语言热切换、直链标签栏切换/新建/关闭，以及自研面板确已移除
-- **多语言（中 / 英 / 日，即时切换）**：顶栏工具栏「语言」下拉可切换界面语言，当前页**即时生效、无需刷新或重开窗口**，选择持久化到 localStorage（`cdpLang`）。采用 DOM 文本节点翻译 + MutationObserver 覆盖动态内容，切换后所有可见文案即时更新，不 reload 页面、不打断抓包或调试。
+- **多语言（中 / 英 / 日，即时切换）**：顶栏工具栏「语言」下拉可切换界面语言，当前页**即时生效、无需刷新或重开窗口**，选择持久化到 localStorage（`cdpLang`）。采用 DOM 文本节点翻译 + MutationObserver 覆盖动态内容，切换后所有可见文案即时更新，不 reload 页面、不打断抓包或调试。字典已全量补齐（中文原文当 key 策略，**63 → 586+ 条**，en/ja）；运行时数据（实例名、日志、标签标题等）由 `data-i18n-raw` 标记保护，不会被误翻译。新增翻译：在 `app/static/js/01b-i18n-extra.js` 的 `Object.assign(I18N, { "中文原文": {en:"…", ja:"…"} })` 里加一条即可；动态插入且不该被翻译的内容，给容器加 `data-i18n-raw`。DevTools 侧 zh→zh-Hans 映射未变，老用户偏好不丢。
 - **主题与快捷键**：顶栏工具菜单切换深色/浅色主题（存 localStorage）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
 - **面板偏好跨主机同步（2026-12-01 新增）**：主题、语言、主机筛选、分组折叠四类 UI 偏好不再只存本地——任一面板切换后推送到本机 + 所有已连远端，另一端即时应用（`applyingRemotePrefs` 防 A→B→A 回环）。服务端 `/api/prefs` 用独立 rev 做 last-write-wins，字段白名单校验；与监控勾选共用 `/ws/state` 广播和 5 秒 pull 兜底，断线重连后状态收敛。
 - **状态通道心跳与增量 pull（2026-12-01 新增）**：`/ws/state` 每 25 秒发一次应用层 ping，前端回 pong；客户端静默断连（网络切换/休眠）连续 3 次超时才判死清理，避免僵尸连接占用资源。`GET /api/monitor/sids?rev=N` 与 `/api/prefs?rev=N` 在无变化时只回 `{"unchanged":true,rev}`，省去多主机 N×M 轮询的整份数据传输。
-- **巨型单文件拆分（2026-12-01 续）**：继 `devtools_core.py` 之后，又把通用持久化（`store_core.py`）、脚本注入（`scripts_core.py`）、定时任务（`schedules_core.py`）、多主机/令牌 API（`hosts_core.py`）、分享 API（`share_core.py`）共 5 个域拆出，`main.py` 从 5050 行降到 4199 行。拆分模块通过 `register(app)` 把路由注册到调用方的 app 实例（兼容 `import main` 与 `import app.main` 双实例），对 main 的依赖走 `_m()` 运行时访问，保证测试对 `main.X` 的 patch 仍生效。监控同步域因双实例 patch 冲突保留在 main。
+- **巨型单文件拆分（2026-12-01 续）**：继 `devtools_core.py` 之后，又把通用持久化（`store_core.py`）、脚本注入（`scripts_core.py`）、定时任务（`schedules_core.py`）、多主机/令牌 API（`hosts_core.py`）、分享 API（`share_core.py`）共 5 个域拆出，`main.py` 从 5050 行降到 4199 行。拆分模块通过 `register(app)` 把路由注册到调用方的 app 实例（兼容 `import main` 与 `import app.main` 双实例），对 main 的依赖走 `_m()` 运行时访问，保证测试对 `main.X` 的 patch 仍生效。
+- **监控同步域拆分 + 显式依赖注入（2026-12-02 续）**：`/api/monitor/sids`、`/api/prefs`、`/ws/state`、rev 合并与广播从 `main.py` 迁出到新模块 `monitor_core.py`（约 416 行，路由经 `register(app)` 注册），并新增 `app/deps.py` 作为显式依赖注入通道——7 个 core 模块声明 `REQUIRED_DEPS`，`_m()` 反射降级为兼容层。对外接口、路由、持久化文件与全部环境变量默认值不变（`DATA_DIR/monitor_sids.json` / `ui_prefs.json` 沿用）。`import main` 与 `import app.main` 均支持（双 main 实例按 `__package__` 各自绑定 core 副本），测试对 `main.X` 的 `mock.patch` 继续生效；注意两种导入方式各自持有独立的 core 模块副本，同一进程内不要混用两种导入并期望共享状态（正常部署只用其中一种，无影响）。私有符号 `_WS_SEND_LOCKS` / `_ws_send_lock` / `_monitor_sids_commit_sync` / `_prefs_commit_sync` 仍从 main 可见（显式重导出），老代码与测试不断。
 - **写操作审计全覆盖（2026-12-02 新增）**：纯 ASGI 中间件 `AuditWriteMiddleware` 对所有 POST/PUT/DELETE 自动落一条 `http.<method>` 审计（含路径与状态码），hosts / 接入令牌 / 分享 / 注入 / 定时任务 / 实例启停 / 批量执行等约 30 个此前无审计的写路由一次覆盖。处理器手动 `audit()` 过的请求由 `AUDIT_DONE`（ContextVar）去重；监控勾选 / 偏好 / 票据等高频同步路由跳过。`/remote/<host>/` 代理写操作归属到对应远端主机。
 - **密钥票据化（2026-12-02 新增）**：URL（WS / iframe / 弹窗）不再携带长期 API key——面板先 `POST /api/ticket` 用密钥换短期票据（默认 60 秒、TTL 内可重用支持 WS 重连），URL 只带 `ticket=`。票据仅存内存、重启全失效，泄漏窗口压到 TTL 内；`key_ok` 与 `query_key_ok` 统一接受票据，所有 HTTP / WS 校验点零改动。票据换不到时前端回退 key，行为不回退。
 - **DevTools 缓存落盘（2026-12-02 新增）**：事件回放缓存与 response body 缓存节流写入 `DATA_DIR/dt_cache.json`（原子替换、单 body 512KB 上限、目标数上限 24），manager 重启后自动恢复——重连 DevTools 列表不再为空，彻底解决「重启后连上去又空了」。`DT_PERSIST=0` 可关闭。
 - **前端拆分（2026-12-02 新增）**：`index.html` 从 6851 行瘦身到约 740 行的模板壳；CSS 拆到 `app/static/panel.css`，约 5000 行 JS 按视图拆成 `app/static/js/01-i18n.js` ~ `06-boot.js` 六个模块（经典 script 顺序加载，共享全局作用域）。`/static/*` 路由以 `no-cache` + ETag 服务，升级后绝不会用到旧版脚本。jsdom 测试经 `test_support.js` 的 `loadPanelScripts()` 注入全部拆分脚本。
+- **前端请求与鉴权收敛（2026-12-02 续）**：新增 `app/static/js/00-shared.js` 的 `window.CDMP_SHARED`，把 HTML 转义（`esc` / `jsArg`）、`X-API-Key` 请求头、票据选择 / 续期 / 定时续期、带超时的 JSON 请求集中到一处；面板 / 抓屏页 / 同屏工具页 / 分享页只保留同名薄包装。所有请求统一带 `X-API-Key`（有 key 时）与统一超时，401 统一提示「凭证已过期，请刷新页面」并露出密钥输入入口，「请求已取消」与「请求超时」区分上报。二次开发改鉴权与请求策略只需改 `00-shared.js`。
+- **无障碍与响应式（2026-12-02 续）**：浅色主题新增侧栏头部专用变量 `--side-head-bg`（深/浅两套），侧栏头部不再突兀；语言下拉、抓屏地址栏、画面 canvas 补 `:focus-visible` 焦点环（键盘可达）；顶栏图标按钮补透明命中区，可点范围放大到 40px 以上；新增 640px 以下单列布局，手机宽度下侧栏与详情不再挤压错行。
 - **批量执行 JavaScript**：对所有实例当前标签页并发生发同一段 `Runtime.evaluate`，逐条显示成功值与错误
 - **脚本片段库**：保存常用 JS 片段，一键载入到批量执行或 CDP 控制台
 - **实例配置模板**：把内核、目录模式、画质、代理等保存成模板，一键回填到新建弹窗
 - **定时任务**：按间隔（最小 60 秒）定时执行 JS 或停止指定实例，记录上次运行时间，可启停
 - **操作审计日志**：语义化记录创建/停止/打标签等写操作（时间、动作、sid、主机、详情），最近 2000 条，可清空
 - **资源监控**：逐实例容器实时 CPU / 内存占用与进度条
-- **操作录制回放**：录制画面上的点击与按键序列，保存后选实例回放（点击通过 `elementFromPoint` 近似还原到页面对应位置）；按键经 CDP `Input.dispatchKeyEvent`（keyDown→keyUp）下发，组合键暂不支持精确回放（老录制数据未记录修饰键，按键按单键下发）
+- **操作录制回放**：录制画面上的点击与按键序列，保存后选实例回放（点击通过 `elementFromPoint` 近似还原到页面对应位置）。录制时若含 `Ctrl+V` / 输入法组合输入会提示无法完整录制；回放自动跳过无法回放的按键并提示「已跳过 N 个无法回放的按键」，结果与预期不符时能看懂原因；按键经 CDP `Input.dispatchKeyEvent`（keyDown→keyUp）下发，组合键暂不支持精确回放（老录制数据未记录修饰键，按键按单键下发）
 - **每实例独立代理**：新建弹窗填 `http://` / `https://` / `socks5://` / `socks4://` 代理地址，仅对当前实例生效；需重建浏览器镜像才能加载新参数
 - **只读分享水印**：分享观看页大画面叠加时间戳水印，防止截屏转播无法追溯
 - **主题与快捷键**：顶栏工具菜单切换深色/浅色主题（存 localStorage）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
@@ -328,9 +341,11 @@ services:
 >
 > **更新红点**：顶栏「⚙ 设置」按钮上的红点表示本地浏览器镜像落后于 GHCR 最新版本（对比镜像摘要，`GET /api/images/status`）；点开设置可看到是完整内核还是无头内核有更新。为避免误报，后端对远端摘要做**三次采样取多数**（至少两次一致才算确认），本地缺镜像不算「有更新」，红点与设置面板共用同一缓存数据源。检测无法确认时（GHCR 多节点/CDN 抖动）显示为「检测中」，沿用上一轮结论且用短缓存尽快重试，**不会把"没检测准"误显示成"已是最新"或让状态来回横跳**。红点每 5 分钟自动刷新，确认后缓存 10 分钟，无法连接 GHCR 时不亮红点。
 >
-> **浏览器跟随官网自动更新**：`.github/workflows/chrome-auto-update.yml` 每天检查 [Chrome for Testing 官方稳定版](https://googlechromelabs.github.io/chrome-for-testing/)，发现新版本且 linux64 的 `chrome` 与 `chrome-headless-shell` 都可下载时，自动更新两个 Dockerfile 的 `CHROME_VERSION` 并提交，从而触发 `docker-build.yml` 重建 full/headless 镜像。你只需在服务器上更新 manager 并重建实例即可用上新内核。
+> **浏览器跟随官网自动更新（PR 闸门）**：`.github/workflows/chrome-auto-update.yml` 每天检查 [Chrome for Testing 官方稳定版](https://googlechromelabs.github.io/chrome-for-testing/)，发现新版本且 linux64 的 `chrome` 与 `chrome-headless-shell` 都可下载时，**自动创建分支并开 Pull Request**（不再直接提交 main），人工审阅合并后才触发 `docker-build.yml` 重建 full/headless 镜像。合并前建议核对：官网确为 Stable、CI 构建通过（历史上 bookworm-slim 漂移出过动态库兼容问题）、合并后镜像会同时打 `:latest` 与 `:<CHROME_VERSION>` 版本化 tag 便于回滚。脚本对 Dockerfile 的 `ARG CHROME_VERSION` 锚点做了 fail-fast 校验，锚点缺失/多行会明确报错退出，不会静默失效。
 >
-> **manager 依赖下限（2026-12 收紧）**：`requirements.txt` 把 `jinja2` 下限提到 **3.1.4**（修复 CVE-2024-22195 / CVE-2024-34064，xmlattr 属性注入 XSS）；`uvicorn` 下限提到 **0.35**、`websockets` 下限提到 **13**，且 manager 启动命令显式加 `--ws websockets-sansio`——uvicorn 0.35 起才有 websockets SansIO 实现（该实现要求 websockets≥13），否则旧 uvicorn 搭 websockets 15 会触发已移除的 legacy API，导致 `/ws/cast`、`/ws/state`、DevTools 代理整体失效。不经 Docker 裸跑时，请确认 `pip install -r requirements.txt` 后各包满足上述下限。
+> **manager 依赖下限（2026-12 收紧）**：`requirements.txt` 把 `jinja2` 下限提到 **3.1.4**（修复 CVE-2024-22195 / CVE-2024-34064，xmlattr 属性注入 XSS）；`uvicorn` 下限提到 **0.35**、`websockets` 下限提到 **13**，且 manager 启动命令显式加 `--ws websockets-sansio`——uvicorn 0.35 起才有 websockets SansIO 实现（该实现要求 websockets≥13），否则旧 uvicorn 搭 websockets 15 会触发已移除的 legacy API，导致 `/ws/cast`、`/ws/state`、DevTools 代理整体失效。
+>
+> **供应链固化（2026-12 第二批加固）**：三份 Dockerfile 的基础镜像固定为 `debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e`（digest pin，构建可复现）；manager 镜像实际按 **`requirements.lock`** 精确安装依赖（`requirements.txt` 仅作宽松上界，两者改动需同步提交并重新生成 lock）；full/headless 浏览器镜像在 `:latest` 之外按 Chrome 版本追加版本化 tag（如 `:158.0.8127.91`），升级回滚有明确目标；CI 的第三方 Action 全部固定到 commit SHA；新增 `.dockerignore`，本地密钥数据（`app/data/`、`manager-data/` 等）不再进入镜像层。不经 Docker 裸跑时，请用 `pip install -r requirements.lock` 与镜像保持一致。
 >
 > **CI 构建竞态**：推送代码后 GHCR 上的 `latest` 要等 GitHub Actions 跑完才会切换。若在这之前更新镜像，`pull` 会成功但拉到的是**上一版**镜像。现在拉取后会复核本地/远端摘要，发现不一致会在设置里明确提示“拉到旧版本”，并记为待重试状态，定时自动更新下一轮会再试；手动更新则需等 CI 结束后再拉一次。看到该提示时删除旧实例重建即可用上新版本。
 >
@@ -485,6 +500,11 @@ REMOTE_HOSTS: "b|主机B|https://b.example.com|B主机的API_KEY;c|主机C|http:
 - 面板顶栏「密钥」按钮可重新输入本机密钥；远端不可达时该主机的实例会自动跳过，本机不受影响，错误记入运行日志。
 - 多主机时新建弹窗会出现「目标主机」下拉；实例列表用徽标标出所属主机。CDP、VNC、抓屏地址均由后端改写为走 A 的代理，可直接复制使用。
 - 持久目录列表、镜像更新与内置自测仍只针对**面板所在主机**；远端主机请到它自己的面板维护。实例级操作（新建 / 停止 / 标签 / 导航 / 抓屏）支持远端。
+- **远端 base 地址校验（SSRF 防护）**：新增/导入远端主机时校验 base 地址——环回、链路本地与 `.internal` 主机名**默认拒绝**；私网地址默认放行（内网多 manager 是合法场景），设 `REMOTE_HOSTS_DENY_PRIVATE=1` 额外拒绝私网段，确有环回需求（本机联调、嵌套 manager）设 `REMOTE_HOSTS_ALLOW_LOOPBACK=1`。校验对 DNS 解析出的每个 IP 逐一检查，并禁止跨到未授权目标的 3xx 重定向（最多跟随 3 跳）。
+- **CDP 命令白名单统一**：管理 API、注入脚本保存、自动注入守护、内联注入共用同一份 CDP 方法与域白名单（39 条命令）；保存含未授权命令的脚本直接返回 400（“不支持的 CDP 命令” / “域未授权”），守护线程遇到未授权命令只告警并跳过——不再出现「保存成功、执行时才失败」或绕过白名单的路径。
+- **接入令牌吊销方式**：`DELETE /api/link/token` 支持 query `?token=`、`X-Token` 请求头、JSON body `{"token":"..."}` 三种方式（优先级 query < header < body，空值吊销全部）；前端已改走请求体，令牌不再落入访问日志。
+- **远端响应大小上限**：manager 代理远端响应（普通 API、CDP /json、DevTools 静态资源、noVNC、抓屏回源）统一限制单次读取大小（默认 64MB，`REMOTE_MAX_BODY_BYTES` 可调），超限返回 413 而不是整份读进内存。
+- **镜像状态检测去重**：多个面板同时刷新镜像更新状态时只放一个真正的 GHCR 检查出去（single-flight），其余拿缓存或显示「检测中」，避免并发放大远端请求。
 
 **两种方式的关系**：环境变量 `REMOTE_HOSTS` 与面板接入的主机**合并生效**；同 id 时面板配置覆盖环境变量。环境变量配置的主机在界面上没有「删除」按钮，需在服务端修改并重建容器。令牌文件为 B 的 `/app/data/link_tokens.json`，远程主机列表为 A 的 `/app/data/remote_hosts.json`，都在 `./manager-data` 挂载下。
 
@@ -505,7 +525,7 @@ docker compose up -d
 改完代码可以先在本地跑一遍静态检查，确认没有低级错误再提交：
 
 ```bash
-python -m py_compile app/main.py app/devtools_core.py app/store_core.py app/scripts_core.py app/schedules_core.py app/hosts_core.py app/share_core.py app/scripts_builtin.py app/stealth.py   # 后端语法（含全部拆分模块）
+python -m py_compile app/main.py app/devtools_core.py app/store_core.py app/scripts_core.py app/schedules_core.py app/hosts_core.py app/share_core.py app/scripts_builtin.py app/stealth.py app/monitor_core.py app/deps.py   # 后端语法（含全部拆分模块）
 python -m unittest discover -s . -p "test_*.py"  # 全部 Python 测试（含 monitor/prefs 同步、WS 心跳、增量 pull、回放健壮性）
 python test_multihost.py                          # 多主机/鉴权自测（纯逻辑；装了 fastapi+httpx 会连 mock 远端跑完整集成测试）
 node test_devtools_ui.js                          # 原生 DevTools 入口/URL/语言热切换自检（需 npm i jsdom）
@@ -524,14 +544,16 @@ curl -fsS http://127.0.0.1:8000/api/health        # 启动后探针
 
 > 源码断言类测试通过 `test_support.py` / `test_support.js` 读取「逻辑源码视图」（main.py + 拆分模块拼接），
 > 因此 DevTools 纯逻辑拆到 `app/devtools_core.py` 后断言仍然有效。Dockerfile 用 `COPY app/ /app/`，
-> 新模块随 manager 镜像一起部署，启动命令 `uvicorn main:app` 不变。
+> 新模块随 manager 镜像一起部署，启动命令仍为 uvicorn（镜像 CMD 已显式 `--ws websockets-sansio`）。
+> 依赖安装：镜像与 CI 均按 `requirements.lock` 精确安装（本地建议 `pip install -r requirements.lock` 与镜像保持一致）；
+> `test_module_boundaries.py` 锁定模块导入兼容契约（含在 discover 中）。
 
 ## 故障排查
 
 | 症状 | 原因 | 处理 |
 |---|---|---|
-| CDP 一直"未响应"，端口连不上 | browser 用旧镜像，缺 `--user-data-dir`，Chrome 136+ 静默忽略远程调试参数 | 执行 `bash upgrade.sh`（会删旧容器并用新镜像重建） |
-| 切换实例画面仍是上一个 | 目标实例容器卡死，iframe 加载失败保留旧画面 | 新版面板会显示"画面无法连接"并可重试；执行 `bash upgrade.sh` 重建 |
+| CDP 一直"未响应"，端口连不上 | browser 用旧镜像，缺 `--user-data-dir`，Chrome 136+ 静默忽略远程调试参数 | 执行 `MANAGER_ID=<部署ID> bash upgrade.sh`（会删旧容器并用新镜像重建） |
+| 切换实例画面仍是上一个 | 目标实例容器卡死，iframe 加载失败保留旧画面 | 新版面板会显示"画面无法连接"并可重试；执行 `MANAGER_ID=<部署ID> bash upgrade.sh` 重建 |
 | noVNC 打开是目录列表 | Debian novnc 包无根目录 index.html | 面板已自动用 `/vnc_lite.html` 或 `/vnc.html`，勿手动访问根路径 |
 | VNC 一直显示 Connecting、看不到画面 | manager 的 WS 代理把浏览器发来的 RFB 二进制帧按文本帧转发，websockify 回 `Unsupported: Text frames are not supported` 并断连 | 新版代理对二进制帧显式用 BINARY opcode 转发，直连/同源代理均已实测完成 RFB 握手；确认已重建 manager |
 | 原生 DevTools 弹「Debugging connection was closed」且提示 `--remote-allow-origins`（打开窗口就立刻弹、DOM 树空白） | **最常见（Chrome 158+）**：`?ws=` 参数传了完整 `ws://host:port/path`，而 DevTools frontend 会自行补 `ws://` 前缀，拼成 `ws://ws//host...`，DNS 解析失败（`ERR_NAME_NOT_RESOLVED`）。该提示是 frontend 的通用误导文案，与 origin 无关。次因：缓存/画面区旧标签 ID 已关闭 → 上游返回 `No such target id` | 新版 `devToolsTarget()` 的 `?ws=` 只传 `主机:端口/路径`（`host[:port]/port/devtools/page/<tid>`，含 key 时后接 `?key=`），由 frontend 按页面协议自行补 `ws://`/`wss://`；另 `devResolveTid()` 用实时 `/targets` 校验标签。若升级后仍复现旧格式 URL，是浏览器缓存了旧 JS：manager 现已在代理 inspector.html 时注入脚本自动剥掉 `ws=` 协议前缀（旧缓存也能用），主页面也加了 `no-store`。重建 `cdp-manager` 后重新打开即可 |
@@ -543,9 +565,25 @@ curl -fsS http://127.0.0.1:8000/api/health        # 启动后探针
 | 无头实例点 VNC 没反应 | 无头模式没有 Xvfb/VNC 服务 | 属正常，切到「抓屏」模式 |
 | CDP 脚本执行时标签老被抢走 / 前台被切 | VNC 模式的新标签自动切换会激活目标标签 | VNC 导航条的「自动切」保持默认「关」；执行脚本前打开**屏幕锁**可连兜底激活一起禁止，解锁后自动恢复原设置。抓屏模式不激活浏览器前台 |
 | 老无头仍报 HeadlessChrome | manager 身份守护未挂上 | 确认 manager 已重建（守护代码在新版 manager 内），查看运行日志 `[身份伪装]` 条目；或改用新无头 headless-new |
-| 创建实例报镜像不存在 | 本地未拉取对应内核镜像，或 compose 仍用旧的 `cdp-browser-browser` | 执行 `bash upgrade.sh`（会 pull full/headless 两份镜像）；自定义部署需设 `BROWSER_IMAGE_FULL` / `BROWSER_IMAGE_HEADLESS` |
+| 创建实例报镜像不存在 | 本地未拉取对应内核镜像，或 compose 仍用旧的 `cdp-browser-browser` | 执行 `MANAGER_ID=<部署ID> bash upgrade.sh`（会 pull full/headless 两份镜像）；自定义部署需设 `BROWSER_IMAGE_FULL` / `BROWSER_IMAGE_HEADLESS` |
 | 持久目录删除报「实例正在使用」 | 有实例挂载了该 Volume | 先停止使用该目录的实例，再删除 |
 | 想彻底清理持久目录数据 | Volume 不会随容器自动删除 | 面板左侧「持久用户目录」点删除，或 `docker volume rm cdp-profile-*` |
+| 同一数据目录再起一个 manager 立即退出 | uvicorn 启动时对 `DATA_DIR/port_<端口>.lock` 加 flock 独占锁，防误起双实例（Docker 多容器共享数据卷同样生效） | 属预期防护：确认没有其它实例在跑再启动；锁随进程退出自动释放，文件系统不支持 flock 或目录不可写时只告警放行 |
+| WS 连接刚建立就被关闭（close code 1013） | 画面 / 远程 / DevTools / noVNC / 监控 WS 共享连接数上限被占满（`WS_MAX_CONNECTIONS`，默认 64） | 关闭多余面板 / 画面页释放名额，或调大该环境变量后重建 manager；连接异常退出会自动归还名额 |
+| 后端重启后前端每秒疯狂重连刷屏 | 旧版固定间隔重连 | 已改为**指数退避** 1s→2s→4s→8s→16s→30s 封顶（状态 WS 与抓屏页共用策略），连上即归零；抓屏页最多重试 5 次 |
+| 面板列表 / 画面偶发连不上（刷新后恢复） | 旧版启动时可能拿过期票据连状态 WS | 已修复：主面板先确保持有效短期票据再建连（含续期守卫）；重建 manager 并强刷页面 |
+| 快速连点同屏工具页标签，画面停在上一个标签 | 旧版 activate 请求未取消，晚到的旧响应把画面拽回旧标签 | 已修复：连点标签时用 AbortController 取消未返回的 activate 请求；重建 manager / 强刷页面 |
+| 想排查某个功能「好像没生效但没报错」 | 防御性 except 静默吞异常 | 已统一改为 `LOG_LEVEL=DEBUG` 可见 + `SWALLOWED_ERRORS` 计数器（按位置键名，如 `ws_state.ping_send`）；控制流不变，INFO 级别不增加噪音 |
+| 录制回放缺按键 / 结果不符 | `Ctrl+V` / 输入法组合输入无法完整录制 | 录制时已有提示；回放自动跳过并提示「已跳过 N 个无法回放的按键」，属预期行为 |
+| 审计日志 / 运行日志里疑似出现凭据 | 旧版个别路径可能带出 | 已在审计写入单点统一掩码（`token=` / `api_key:` / `Authorization: Bearer` 等形态；≤16 字符全掩，长值保留前 10 后 6 位），前端令牌列表同步复用该格式 |
+| 写接口报 500「内部异常」 | 旧版非法 JSON / 非对象 body 直接抛异常 | 已统一契约化 400（「请求体不是合法 JSON」/「请求体必须是 JSON 对象」），不再暴露内部异常 |
+| 定时任务偶发不执行 / 配置丢失 | 旧版保存 API 与后台 tick 并发读写同一文件 | 已统一为同一把锁 + 合并回写，「保存→到期执行」路径有端到端测试覆盖 |
+| 高频抓包 / 多标签时 manager CPU 偏高 | 旧版 DevTools 事件回放缓存取用线性扫描全部帧 | 已按 requestId 建骨架索引，重放语义不变（仍含 requestWillBeSent 骨架帧），取缓存不再线性扫描 |
+| profile 导出/导入的临时容器残留 | 异常退出曾遗留临时容器 | 临时容器已带专属标签，manager 启动时自动清理**本 manager** 超过 `TEMP_PROFILE_TTL`（默认 3600 秒）的残留；不碰运行实例与其它 MANAGER_ID |
+| 停止实例后 CDP 短暂仍可连（约 20 秒尾巴） | 旧版身份伪装守护退出最长阻塞 10 秒读 + 清理延迟 | 已修复：`stop()` 主动关闭 CDP WebSocket 立即打断阻塞读，无连接时调用安全；重建 manager 后生效 |
+| 多 manager 共享数据卷时 JSON 配置互覆/损坏 | 旧版持久化写固定 `.tmp` 文件名、无 fsync | `remote_hosts.json` / `link_tokens.json` / `share.json` 已改原子替换 + fsync，临时文件名带 pid+随机串，不互相覆盖 |
+| manager 启动报 docker 客户端初始化失败直接退出 | 旧版 import 期创建客户端无容错 | 已改惰性重试：Docker 暂不可用时仍能启动，首次真正用到时重连，仍失败返回 503 并给出明确错误 |
+| 同屏工具页没选标签时切语言报错 | 旧版 tid 为空直接调用激活逻辑 | 已加空守卫：语言下拉任何时刻都可用 |
 
 查看某个 browser 容器的日志（chrome 报错现在输出到 stdout，直接用 logs 即可）：
 
@@ -584,6 +622,14 @@ docker logs --tail 100 <容器名>
 
 默认配置使用 `--no-sandbox`、挂载宿主机 Docker socket，且 CDP/VNC 端口无认证。**仅限可信内网使用，禁止直接暴露到公网**。如需公网部署，须自行配置认证、防火墙与访问控制，由此产生的入侵、数据泄露等风险由部署者自负。
 
+生产部署建议（默认行为均不变，按需开启）：
+
+- **启用 `API_KEY`**：未启用时管理面板与所有管理 API 完全无需认证，而 manager 挂载了 `docker.sock`（≈宿主机 root）——任何能打开面板的人都能间接控制宿主机。在 `docker-compose.yml` 中取消 `API_KEY` 注释并设置强密钥。
+- **收紧 CDP/VNC 暴露面**：9222（CDP）与 6080（noVNC）只绑内网网卡，或置于带认证的反向代理之后；不要把实例端口直接映射到公网。
+- **跨主机聚合（SSRF 防护）**：远端 base 地址校验中，环回、链路本地与 `.internal` 主机名**默认拒绝**；私网地址默认放行（内网多 manager 是合法场景），设 `REMOTE_HOSTS_DENY_PRIVATE=1` 可额外拒绝私网段，确有环回需求（本机联调）设 `REMOTE_HOSTS_ALLOW_LOOPBACK=1`。校验对 DNS 解析出的每个 IP 逐一检查，并禁止跨到未授权目标的 3xx 重定向。
+- **凭据不落日志**：审计日志写入单点统一掩码各类凭据形态；接入令牌吊销改走请求体 / 请求头（不再进 URL query）；票据化保证 URL 不携带长期 key。
+- **供应链可复现**：基础镜像按 digest 固定（`debian:bookworm-slim@sha256:…`）、Python 依赖按 `requirements.lock` 精确安装、CI 第三方 Action 固定到 commit SHA、Chrome 自动更新走 Pull Request 人工合并——详见「部署」章节。
+
 ### 5. 其他
 
 作者与维护者有权拒绝为可疑或违规用途提供任何支持，并可随时修改或停止本项目的分发。若你不接受以上条款，请勿下载、部署或使用本项目；继续使用即视为已充分理解并同意本免责声明。
@@ -595,6 +641,8 @@ docker logs --tail 100 <容器名>
 - 三份镜像均由 GitHub Actions 自动构建推送至 ghcr.io；CI 里是三个独立步骤、独立构建缓存，改无头镜像不会重打完整镜像；同一分支的构建会排队，避免 `latest` 被旧 run 覆盖，也可在 Actions 页面手动触发重建。
 - 每次构建成功后 CI 会自动做两类回归：manager 镜像启动并探测核心接口；full/headless 浏览器镜像分别启动容器，用几种独立的 Python 客户端连接 CDP，验证导航、DOM 读取、JS 执行和截图。测试脚本只在 CI 运行，不进入运行时镜像，也不会在本地开发机安装测试依赖。
 - 创建实例时会扫描宿主机上所有 Docker 容器占用的端口，避让非本管理器创建的 9222/5900/6080 段端口。
-- 旧镜像名 `cdp-browser-browser:latest` 已弃用；升级时执行 `bash upgrade.sh` 会用新镜像重建实例容器。
+- 旧镜像名 `cdp-browser-browser:latest` 已弃用；升级请按「部署」章节执行 `MANAGER_ID=<部署ID> bash upgrade.sh`（脚本会先做代码版本检查与镜像 digest 快照，删容器前需确认），或参考其中等价的手动命令。
 - GHCR 仓库名必须全小写，因此镜像路径使用 `forallcodesouls`（对应 GitHub 账号 `ForAllCodeSouls`）。
 - 若 GHCR 镜像为私有，先执行 `docker login ghcr.io -u ForAllCodeSouls` 再启动。
+- 前端 localStorage 配置项键名与旧版本**完全一致**（M-63 收敛为 `CDMP_CONST` 常量引用，存储键值一个字符未改）：升级后老用户的密钥、语言、分组、监控清单等全部照常可读。
+- 第 3+4/5 批改动说明已并入本文对应章节：后端（M-10/11/29/32/34/35/36/37/40/41/43/44/47/50/52 补充口径、`monitor_core.py` / `deps.py` 拆分、`SWALLOWED_ERRORS` 可观测性），前端（`00-shared.js` 共享层、i18n 全量 63→586+ 条、M-52/53/57 稳定性、转义统一、无障碍与响应式 CSS）。

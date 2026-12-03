@@ -22,8 +22,24 @@ except ImportError:
     from scripts_builtin import BUILTIN_SCRIPTS, BUILTIN_MAP, get_script
 
 
+if __package__:
+    from .deps import get_deps
+else:
+    from deps import get_deps
+
+# M-46：显式依赖边界（详见 deps.py）。
+REQUIRED_DEPS = (
+    "ALLOWED_CDP_DOMAINS", "ALLOWED_CDP_METHODS", "INJECTIONS", "LOCK", "WATCHERS",
+    "audit", "cdp_command", "cdp_http", "container_ip_by_id", "get_instance",
+    "log", "run_in_threadpool", "store_load", "store_save", "valid_target_id",
+)
+
+
 def _m():
-    """延迟拿到 main 模块对象（兼容 `import main` 与 `import app.main`）。"""
+    """兼容层：优先用 main 显式绑定的受限依赖视图，未绑定时回退旧反射。"""
+    deps = get_deps(sys.modules[__name__])
+    if deps is not None:
+        return deps
     return sys.modules.get("app.main") or sys.modules["main"]
 
 
@@ -94,7 +110,11 @@ def cdp_ws_call(url: str, method: str, params: dict = None,
 
 def apply_inject_script(sid: str, tid: str, script: dict, mode: str) -> dict:
     if script.get("kind") == "cdp":
-        result = _m().cdp_command(sid, tid, script["method"], script.get("params") or {})
+        method = str(script.get("method") or "")
+        # CDP 白名单统一（M-11）：脚本通道与 /api/cdp 主端点共用同一边界
+        if method not in _m().ALLOWED_CDP_METHODS:
+            raise RuntimeError("脚本使用了未授权的 CDP 命令: " + (method or "(空)"))
+        result = _m().cdp_command(sid, tid, method, script.get("params") or {})
         return {"identifier": "", "result": result, "mode": "cdp"}
     source = script.get("code", "")
     if not source.strip():
@@ -150,7 +170,13 @@ def inject_watch_loop(sid: str, script_ids: list, stop_event: threading.Event):
                         continue
                     try:
                         if script.get("kind") == "cdp":
-                            send(script["method"], script.get("params") or {}, session_id=session)
+                            method = str(script.get("method") or "")
+                            if method not in _m().ALLOWED_CDP_METHODS:
+                                _m().log.warning(
+                                    "守护注入跳过未授权 CDP 命令 %s: %s", script_id, method
+                                )
+                                continue
+                            send(method, script.get("params") or {}, session_id=session)
                         else:
                             send("Page.addScriptToEvaluateOnNewDocument",
                                  {"source": script.get("code", "")}, session_id=session)
@@ -259,8 +285,10 @@ async def api_inject_scripts_save(request: Request):
         item["code"] = code
     else:
         method = str(payload.get("method", "") or "").strip()
-        if not method or "." not in method:
-            raise HTTPException(status_code=400, detail="CDP 命令格式不合法")
+        # 存自定义脚本时校验 method 格式与域（M-11）：执行时还会按精确 method 校验
+        domain = method.split(".", 1)[0] if "." in method else ""
+        if not method or "." not in method or domain not in _m().ALLOWED_CDP_DOMAINS:
+            raise HTTPException(status_code=400, detail="CDP 命令格式不合法或域未授权")
         item["method"] = method
         item["params"] = payload.get("params") or {}
     data = load_inject_scripts()
@@ -302,11 +330,15 @@ async def api_inject(sid: str, request: Request):
         script = {"id": "custom-inline", "name": "临时脚本", "kind": "js", "code": code}
     elif payload.get("method") and payload.get("kind") == "cdp":
         # 远程主机场景下脚本库可能不在目标 manager 上，前端会随请求带上完整定义。
+        inline_method = str(payload["method"])
+        # 内联 CDP 命令同样过统一白名单（M-11），不再直通
+        if inline_method not in _m().ALLOWED_CDP_METHODS:
+            raise HTTPException(status_code=400, detail="不支持的 CDP 命令: " + inline_method)
         script = {
             "id": script_id or "custom-inline",
             "name": str(payload.get("name") or "临时 CDP 命令"),
             "kind": "cdp",
-            "method": str(payload["method"]),
+            "method": inline_method,
             "params": payload.get("params") or {},
         }
     if not script:

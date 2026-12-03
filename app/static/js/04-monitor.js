@@ -42,11 +42,11 @@
         function monitorHostBases() {
             const bases = [""];
             for (const h of (hosts || [])) {
-                if (h && h.id && h.id !== "local") bases.push("/remote/" + encodeURIComponent(h.id));
+                if (h && h.id && h.id !== CDMP_CONST.HOST_LOCAL) bases.push("/remote/" + encodeURIComponent(h.id));
             }
             return bases;
         }
-        const MONITOR_REV_KEY = "cdpManagerMonitorRev";
+        const MONITOR_REV_KEY = CDMP_CONST.STORAGE.monitorRev;
         function loadMonitorRev() {
             try { return Math.max(0, Number(localStorage.getItem(MONITOR_REV_KEY)) || 0); } catch (e) { return 0; }
         }
@@ -228,6 +228,8 @@
             } catch (e) {}
         }
         // 连本机 /ws/state：任一台 manager 清单写入后立即收到，无需等 5 秒轮询。
+        // M-52：断线重连指数退避 1s→2s→4s→8s…（上限 30s），连上后重置。
+        let stateWsRetryDelay = 1000;
         function connectStateWs() {
             if (stateWs && (stateWs.readyState === 0 || stateWs.readyState === 1)) return;
             if (authRequired && !apiKey) return;
@@ -238,6 +240,7 @@
             let ws;
             try { ws = new WebSocket(url); } catch (e) { scheduleStateWsRetry(); return; }
             stateWs = ws;
+            ws.onopen = () => { stateWsRetryDelay = 1000; };  // 连上后回到最短退避
             ws.onmessage = ev => {
                 let msg;
                 try { msg = JSON.parse(ev.data); } catch (e) { return; }
@@ -261,7 +264,9 @@
         }
         function scheduleStateWsRetry() {
             if (stateWsManualClose || stateWsRetry) return;
-            stateWsRetry = setTimeout(() => { stateWsRetry = null; connectStateWs(); }, 3000);
+            const delay = stateWsRetryDelay;
+            stateWsRetryDelay = Math.min(30000, delay * 2);
+            stateWsRetry = setTimeout(() => { stateWsRetry = null; connectStateWs(); }, delay);
         }
         function loadMonitorView() {
             try { return localStorage.getItem(MONITOR_VIEW_KEY) === "1"; } catch (e) { return false; }
@@ -326,13 +331,13 @@
         function syncMonitorCards() {
             if (!monitorViewOpen) return;
             for (const sid of Object.keys(monitorCards)) {
-                if (!monitorSids.includes(sid) || !instances[sid] || instances[sid].status !== "running") {
+                if (!monitorSids.includes(sid) || !instances[sid] || instances[sid].status !== CDMP_CONST.STATUS_RUNNING) {
                     destroyMonitorCard(sid);
                 }
             }
             for (const sid of monitorSids) {
                 const inst = instances[sid];
-                if (!inst || inst.status !== "running") continue;
+                if (!inst || inst.status !== CDMP_CONST.STATUS_RUNNING) continue;
                 if (monitorCards[sid]) continue;
                 createMonitorCard(sid, inst);
             }
@@ -357,7 +362,7 @@
             card.innerHTML =
                 '<div class="mon-card-head">' +
                     '<span class="msid">' + esc(sid.slice(0, 8)) + '</span>' +
-                    (inst.host && inst.host !== "local" ? '<span class="badge host">' + esc(inst.host_name || inst.host) + '</span>' : '') +
+                    (inst.host && inst.host !== CDMP_CONST.HOST_LOCAL ? '<span class="badge host">' + esc(inst.host_name || inst.host) + '</span>' : '') +
                     '<span class="mstatus">连接中…</span>' +
                     '<button title="从监控面板移除" onclick="toggleMonitorSid(' + jsArg(sid) + ')">移除</button>' +
                 '</div>' +
@@ -440,6 +445,6 @@
                 const inst = instances[sid];
                 if (!inst) continue;
                 const card = monitorCards[sid].el;
-                card.classList.toggle("gone", inst.status !== "running");
+                card.classList.toggle("gone", inst.status !== CDMP_CONST.STATUS_RUNNING);
             }
         }

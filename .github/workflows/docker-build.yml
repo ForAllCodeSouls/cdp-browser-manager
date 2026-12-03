@@ -25,7 +25,8 @@ jobs:
       full: ${{ steps.filter.outputs.full }}
       headless: ${{ steps.filter.outputs.headless }}
     steps:
-      - uses: actions/checkout@v4
+      # Action pin：actions/checkout v4 @ 11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
       - name: 计算各镜像是否需要重建
@@ -67,19 +68,37 @@ jobs:
       packages: write
       contents: read
     steps:
+      # Action pin：actions/checkout v4 @ 11d5960a326750d5838078e36cf38b85af677262
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
+      # Action pin：docker/login-action v3 @ c94ce9fb468520275223c153574b00df6fe4bcc9
       - name: Login GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # 版本化 tag：从 Dockerfile.browser 读取 CHROME_VERSION，让 full/headless
+      # 镜像随内核版本打 tag（如 :158.0.8127.91），不再只有漂移的 :latest。
+      # manager 镜像无独立版本号来源，保持 :latest（升级回滚靠 upgrade.sh 的 digest 快照）。
+      - name: 读取 Chrome 版本用于版本化 tag
+        id: chrome
+        run: |
+          set -euo pipefail
+          VER=$(grep -oP '^ARG CHROME_VERSION=\K[^ ]+' Dockerfile.browser)
+          if [ -z "$VER" ]; then
+            echo "FATAL: 无法从 Dockerfile.browser 读取 ARG CHROME_VERSION，拒绝构建以免打出错误 tag。" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "Chrome 版本: $VER"
+
+      # Action pin：docker/build-push-action v6 @ 10e90e3645eae34f1e60eeb005ba3a3d33f178e8
       - name: Build & Push manager
         if: needs.changes.outputs.manager == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
           context: .
           file: ./Dockerfile.manager
@@ -89,14 +108,17 @@ jobs:
           cache-from: type=gha,scope=manager
           cache-to: type=gha,mode=max,scope=manager
 
+      # Action pin：docker/build-push-action v6 @ 10e90e3645eae34f1e60eeb005ba3a3d33f178e8
       - name: Build & Push browser (full)
         if: needs.changes.outputs.full == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
           context: .
           file: ./Dockerfile.browser
           push: true
-          tags: ghcr.io/forallcodesouls/cdp-browser-full:latest
+          tags: |
+            ghcr.io/forallcodesouls/cdp-browser-full:latest
+            ghcr.io/forallcodesouls/cdp-browser-full:${{ steps.chrome.outputs.version }}
           cache-from: type=gha,scope=browser-full
           cache-to: type=gha,mode=max,scope=browser-full
           # 关掉 provenance 证明：它每次构建都带时间戳，即使层完全相同也会让
@@ -104,14 +126,17 @@ jobs:
           provenance: false
 
       # 两份镜像独立构建：改无头内核只跑这一步，不会重打完整镜像
+      # Action pin：docker/build-push-action v6 @ 10e90e3645eae34f1e60eeb005ba3a3d33f178e8
       - name: Build & Push browser (headless)
         if: needs.changes.outputs.headless == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
           context: .
           file: ./Dockerfile.browser-headless
           push: true
-          tags: ghcr.io/forallcodesouls/cdp-browser-headless:latest
+          tags: |
+            ghcr.io/forallcodesouls/cdp-browser-headless:latest
+            ghcr.io/forallcodesouls/cdp-browser-headless:${{ steps.chrome.outputs.version }}
           cache-from: type=gha,scope=browser-headless
           cache-to: type=gha,mode=max,scope=browser-headless
           provenance: false
@@ -128,8 +153,9 @@ jobs:
       contents: read
       packages: read
     steps:
+      # Action pin：docker/login-action v3 @ c94ce9fb468520275223c153574b00df6fe4bcc9
       - name: Login GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -190,16 +216,19 @@ jobs:
           - mode: headless-new
             image: ghcr.io/forallcodesouls/cdp-browser-full:latest
     steps:
+      # Action pin：actions/checkout v4 @ 11d5960a326750d5838078e36cf38b85af677262
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
+      # Action pin：actions/setup-python v5 @ a26af69be951a213d495a4c3e4e4022e16d87065
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.11'
 
+      # Action pin：docker/login-action v3 @ c94ce9fb468520275223c153574b00df6fe4bcc9
       - name: Login GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -229,9 +258,16 @@ jobs:
           exit 1
 
       - name: Install Python test dependencies
+        # M-78：全部钉死精确版本，消除上游 breaking change 造成 CI 假红的漂移窗口。
+        # 升级这些版本时应与本地实测联动（跑一轮 python-library-tests 再提交）。
         run: |
           python -m pip install --upgrade pip
-          python -m pip install requests websocket-client playwright selenium pydoll-python
+          python -m pip install \
+            requests==2.34.2 \
+            websocket-client==1.9.2 \
+            playwright==1.65.3 \
+            selenium==4.54.0 \
+            pydoll-python==3.0.1
 
       - name: Run Python library tests
         run: |
@@ -251,18 +287,22 @@ jobs:
     permissions:
       contents: read
     steps:
+      # Action pin：actions/checkout v4 @ 11d5960a326750d5838078e36cf38b85af677262
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
+      # Action pin：actions/setup-python v5 @ a26af69be951a213d495a4c3e4e4022e16d87065
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.11'
 
       - name: Install test dependencies
+        # M-26/M-78：与 Dockerfile.manager 一致改用 requirements.lock 精确安装，
+        # 保证 CI 与镜像内依赖完全一致；httpx 仅测试用，单独钉死。
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt httpx
+          python -m pip install -r requirements.lock httpx==0.28.1
 
       - name: Run multihost / auth tests
         run: python test_multihost.py

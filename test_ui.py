@@ -475,7 +475,8 @@ class IntegratedDevToolsPageTests(unittest.TestCase):
     def test_language_hot_switch(self):
         # 顶栏语言下拉 + 主应用 cdpLang 同源；切语言只改 devFrame src，不刷整页、不新窗口。
         self.assertIn('id="langSelect"', self.page)
-        self.assertIn('LANG_STORAGE = "cdpLang"', self.page)
+        # M-63：键名走共享常量，值仍是 cdpLang（由 test_multihost 常量守卫用例兜底）。
+        self.assertIn('LANG_STORAGE = CDMP_CONST.STORAGE.lang', self.page)
         self.assertIn('$("langSelect").addEventListener("change"', self.page)
         self.assertIn('cdmp_lang=', self.page)
         self.assertNotIn("window.open", self.page)
@@ -517,15 +518,15 @@ class PreviewModeTests(unittest.TestCase):
     def test_full_kernel_effective_mode_respects_saved_choice(self):
         eff = JS.split("function effectiveMode(i)")[1].split("function ")[0]
         # 有头实例读 settings.preview（记住上次选择），无头固定 cast。
-        self.assertIn('if (isHeadless(i)) return "cast";', eff)
-        self.assertIn('return settings.preview === "cast" ? "cast" : "vnc";', eff)
+        self.assertIn('if (isHeadless(i)) return CDMP_CONST.PREVIEW_CAST;', eff)
+        self.assertIn('return settings.preview === CDMP_CONST.PREVIEW_CAST ? CDMP_CONST.PREVIEW_CAST : CDMP_CONST.PREVIEW_VNC;', eff)
         self.assertNotIn('return "vnc";\n        }', eff)
 
     def test_set_preview_allows_full_kernel_switch(self):
         sp = JS.split("function setPreview(mode)")[1].split("function ")[0]
         # 不再对完整内核一刀切拦截；只拦无头实例切 VNC。
         self.assertNotIn("完整内核固定用 VNC", sp)
-        self.assertIn('if (mode === "vnc" && isHeadless(sel))', sp)
+        self.assertIn('if (mode === CDMP_CONST.PREVIEW_VNC && isHeadless(sel))', sp)
         self.assertIn("settings.preview = mode;", sp)
         self.assertIn("localStorage.setItem(SETTINGS_KEY", sp)
 
@@ -540,8 +541,8 @@ class PreviewModeTests(unittest.TestCase):
 
     def test_default_preview_is_vnc(self):
         # 默认完整浏览器；loadSettings 会读回上次保存的 cast/vnc。
-        self.assertIn('preview: s.preview === "cast" ? "cast" : "vnc",', JS)
-        self.assertIn('preview: "vnc"', JS)
+        self.assertIn('preview: s.preview === CDMP_CONST.PREVIEW_CAST ? CDMP_CONST.PREVIEW_CAST : CDMP_CONST.PREVIEW_VNC,', JS)
+        self.assertIn('preview: CDMP_CONST.PREVIEW_VNC', JS)
 
 
 if __name__ == "__main__":

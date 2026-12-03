@@ -1,0 +1,42 @@
+# requirements.lock — 精确依赖锁（M-26/D08）
+# 生成方式：pip install --dry-run --ignore-installed --report -r requirements.txt
+# 后取解析结果全量闭包（2026-12-02，本地解析环境 Python 3.13 / pip 26.1）。
+#
+# 与 requirements.txt 的关系：
+#   - requirements.txt 是"宽松上界"（人类可读的意图约束），requirements.lock 是
+#     "精确版本"（可复现构建的事实）。两者必须同步维护：改 requirements.txt 的
+#     约束后，按上面命令重新生成 lock 并提交。
+#   - Dockerfile.manager 只用 lock 安装；requirements.txt 供人阅读与解析器约束。
+#   - CI（multihost-tests / 本地自检）同样用 lock 安装，保证三处依赖一致。
+#
+# 注意：
+#   - pywin32==312 已剔除：它是 docker SDK 的 Windows 专属依赖（sys_platform
+#     环境标记），Linux 容器内不会安装，写入 lock 反而会让镜像构建失败。
+#   - 目标解释器：Debian bookworm（Python 3.11，Dockerfile.manager）与 CI
+#     setup-python 3.11。所有锁定版本均支持 3.11。
+#
+# ---- 直接依赖（对应 requirements.txt 的 7 条约束）----
+fastapi==0.163.2
+uvicorn==0.55.0
+websockets==15.0.1
+jinja2==3.1.6
+docker==7.2.0
+starlette==0.52.1
+websocket-client==1.9.2
+# ---- 传递依赖（解析器闭包，勿手改）----
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+click==8.5.1
+h11==0.16.0
+idna==3.20
+markupsafe==3.0.4
+opentelemetry-api==1.45.3
+pydantic==2.14.4
+pydantic-core==2.50.5
+requests==2.34.2
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+urllib3==2.8.0

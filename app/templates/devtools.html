@@ -111,6 +111,7 @@
     </section>
 </div>
 
+<script src="/static/js/00-shared.js"></script>
 <script>
 /* 同屏开发者工具页：套皮壳，内部仍是 CDP 原生 DevTools（inspector.html?ws=）。
    本页不改 DevTools 本体，只负责：画面 + DevTools 并排、标签栏联动、dock/折叠/拖拽。
@@ -122,8 +123,8 @@
     const QS = new URLSearchParams(location.search);
     const SID = QS.get("sid") || "";
     const TID_HINT = QS.get("tid") || "";
-    const KEY_STORAGE = "cdpManagerApiKey";
-    const LANG_STORAGE = "cdpLang";
+    const KEY_STORAGE = CDMP_CONST.STORAGE.apiKey;
+    const LANG_STORAGE = CDMP_CONST.STORAGE.lang;
     let apiKey = QS.get("key") || "";
     let urlTicket = QS.get("ticket") || "";
     // DevTools 界面语言：跟随主应用 cdpLang；切语言只重载右侧 DevTools iframe，
@@ -144,38 +145,19 @@
     let uiTicket = { v: urlTicket, exp: urlTicket ? Date.now() + 60000 : 0, ttl: 60 };
     let uiTicketTimer = null;
     let uiTicketPending = null;
-    function ticketValid() { return !!(uiTicket.v && Date.now() < uiTicket.exp); }
+    // M-62：票据判定/写入/守卫/续期由 CDMP_SHARED 单点实现，本页仅保留状态变量。
+    function ticketValid() { return CDMP_SHARED.ticketValid(uiTicket); }
     function scheduleTicketRenewal() {
-        if (uiTicketTimer) clearTimeout(uiTicketTimer);
-        if (!apiKey) return;
-        // TTL 过半续期，保证任意时刻重载 iframe 都有有效票据可拼；失败时稍后再试。
-        const wait = ticketValid()
-            ? Math.max(5000, Math.floor((uiTicket.exp - Date.now()) / 2))
-            : 30000;
-        uiTicketTimer = setTimeout(refreshTicket, wait);
+        uiTicketTimer = CDMP_SHARED.scheduleRenewal(uiTicket, !!apiKey, refreshTicket, uiTicketTimer);
     }
     async function refreshTicket() {
         if (!apiKey) return;                 // 无 key 可换票：沿用 URL 票据或免鉴权
         if (uiTicketPending) return uiTicketPending;  // in-flight 守卫，避免旧票覆盖新票
-        uiTicketPending = (async function () {
-            try {
-                const res = await fetch("/api/ticket", {
-                    method: "POST", headers: authHeaders()
-                });
-                if (res.ok) {
-                    const r = await res.json();
-                    if (r && r.ticket) {
-                        uiTicket.v = r.ticket;
-                        uiTicket.ttl = Math.max(10, parseInt(r.ttl, 10) || 60);
-                        uiTicket.exp = Date.now() + uiTicket.ttl * 1000;
-                    }
-                }
-            } catch (e) { /* 远端 / 无票据接口：回退 key，不中断 DevTools */ }
-            finally {
-                uiTicketPending = null;
-                scheduleTicketRenewal();
-            }
-        })();
+        uiTicketPending = CDMP_SHARED.refreshTicket(uiTicket, apiKey, async function () {
+            const res = await fetch("/api/ticket", { method: "POST", headers: authHeaders() });
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return res.json();
+        }, { onFinally: scheduleTicketRenewal }).finally(function () { uiTicketPending = null; });
         return uiTicketPending;
     }
     // 切标签 / 切语言 / 断线重连都会重载 iframe：重载前确认票据还有效，
@@ -196,18 +178,13 @@
     let tabs = [];
     let devToken = 0;
 
-    function esc(s) {
-        return String(s == null ? "" : s).replace(/[&<>"']/g, c =>
-            ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-    }
-    function authHeaders() { return apiKey ? { "X-API-Key": apiKey } : {}; }
+    function esc(s) { return CDMP_SHARED.esc(s); }
+    function authHeaders() { return CDMP_SHARED.authHeaders(apiKey); }
     function keyQuery(url) {
         const useTicket = ticketValid();
         if (!useTicket && !apiKey) return url;
         // 有效票据优先拼 ticket=；换不到票据（含远端跨源）时回退 key=，行为与旧版一致。
-        const k = useTicket ? "ticket" : "key";
-        const v = useTicket ? uiTicket.v : apiKey;
-        return url + (url.includes("?") ? "&" : "?") + k + "=" + encodeURIComponent(v);
+        return CDMP_SHARED.keyQuery(url, apiKey, uiTicket);
     }
     function scopeUrl(url) {
         // 实例级 API 与按端口的 DevTools 标签 API 都挂在实例所在主机上：
@@ -218,25 +195,31 @@
         const m = s.match(/^\/(?:api\/)?instance\/([^/?]+)/) || s.match(/^\/api\/devtools\//);
         if (!m || !inst) return url;
         const host = inst.host;
-        return host && host !== "local"
+        return host && host !== CDMP_CONST.HOST_LOCAL
             ? "/remote/" + encodeURIComponent(host) + s : s;
     }
+    let authExpiredShown = false;
+    function notifyAuthExpired() {
+        if (authExpiredShown) return;
+        authExpiredShown = true;
+        // 本页没有 toast 组件，用 alert + 控制台双通道提示，避免静默失败。
+        try { window.alert("凭证已过期，请刷新页面"); } catch (e) {}
+        console.warn("[devtools] 凭证已过期，请刷新页面");
+    }
+    // M-62：网络/鉴权/超时统一由共享层实现，这里只保留本页 401 提示语义。
     async function api(url, options = {}, timeoutMs = 15000) {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-        try {
-            const res = await fetch(keyQuery(scopeUrl(url)), {
-                ...options,
-                headers: { ...(options.headers || {}), ...authHeaders() },
-                signal: ctrl.signal,
-            });
-            if (!res.ok) {
-                let detail = "";
-                try { detail = (await res.json()).detail || ""; } catch (e) {}
-                throw new Error(detail || ("HTTP " + res.status));
+        return CDMP_SHARED.requestJson(url, options, timeoutMs, {
+            apiKey: apiKey, scopeUrl: scopeUrl, keyQuery: keyQuery,
+            on401: async function () {
+                if (!apiKey || String(url).indexOf("/api/ticket") !== -1) return;
+                // R2-05：票据过期会 401；先换票，换不到就明确提示刷新。
+                await refreshTicket();
+                if (!ticketValid()) {
+                    notifyAuthExpired();
+                    throw new Error("凭证已过期，请刷新页面");
+                }
             }
-            return await res.json();
-        } finally { clearTimeout(timer); }
+        });
     }
     function setState(text, cls) {
         const el = $("state");
@@ -262,7 +245,7 @@
         if (!inst) return "";
         const port = inst.debug_port;
         if (!port) return "";
-        const prefix = (inst.host && inst.host !== "local")
+        const prefix = (inst.host && inst.host !== CDMP_CONST.HOST_LOCAL)
             ? "/remote/" + encodeURIComponent(inst.host) : "";
         const wsPath = keyQuery(location.host + prefix + "/" + port +
             "/devtools/page/" + targetTid);
@@ -276,26 +259,53 @@
     /* 切换目标：先激活标签（避免后台冻结导致 Network 抓不到请求），
        再更新画面与 DevTools 两侧 iframe。DevTools 切换调试目标只能重新加载前端，
        这是 Chrome 原生固有限制（换目标即换 ws 绑定）。 */
-    function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+    // 可取消等待：切标签时旧请求即使已返回，也必须停止后续 iframe 重载。
+    function sleep(ms, signal) {
+        return new Promise(function (resolve, reject) {
+            if (signal && signal.aborted) {
+                const e = new Error("请求已取消"); e.name = "AbortError"; reject(e); return;
+            }
+            const timer = setTimeout(function () {
+                if (signal) signal.removeEventListener("abort", onAbort);
+                resolve();
+            }, ms);
+            function onAbort() {
+                clearTimeout(timer);
+                const e = new Error("请求已取消"); e.name = "AbortError"; reject(e);
+            }
+            if (signal) signal.addEventListener("abort", onAbort, { once: true });
+        });
+    }
 
     /* 激活标签：Chrome 把后台标签切到前台需要一点时间，activate 接口返回后
        立即连 DevTools 仍可能连到冻结标签，Network 会显示「此标签页不活跃」。
-       因此激活后等一拍再接；devToken 防止连续快速切换时旧结果覆盖新标签。 */
-    async function activateAndWait(targetTid) {
+       因此激活后等一拍再接；M-53 用 AbortController 取消旧 activate 请求，
+       避免连续快速切换时旧标签抢占前台（devToken 继续兜住异步结果）。 */
+    let devActivateCtrl = null;
+    async function activateAndWait(targetTid, ctrl) {
         if (!targetTid) return;
         try {
             await api("/api/instance/" + encodeURIComponent(SID) +
-                "/targets/" + encodeURIComponent(targetTid) + "/activate", { method: "POST" });
-            await sleep(300);
-        } catch (e) { /* 激活失败不阻断，headless 下可能不支持 */ }
+                "/targets/" + encodeURIComponent(targetTid) + "/activate",
+                { method: "POST", signal: ctrl ? ctrl.signal : undefined });
+            await sleep(300, ctrl ? ctrl.signal : undefined);
+        } catch (e) {
+            if (e && e.name === "AbortError") return;  // 被新切换取消：旧请求结果直接丢弃
+            /* 激活失败不阻断，headless 下可能不支持 */
+        }
     }
 
     async function switchTo(targetTid) {
         if (!inst || !targetTid) return;
+        if (devActivateCtrl) devActivateCtrl.abort();  // 先取消上一次 activate，防止旧标签后到抢前台
+        const ctrl = new AbortController();
+        devActivateCtrl = ctrl;
         const token = ++devToken;
         await ensureTicket();   // 切标签重载两侧 iframe 前先确认票据有效
-        await activateAndWait(targetTid);
-        if (token !== devToken) return;   // 期间又切到别的标签，放弃这次旧结果
+        if (token !== devToken) return;  // 等票据期间又切了别的标签，不再发 activate
+        await activateAndWait(targetTid, ctrl);
+        if (devActivateCtrl === ctrl) devActivateCtrl = null;
+        if (token !== devToken || ctrl.signal.aborted) return;  // 期间又切到别的标签，放弃这次旧结果
         tid = targetTid;
         renderTabs();
         const sUrl = stageUrl(tid);
@@ -415,6 +425,7 @@
     $("langSelect").value = uiLang;
     $("langSelect").addEventListener("change", async function () {
         const next = this.value;
+        if (!tid) return;   // R2-08-③：标签还没就绪时别把空 tid 拼进 iframe URL
         if (next === uiLang) return;
         uiLang = next;
         try { localStorage.setItem(LANG_STORAGE, uiLang); } catch (e) {}

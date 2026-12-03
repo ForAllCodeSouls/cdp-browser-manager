@@ -13,19 +13,19 @@
         }
 
         function effectiveMode(i) {
-            if (!i) return "vnc";
+            if (!i) return CDMP_CONST.PREVIEW_VNC;
             // 完整内核默认 VNC 整窗（可见浏览器标签栏/地址栏），但尊重用户上次选择：
             // settings.preview 存 localStorage，选过 cast 就用 cast，否则用 vnc。
             // CDP screencast 协议上只能抓网页视口，抓不到浏览器自身的标签栏/地址栏。
             // 无头实例没有 X11 / VNC 服务，只能用 CDP 抓屏（仅网页视口，客观限制）。
-            if (isHeadless(i)) return "cast";
-            return settings.preview === "cast" ? "cast" : "vnc";
+            if (isHeadless(i)) return CDMP_CONST.PREVIEW_CAST;
+            return settings.preview === CDMP_CONST.PREVIEW_CAST ? CDMP_CONST.PREVIEW_CAST : CDMP_CONST.PREVIEW_VNC;
         }
 
         function setPreview(mode) {
             const sel = selectedSid ? instances[selectedSid] : null;
             // 无头实例没有 VNC 服务，不允许切到 VNC。
-            if (mode === "vnc" && isHeadless(sel)) {
+            if (mode === CDMP_CONST.PREVIEW_VNC && isHeadless(sel)) {
                 toast("无头实例没有 VNC 服务，只能用抓屏（仅网页视口）", "error");
                 return;
             }
@@ -49,10 +49,10 @@
         // 按「画面模式 + 画质档位 + 抓屏方式」给出一句建议，帮用户快速判断当前组合是否合适。
         function qualityHint(mode, q, captureMode, snapRate) {
             const rateText = { fast: "0.2 秒", normal: "0.5 秒", eco: "1 秒" }[snapRate] || "0.5 秒";
-            if (mode === "cast" && captureMode === "snap") {
+            if (mode === CDMP_CONST.PREVIEW_CAST && captureMode === CDMP_CONST.CAPTURE_SNAP) {
                 return "仅网页内容 · 定时抓图每 " + rateText + "，不依赖变化推帧";
             }
-            if (mode === "cast" && captureMode === "cast") {
+            if (mode === CDMP_CONST.PREVIEW_CAST && captureMode === CDMP_CONST.CAPTURE_CAST) {
                 return "仅网页内容 · 变化推帧 + 每 " + rateText + " 保底抓帧，静止页不冻结";
             }
             const byMode = {
@@ -70,7 +70,7 @@
             return (byMode[mode] || byMode.cast)[q] || "";
         }
         function setQuality(q) {
-            if (!["low", "medium", "high"].includes(q)) return;
+            if (!CDMP_CONST.QUALITY_VALUES.includes(q)) return;
             if (settings.quality === q) return;
             settings.quality = q;
             try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (e) {}
@@ -108,11 +108,11 @@
             render();
             const results = [];
             let anyOk = false;
-            const targets = [{ id: "local", name: "本机" }].concat(
-                hosts.filter(h => h.id && h.id !== "local")
+            const targets = [{ id: CDMP_CONST.HOST_LOCAL, name: "本机" }].concat(
+                hosts.filter(h => h.id && h.id !== CDMP_CONST.HOST_LOCAL)
             );
             for (const h of targets) {
-                const url = h.id === "local"
+                const url = h.id === CDMP_CONST.HOST_LOCAL
                     ? "/api/vnc-refresh"
                     : "/remote/" + encodeURIComponent(h.id) + "/api/vnc-refresh";
                 try {
@@ -186,10 +186,10 @@
         // 自己的目录（后端转发创建时会由远端 manager 挂它宿主机上的卷），否则用户
         // 选远程后这里永远是本机列表，本机又没有目录就显示「无可用目录」。
         async function refreshReuseOptions() {
-            const host = $("createHost") ? $("createHost").value : "local";
+            const host = $("createHost") ? $("createHost").value : CDMP_CONST.HOST_LOCAL;
             const hint = $("reuseHint");
             let pool;
-            if (host === "local") {
+            if (host === CDMP_CONST.HOST_LOCAL) {
                 pool = profiles.filter(p => !p.used_by);
                 hint.textContent = "被运行中实例占用的目录不会出现在列表里。";
             } else {
@@ -227,7 +227,7 @@
                 if (!profileName) { toast("没有可复用的目录，请先新建持久目录", "error"); return; }
             }
             const browserMode = $("createBrowser").value;
-            const createHost = $("createHost") ? $("createHost").value : "local";
+            const createHost = $("createHost") ? $("createHost").value : CDMP_CONST.HOST_LOCAL;
             setBusy(true);
             const btn = $("btnConfirmCreate");
             const original = btn.textContent;
@@ -237,13 +237,13 @@
                 // 挡 409，但前端先拦下能给出更明确的提示，不用白跑一趟。
                 if (profileMode === "persistent") {
                     try {
-                        const listUrl = createHost !== "local"
+                        const listUrl = createHost !== CDMP_CONST.HOST_LOCAL
                             ? "/remote/" + encodeURIComponent(createHost) + "/api/profiles"
                             : "/api/profiles";
                         const check = await api(listUrl, {}, 10000);
                         const cur = (check.profiles || []).find(p => p.name === profileName);
                         if (cur && cur.used_by) {
-                            toast((createHost !== "local" ? "远端主机 " + createHost + " 的" : "") +
+                            toast((createHost !== CDMP_CONST.HOST_LOCAL ? "远端主机 " + createHost + " 的" : "") +
                                 "实例 " + String(cur.used_by).slice(0, 8) +
                                 " 正在使用该目录，请先停止实例再复用", "error");
                             return;
@@ -279,7 +279,7 @@
                 await load();
                 // 远端实例刚创建会占用那台主机上的持久目录，立刻刷新远端目录，
                 // 否则「使用中 ↗」要等 60 秒轮询才出现（看起来像没生效）。
-                if (createHost !== "local") await loadRemoteProfiles(true, createHost);
+                if (createHost !== CDMP_CONST.HOST_LOCAL) await loadRemoteProfiles(true, createHost);
                 toast("实例已创建，画面正在后台连接，稍候自动显示", "ok");
                 // CDP 就绪后再重绘一次状态徽标（后台监控每 8 秒更新 cdp_ready）。
                 let tries = 0;
@@ -335,16 +335,9 @@
             else if (e.key === "Enter") { e.preventDefault(); resolveAsk(true); }
         });
 
-        function esc(s) {
-            return String(s).replace(/[&<>"']/g, c => ({
-                "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-            }[c]));
-        }
-        // 供内联 onclick 使用：先 JSON 序列化成 JS 字面量，再按 HTML 属性转义。
-        // 这样名字里带引号/反斜杠也不会破坏事件处理器。
-        function jsArg(s) {
-            return esc(JSON.stringify(String(s)));
-        }
+        // M-62：转义与内联事件参数统一走共享实现，页面只保留薄包装。
+        function esc(s) { return CDMP_SHARED.esc(s); }
+        function jsArg(s) { return CDMP_SHARED.jsArg(s); }
 
         // 同源代理地址：优先用后端新字段；后端未重建（只有旧直连字段）时，
         // 用当前面板 origin + 实例端口自行构造同源 base，保证域名下也能用。
@@ -389,9 +382,9 @@
             // 当前 host 的 /websockify，但域名 443 只转给 manager；用 path 参数把
             // 端口带进路径，令 WS 落到 /<port>/websockify（manager 透传到容器 6080）。
             // 若后端仍是旧的直连地址（结尾为 :端口），则不加 path，保持原行为。
-            if (i.novnc_port && ((i.host && i.host !== "local") || /\/\d+$/.test(base))) {
+            if (i.novnc_port && ((i.host && i.host !== CDMP_CONST.HOST_LOCAL) || /\/\d+$/.test(base))) {
                 // 远端实例的 WS 路径也要带 /remote/<host> 前缀，由本机代理转发。
-                const root = (i.host && i.host !== "local")
+                const root = (i.host && i.host !== CDMP_CONST.HOST_LOCAL)
                     ? "remote/" + encodeURIComponent(i.host) + "/" + i.novnc_port
                     : String(i.novnc_port);
                 list.push("path=" + encodeURIComponent(keyQuery(root + "/websockify")));
@@ -405,18 +398,18 @@
             // 远端实例的 cast_ws 已带 /remote/<host> 前缀；WS 无法自定义头，用查询参数传本机密钥。
             tpl = keyQuery(tpl.replace("{tid}", encodeURIComponent(tid)));
             // 画质档位带在 WS 查询串上，后端按档位设置抓屏分辨率/码率。
-            const q = ["low", "medium", "high"].includes(settings.quality) ? settings.quality : "medium";
+            const q = CDMP_CONST.QUALITY_VALUES.includes(settings.quality) ? settings.quality : "medium";
             tpl += (tpl.includes("?") ? "&" : "?") + "quality=" + encodeURIComponent(q);
             // 抓屏方式 + 定时节奏：Snap 纯定时截图；Cast 变化推帧 + 同节奏保底。
             // 两种模式都带 snap 参数（Cast 用作保底心跳），否则后端回落旧 1.5s。
-            const cm = settings.captureMode === "snap" ? "snap" : "cast";
-            const sr = ["fast", "normal", "eco"].includes(settings.snapRate) ? settings.snapRate : "normal";
+            const cm = settings.captureMode === CDMP_CONST.CAPTURE_SNAP ? CDMP_CONST.CAPTURE_SNAP : CDMP_CONST.CAPTURE_CAST;
+            const sr = CDMP_CONST.SNAP_RATES.includes(settings.snapRate) ? settings.snapRate : "normal";
             tpl += "&mode=" + cm + "&snap=" + encodeURIComponent(sr);
             return proto + "//" + location.host + tpl;
         }
 
         function statusBadge(i) {
-            if (i.status === "running") {
+            if (i.status === CDMP_CONST.STATUS_RUNNING) {
                 if (i.cdp_ready === true) return '<span class="badge running">CDP 已就绪</span>';
                 if (i.cdp_ready === false) {
                     // 刚创建的实例给 20 秒启动窗口，显示「启动中」而非「未响应」。
@@ -449,42 +442,34 @@
             document.querySelectorAll(".group-head .grp-btn").forEach(el => { el.disabled = v; });
         }
 
+        // M-62：fetch / 鉴权头 / 超时 / 错误归一化由 CDMP_SHARED.requestJson 统一实现，
+        // 这里只保留面板特有的 401 语义（显示密钥入口 + 换票后提示刷新）。
         async function api(url, options = {}, timeoutMs = 15000) {
-            const ctrl = new AbortController();
-            const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-            try {
-                const opts = {
-                    ...options,
-                    headers: { ...(options.headers || {}), ...authHeaders() },
-                    signal: ctrl.signal,
-                };
-                const res = await fetch(scopeUrl(url), opts);
-                if (res.status === 401) {
+            return CDMP_SHARED.requestJson(url, options, timeoutMs, {
+                apiKey: apiKey,
+                scopeUrl: scopeUrl,
+                formatDetail: function (detail, statusText) { return detail || statusText; },
+                on401: async function () {
                     // 401 说明服务端确实需要密钥（即使 /api/hosts 探测失败过），
                     // 这里兜底显示入口，并阻止后续轮询再次触发弹窗风暴。
                     authRequired = true;
                     updateKeyLabel();
-                    showKeyMask(apiKey
+                    let hint = apiKey
                         ? "API 密钥无效或缺失，请重新输入。密钥只保存在当前浏览器。"
-                        : "服务端启用了 API_KEY，请输入后再操作。密钥只保存在当前浏览器。");
+                        : "服务端启用了 API_KEY，请输入后再操作。密钥只保存在当前浏览器。";
+                    // R2-05：票据过期也会得到 401。先换票，仍拿不到有效票就明确提示刷新。
+                    // /api/ticket 自身用长期 key 走 header，跳过检查避免递归。
+                    if (apiKey && String(url).indexOf("/api/ticket") === -1) {
+                        await refreshTicket();
+                        if (!ticketValid()) {
+                            hint = "凭证已过期，请刷新页面（也可重新输入 API 密钥）。";
+                            notifyTicketExpired();
+                        }
+                    }
+                    showKeyMask(hint);
                     throw new Error("API 密钥无效或缺失，请重新输入");
                 }
-                if (!res.ok) {
-                    let detail = res.statusText;
-                    try {
-                        const body = await res.json();
-                        if (typeof body.detail === "string") detail = body.detail;
-                        else if (body.detail) detail = JSON.stringify(body.detail);
-                    } catch (e) {}
-                    throw new Error(detail);
-                }
-                return await res.json();
-            } catch (e) {
-                if (e.name === "AbortError") throw new Error("请求超时（服务器可能正忙），请稍后重试");
-                throw e;
-            } finally {
-                clearTimeout(timer);
-            }
+            });
         }
 
         // 拉取各远端主机的持久目录：通过本机 /remote/<host>/api/profiles 代理，
@@ -503,7 +488,7 @@
                 if (force) remoteProfilesQueued.add(onlyHost || "all");
                 return;
             }
-            let remotes = (hosts || []).filter(h => h.id !== "local");
+            let remotes = (hosts || []).filter(h => h.id !== CDMP_CONST.HOST_LOCAL);
             if (onlyHost) remotes = remotes.filter(h => h.id === onlyHost);
             if (!remotes.length) {
                 if (!onlyHost) { remoteProfiles = []; remoteProfileFail = {}; }
@@ -520,7 +505,7 @@
                         // 用本机已加载的远端实例表反查补全，确保「使用中」不漏显示。
                         const busyNames = {};
                         for (const ins of Object.values(instances || {})) {
-                            if ((ins.host || "local") === h.id &&
+                            if ((ins.host || CDMP_CONST.HOST_LOCAL) === h.id &&
                                 ins.profile_mode === "persistent" && ins.profile_name) {
                                 busyNames[ins.profile_name] = busyNames[ins.profile_name] || ins.sid;
                             }
@@ -565,7 +550,7 @@
             const snap = {};
             for (const ins of Object.values(instances || {})) {
                 if (ins.profile_mode !== "persistent" || !ins.profile_name) continue;
-                const h = ins.host || "local";
+                const h = ins.host || CDMP_CONST.HOST_LOCAL;
                 (snap[h] = snap[h] || {})[ins.profile_name] = ins.sid;
             }
             return snap;
@@ -597,7 +582,7 @@
                 lastProfileUsage = usageSnap;
                 if (changedHosts.length) {
                     for (const h of changedHosts) {
-                        if (h !== "local") loadRemoteProfiles(true, h);
+                        if (h !== CDMP_CONST.HOST_LOCAL) loadRemoteProfiles(true, h);
                     }
                 }
                 if (restoreView) {
@@ -664,7 +649,7 @@
         function scheduleFrameRetry(sid) {
             if (frameRetryTimer) { clearTimeout(frameRetryTimer); frameRetryTimer = null; }
             const sel = instances[sid];
-            if (!sel || sel.status !== "running" || frameRetryCount >= 3) return;
+            if (!sel || sel.status !== CDMP_CONST.STATUS_RUNNING || frameRetryCount >= 3) return;
             frameRetryCount += 1;
             const delay = 3000 * frameRetryCount;
             frameRetryTimer = setTimeout(() => {
@@ -674,7 +659,7 @@
                 const overlay = $("frameOverlay");
                 if (!overlay.classList.contains("error")) return;
                 const cur = instances[sid];
-                if (!cur || cur.status !== "running") return;
+                if (!cur || cur.status !== CDMP_CONST.STATUS_RUNNING) return;
                 const hint = $("frameRetryHint");
                 if (hint) hint.textContent = "容器可能正在重启，第 " + frameRetryCount + " 次自动重试…";
                 mountFrame(cur);
@@ -710,7 +695,7 @@
             frameLoading(sel.sid);
             $("frameWrap").style.display = "block";
             applyScreenLock();
-            if (effectiveMode(sel) === "cast") {
+            if (effectiveMode(sel) === CDMP_CONST.PREVIEW_CAST) {
                 await mountCast(sel);
                 return;
             }
@@ -896,7 +881,8 @@
                     if (castWs === ws) castWs = null;
                     if (gen !== castGen || frameSid !== mySid) return;
                     if (attempt < 2) {
-                        setTimeout(() => connect(attempt + 1), 600 * (attempt + 1));
+                        // M-52：画面通道也走指数退避（1s / 2s），与状态通道口径一致。
+                        setTimeout(() => connect(attempt + 1), Math.min(30000, 1000 * (1 << attempt)));
                         return;
                     }
                     if (!receivedAny) frameFailed(mySid, "抓屏连接失败，请点重试");
@@ -1123,7 +1109,7 @@
                     : "已关闭：新标签不抢焦点。点击开启");
             const autoSwitchState = screenLocked ? " paused"
                 : (settings.autoSwitchTab ? " on" : "");
-            const autoSwitchBtn = effectiveMode(sel) === "vnc"
+            const autoSwitchBtn = effectiveMode(sel) === CDMP_CONST.PREVIEW_VNC
                 ? '<button class="btn-mini btn-auto-switch' + autoSwitchState +
                     '" id="btnAutoSwitch" title="' + esc(autoTip) +
                     '" onclick="toggleAutoSwitchTab()">' + autoLabel + '</button>'
@@ -1184,7 +1170,7 @@
         async function refreshAfterNavChange() {
             const sel = currentSel();
             if (!sel) return;
-            if (effectiveMode(sel) === "vnc") {
+            if (effectiveMode(sel) === CDMP_CONST.PREVIEW_VNC) {
                 await mountVncNav(sel, true);
             } else {
                 await remountCurrent();
@@ -1196,7 +1182,7 @@
             const sel = currentSel();
             if (!sel) return;
             setPreferredTid(tid);
-            if (effectiveMode(sel) === "vnc") {
+            if (effectiveMode(sel) === CDMP_CONST.PREVIEW_VNC) {
                 // VNC 画面显示的是当前激活标签：切换后激活目标标签，
                 // 无需重载 iframe（重载会闪一下），只更新导航条选中态。
                 if (castState && castState.sid === sel.sid) {

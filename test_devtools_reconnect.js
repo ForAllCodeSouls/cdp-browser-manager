@@ -9,6 +9,8 @@ function ok(cond, msg) { if (cond) { pass++; } else { fail++; console.log('  FAI
 const root = __dirname;
 const html = fs.readFileSync(path.join(root, 'app', 'templates', 'devtools.html'), 'utf8');
 const js = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+// M-62：模板的共享安全原语以 <script src> 引入，jsdom 中显式注入同样的源码。
+const sharedJs = fs.readFileSync(path.join(__dirname, 'app', 'static', 'js', '00-shared.js'), 'utf8');
 
 const TID = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 const INST = {
@@ -46,6 +48,7 @@ function makeEnv() {
   };
   w.HTMLIFrameElement.prototype.reload = function () {};
   // 用 outside-only 执行页面脚本
+  w.eval(sharedJs);
   w.eval(js);
   return { w, dom, errors };
 }

@@ -8,24 +8,42 @@
 - `app` 对象在模块 import 时绑定一次；它本身不会被替换，路由装饰器正常注册。
 """
 
+import os
 import sys
 import time
 import uuid
 from contextvars import ContextVar
+from pathlib import Path
 from typing import Dict
 
 from fastapi import Request
 from starlette.concurrency import run_in_threadpool
 
 
+if __package__:
+    from .deps import get_deps
+else:
+    from deps import get_deps
+
+# M-46：显式依赖边界（详见 deps.py）。
+REQUIRED_DEPS = (
+    "_STORE_LOCK", "_load_json", "_mask_secrets_text", "_save_json",
+    "app", "log", "parse_json_body",
+)
+
+
 def _m():
-    """延迟拿到 main 模块对象（兼容 `import main` 与 `import app.main` 两种测试导入）。"""
+    """兼容层：优先用 main 显式绑定的受限依赖视图，未绑定时回退旧反射。"""
+    deps = get_deps(sys.modules[__name__])
+    if deps is not None:
+        return deps
     return sys.modules.get("app.main") or sys.modules["main"]
 
 
 # 扩展功能基础设施：通用持久化（审计日志 / 标签 / 脚本库 / 模板 / 定时任务 /
 # 录制脚本共用）。沿用 DATA_DIR 挂载，容器重建不丢；_STORE_LOCK 保证读写原子。
-DATA_DIR = _m().DATA_DIR
+# M-46：数据目录由本模块按同一公式自持，import 期不再访问 main（独立导入前提）。
+DATA_DIR = Path(os.environ.get("DATA_DIR", str(Path(__file__).resolve().parent / "data")))
 STORE_FILES = {
     "audit": DATA_DIR / "audit_log.json",
     "tags": DATA_DIR / "instance_tags.json",
@@ -69,16 +87,19 @@ def _audit_append_locked(action: str, sid: str, host: str, detail: str) -> None:
 
     旧实现 store_load/store_save 各自加锁，两次加锁之间其他写者可能插队；
     合并后「读-改-写」原子完成。IO 失败只告警，绝不影响主操作。
+    M-32：所有审计写入都在此单点掩码，字段里的 token/key/Bearer 等凭据
+    不会以明文落盘（中间件 detail 里的 URL query 也可能带 ticket=）。
     """
     try:
+        mask = _m()._mask_secrets_text
         with _m()._STORE_LOCK:
             rows = _m()._load_json(STORE_FILES["audit"], [])
             rows.append({
                 "ts": time.time(),
-                "action": action,
-                "sid": sid,
-                "host": host,
-                "detail": detail[:300],
+                "action": mask(action),
+                "sid": mask(sid),
+                "host": mask(host),
+                "detail": mask(detail[:300]),
             })
             _m()._save_json(STORE_FILES["audit"], rows[-2000:])
     except Exception as e:
@@ -120,7 +141,7 @@ async def api_tags_get():
 
 
 async def api_tags_set(sid: str, request: Request):
-    body = await request.json()
+    body = await _m().parse_json_body(request)
     tags = store_load("tags", {})
     entry = {
         "label": str(body.get("label") or "")[:80],
@@ -145,7 +166,7 @@ async def api_snippets_get():
 
 
 async def api_snippets_save(request: Request):
-    body = await request.json()
+    body = await _m().parse_json_body(request)
     items = store_load("snippets", [])
     item = {
         "id": str(body.get("id") or uuid.uuid4().hex),
@@ -173,7 +194,7 @@ async def api_templates_get():
 
 
 async def api_templates_save(request: Request):
-    body = await request.json()
+    body = await _m().parse_json_body(request)
     items = store_load("templates", [])
     item = {
         "id": str(body.get("id") or uuid.uuid4().hex),
@@ -201,7 +222,7 @@ async def api_recordings_get():
 
 
 async def api_recordings_save(request: Request):
-    body = await request.json()
+    body = await _m().parse_json_body(request)
     items = store_load("recordings", [])
     item = {
         "id": str(body.get("id") or uuid.uuid4().hex),

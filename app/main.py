@@ -1,4 +1,6 @@
 import asyncio
+import errno
+import functools
 import gzip
 import hashlib
 import hmac
@@ -10,16 +12,27 @@ import posixpath
 import re
 import secrets
 import socket
+import sys
 import tarfile
 import threading
 import time
+import urllib.request
 import uuid
+
+try:  # Linux（生产容器）用 flock；Windows 本地开发用 msvcrt 兜底
+    import fcntl
+except ImportError:  # pragma: no cover - 非 POSIX 平台
+    fcntl = None
+    try:
+        import msvcrt
+    except ImportError:  # pragma: no cover
+        msvcrt = None
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 import docker
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -32,11 +45,29 @@ try:
 except ImportError:  # 兼容直接以 main.py 作为模块启动
     from scripts_builtin import BUILTIN_SCRIPTS, BUILTIN_MAP, get_script
 
+# M-46：core 模块依赖注入入口。各 core 导入后把自身 REQUIRED_DEPS 绑到当前
+# main 模块对象；_m() 兼容层委托给绑定视图，测试对 main.X 的 patch 仍生效。
+if __package__:  # app.main 与顶层 main 各自使用独立 core 副本，避免 patch 打偏
+    from .deps import bind_core_deps
+else:
+    from deps import bind_core_deps
+
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s %(levelname)s [%(threadName)s] %(message)s",
 )
 log = logging.getLogger("cdp-manager")
+
+# M-47：静默吞异常统一计数 + debug 留痕，故障可定位但不改变控制流。
+SWALLOWED_ERRORS: "dict[str, int]" = {}
+
+
+def _note_swallowed(where: str, exc=None) -> None:
+    SWALLOWED_ERRORS[where] = SWALLOWED_ERRORS.get(where, 0) + 1
+    try:
+        log.debug("已忽略异常 [%s]: %s", where, exc)
+    except Exception:
+        pass
 
 # uvicorn 裸装不含 WebSocket 协议实现，缺库时 /ws/cast 会静默变成 404，
 # 面板只显示「画面无法连接」。启动时显式报错，便于从全局日志一眼定位。
@@ -110,7 +141,7 @@ def key_ok(supplied: str) -> bool:
 # 全部失效，泄漏窗口被压到 TTL 以内。key_ok 末尾接受有效票据，因此所有
 # HTTP 中间件与 WS 校验点零改动即可支持。
 UI_TICKET_TTL = int(os.environ.get("UI_TICKET_TTL", "60"))  # 秒
-UI_TICKET_MAX = 200  # 未过期票据数量上限，防御性兜底
+UI_TICKET_MAX = max(1, int(os.environ.get("UI_TICKET_MAX", "200")))  # 未过期票据上限（M-45 可覆盖）
 _TICKETS: "dict[str, float]" = {}  # ticket -> 过期时刻（time.monotonic）
 _TICKETS_LOCK = threading.Lock()
 
@@ -166,6 +197,36 @@ def request_credential(request) -> str:
     return supplied
 
 
+# ---------- 审计日志凭据脱敏（M-32） ----------
+# 所有审计写入（手动 audit + 中间件 http.*）最终都经 store_core._audit_append_locked，
+# 掩码统一在该单点执行；这里提供可复用的帮助函数，hosts_core 展示令牌也复用。
+_SECRET_KV_RE = re.compile(
+    r"(?i)(?P<key>token|api[_-]?key|apikey|key|secret|credential|password|ticket|authorization)"
+    r"(?P<sep>[\"']?\s*[:=]\s*[\"']?|\s+)"
+    r"(?P<val>(?:Bearer\s+)?[^\s&#,;)\]}\"']+)"
+)
+
+
+def _mask_secret(value) -> str:
+    """掩码单个凭据：短值全掩，长值沿用现有 前10…后6 展示风格。"""
+    s = str(value or "")
+    if len(s) <= 16:
+        return "*" * len(s)
+    return s[:10] + "…" + s[-6:]
+
+
+def _mask_secrets_text(value) -> str:
+    """掩码自由文本中的 key=value / key: value / Bearer xxx 形式凭据。"""
+    text = str(value or "")
+
+    def _repl(m):
+        val = m.group("val")
+        bearer = val[:7] if val[:7].lower() == "bearer " else ""
+        return m.group("key") + m.group("sep") + bearer + _mask_secret(val[len(bearer):])
+
+    return _SECRET_KV_RE.sub(_repl, text)
+
+
 # ---------- 多主机聚合（后端代理，浏览器只连本机） ----------
 # REMOTE_HOSTS 是 JSON 数组，每项：
 #   {"id":"b","name":"主机B","base":"https://b.example.com","key":"远端API_KEY"}
@@ -175,6 +236,115 @@ REMOTE_HOST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 STATIC_RESOURCE_RE = re.compile(
     r"\.(js|mjs|css|html?|png|svg|ico|woff2?|ttf|webp|jpe?g|gif|map|json)$", re.I
 )
+
+
+# ---------- 远程目标 SSRF 防护（M-10/B-08）----------
+# 默认拒绝：环回（127/8、::1）、链路本地（169.254/16 含云元数据 169.254.169.254、
+# fe80::/10）、*.internal / metadata.google.internal 主机名。
+# 私网（10/8、172.16/12、192.168/16、fc00::/7 ULA、*.local）默认放行——现有
+# 内网多 manager 部署是合法场景；REMOTE_HOSTS_DENY_PRIVATE=1 可选收紧。
+# 环回被 REMOTE_HOSTS_ALLOW_LOOPBACK=1 显式放行（单机多 manager 的开发场景）。
+# hostname 用 getaddrinfo 解析全部 IP 逐一检查，防"域名解析到元数据地址"绕过；
+# 解析失败时退回主机名启发式（.internal 已在名字层面拒绝），避免内网环境误伤。
+# 校验只在 add/parse（一次）与重定向跳转（每次跳）时执行，不做每请求 DNS。
+# 残余风险（如实声明）：add 时校验通过后 DNS 可能被重绑定（DNS rebinding），
+# 请求时由 urllib 直接解析不再校验；彻底防护需要 pin IP + Host 头，暂不做。
+_REMOTE_HOSTS_DENY_PRIVATE = os.environ.get("REMOTE_HOSTS_DENY_PRIVATE", "0") == "1"
+_REMOTE_HOSTS_ALLOW_LOOPBACK = os.environ.get("REMOTE_HOSTS_ALLOW_LOOPBACK", "0") == "1"
+_REMOTE_BLOCKED_SUFFIX = ".internal"
+
+
+def _remote_addr_class(ip_str: str) -> str:
+    """给单个 IP 分类：loopback / linklocal / private / ok / bad。"""
+    import ipaddress
+
+    try:
+        a = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return "bad"
+    if a.is_loopback:
+        return "loopback"
+    if a.is_link_local:
+        return "linklocal"
+    if a.is_private:
+        # v4: 10/172.16/192.168（loopback/linklocal 已在上面拦下）；v6: fc00::/7 ULA
+        return "private"
+    return "ok"
+
+
+def _remote_url_allowed(url: str) -> bool:
+    """校验一个远端目标 URL 是否允许访问（M-10）。只在 add/parse/重定向时调用。"""
+    try:
+        p = urlsplit(url)
+    except Exception:
+        return False
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return False
+    host = str(p.hostname).lower().rstrip(".")
+    if host == "metadata.google.internal" or host.endswith(_REMOTE_BLOCKED_SUFFIX):
+        return False
+    # IP 字面量直接分类，不做 DNS
+    try:
+        import ipaddress as _ip
+
+        _ip.ip_address(host)
+        infos = [(None, None, None, None, (host, None))]
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except Exception:
+            # 解析不了：主机名层面的 .internal 已拒，其余放行（真实请求会再失败，
+            # 不在此处做网络判定，保证 add/parse 无 DNS 硬依赖）
+            return True
+    for info in infos:
+        cls = _remote_addr_class(info[4][0])
+        if cls == "bad":
+            return False
+        if cls == "loopback" and not _REMOTE_HOSTS_ALLOW_LOOPBACK:
+            return False
+        if cls == "linklocal":
+            return False
+        if cls == "private" and _REMOTE_HOSTS_DENY_PRIVATE:
+            return False
+    return True
+
+
+# ---------- 代理响应体大小硬上限（M-36/B-18）----------
+# resp.read() 无上限会把远端一个异常大的响应整体读进内存；M-22 并发聚合上线后
+# 多台远端同时回源，最坏 N×limit 字节同时驻留。统一流式读取并强制上限。
+REMOTE_MAX_BODY_BYTES = int(os.environ.get("REMOTE_MAX_BODY_BYTES", str(64 * 1024 * 1024)))
+_READ_CHUNK = 65536
+
+
+class ResponseBodyTooLarge(Exception):
+    """响应体超过 REMOTE_MAX_BODY_BYTES 上限（代理调用方转 413）。"""
+
+
+def _read_bounded(resp, limit: int = None) -> bytes:
+    """流式读取 HTTP 响应体，累计超过 limit 即抛 ResponseBodyTooLarge。
+
+    resp 只要求有 read(n)（urllib response / HTTPError 均满足）。
+    HTTPResponse.read(n) 的不变量：返回字节数 < n 当且仅当流结束（底层
+    BufferedReader/分块读取都会凑满 n），因此"不足一块"即可安全判定 EOF；
+    返回超过 n 的块只可能来自非流式实现（测试桩一次性回全量），同样视为读完。
+    """
+    if limit is None:
+        limit = REMOTE_MAX_BODY_BYTES
+    parts = []
+    total = 0
+    while True:
+        chunk = resp.read(_READ_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise ResponseBodyTooLarge(
+                f"响应体超过 {limit} 字节上限（REMOTE_MAX_BODY_BYTES）"
+            )
+        parts.append(chunk)
+        if len(chunk) != _READ_CHUNK:
+            break
+    return b"".join(parts)
 
 
 def parse_remote_hosts(raw: str) -> list:
@@ -208,6 +378,10 @@ def parse_remote_hosts(raw: str) -> list:
         if not base.startswith(("http://", "https://")):
             log.warning("忽略非法的 REMOTE_HOSTS base: %r", base)
             continue
+        # SSRF 防护（M-10）：环境变量配置的主机同样过目标校验，非法的整条丢弃
+        if not _remote_url_allowed(base):
+            log.warning("忽略被 SSRF 防护拒绝的 REMOTE_HOSTS base: %r", base)
+            continue
         result[hid] = {
             "id": hid,
             "name": str(entry.get("name") or hid),
@@ -228,6 +402,86 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", str(Path(__file__).resolve().parent /
 UI_HOSTS_FILE = DATA_DIR / "remote_hosts.json"
 LINK_TOKENS_FILE = DATA_DIR / "link_tokens.json"
 
+# ---------- 端口预占（M-37，方案 B：flock 文件锁） ----------
+# uvicorn 纯 CLI 启动没有 Python 入口钩子，因此在模块导入时按启动方式判定：
+# 只有真的被 uvicorn 拉起（或显式 MANAGER_PORT_LOCK=1）才抢锁，测试 import
+# 不受影响。锁文件放 DATA_DIR（容器内 /app/data，已被 .dockerignore 排除）；
+# 独占锁随 fd 关闭 / 进程退出由内核自动释放，无需清理逻辑。
+PORT_LOCK_MESSAGE = "端口已被占用，可能是另一个 manager 实例在运行"
+_PORT_LOCK_FD = None
+
+
+def _manager_port() -> int:
+    """与 uvicorn 的 --port 对齐：显式参数 > PORT 环境变量 > 8000。"""
+    argv = list(sys.argv or [])
+    if "--port" in argv:
+        i = argv.index("--port")
+        if i + 1 < len(argv):
+            try:
+                return int(argv[i + 1])
+            except ValueError:
+                pass
+    try:
+        return int(os.environ.get("PORT", "8000"))
+    except ValueError:
+        return 8000
+
+
+def _acquire_port_lock(port=None, lock_dir=None):
+    """抢独占文件锁；成功返回 fd（调用方持有到进程退出），重复占用抛 RuntimeError。"""
+    port = _manager_port() if port is None else int(port)
+    parent = Path(lock_dir) if lock_dir is not None else DATA_DIR
+    parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(parent / f"port_{port}.lock", os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif msvcrt is not None:  # pragma: no cover - Windows 本地开发
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, b"0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:  # pragma: no cover - 无锁原语的平台，放行
+            return fd
+    except OSError as e:
+        os.close(fd)
+        if (getattr(e, "winerror", None) == 33
+                or getattr(e, "errno", None) in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)):
+            raise RuntimeError(PORT_LOCK_MESSAGE) from e
+        # 文件系统不支持/目录不可写：告警放行，可用性优先于预占检查
+        log.warning("端口锁不可用（%s），跳过预占检查", e)
+        return None
+    return fd
+
+
+def _release_port_lock(fd):
+    """释放测试/短生命周期调用方持有的锁；生产进程靠进程退出自动释放。"""
+    if fd is None:
+        return
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        elif msvcrt is not None:  # pragma: no cover
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(fd)
+
+
+def _should_lock_port_at_import() -> bool:
+    if os.environ.get("MANAGER_PORT_LOCK") == "1":
+        return True
+    argv0 = Path(sys.argv[0] or "").name.lower()
+    return "uvicorn" in sys.modules and (argv0.startswith("uvicorn") or argv0 == "__main__.py")
+
+
+if _should_lock_port_at_import():
+    try:
+        _PORT_LOCK_FD = _acquire_port_lock()
+    except RuntimeError as e:
+        log.error("%s", e)
+        raise SystemExit(str(e))
+
 # 用 RLock：reload_hosts() 内部也加锁，而 api_hosts_add 等调用方在持锁状态下
 # 再次调用它，普通 Lock 会直接死锁。
 _STORE_LOCK = threading.RLock()
@@ -245,14 +499,39 @@ def _load_json(path: Path, default):
 def _save_json(path: Path, data) -> bool:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
+        # tmp 名带 pid+随机串（M-41）：多个 manager 进程共享 DATA_DIR 时不会互覆
+        tmp = path.with_name(path.name + f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+            # 关键凭据/配置文件写后 fsync（M-41）：断电不丢已确认的写入；
+            # 勾选/偏好等高频文件不强求（性能优先，靠原子替换保证不写坏）。
+            if path.name in _FSYNC_FILES:
+                f.flush()
+                os.fsync(f.fileno())
         tmp.replace(path)
         return True
     except Exception as e:
         log.warning("持久化 %s 失败: %s", path, e)
         return False
+
+
+# 关键文件（凭据/接入配置）：写后 fsync（M-41）
+_FSYNC_FILES = {"remote_hosts.json", "link_tokens.json", "share.json"}
+
+
+async def parse_json_body(request: Request) -> dict:
+    """写接口统一体解析（M-29/B-04）：非法 JSON 稳定 400，不再 500。
+
+    范本来自 share_core.py 的既有实现；要求顶层是 JSON 对象——所有调用方
+    都用 body.get(...) 取字段，数组/标量本就无法工作，提前 400 更明确。
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="请求体不是合法 JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+    return body
 
 
 def valid_host_entry(entry: dict) -> dict:
@@ -263,6 +542,13 @@ def valid_host_entry(entry: dict) -> dict:
         raise ValueError(f"主机标识不合法: {hid!r}")
     if not base.startswith(("http://", "https://")):
         raise ValueError(f"主机地址不合法: {base!r}")
+    # SSRF 防护（M-10）：面板添加的主机在 add 时校验一次；环回/链路本地/ .internal
+    # 默认拒绝，私网默认放行（REMOTE_HOSTS_DENY_PRIVATE / ALLOW_LOOPBACK 可调）。
+    if not _remote_url_allowed(base):
+        raise ValueError(
+            "远程主机地址被 SSRF 防护拒绝（环回/链路本地/.internal 默认禁止，"
+            "私网可用 REMOTE_HOSTS_DENY_PRIVATE=1 收紧）: " + base
+        )
     return {
         "id": hid,
         "name": str(entry.get("name") or hid),
@@ -407,6 +693,52 @@ def ws_pump_start(pump, name: str = "ws-pump") -> "threading.Thread":
     t = threading.Thread(target=pump, daemon=True, name=name)
     t.start()
     return t
+
+
+# ---------- WS 连接数上限（M-34/B-16）----------
+# 每条 WS 路由一条泵线程 + 一条上游连接，多画面/反复重连场景下无上限会堆积
+# 线程与 fd。全局计数（跨 5 条 WS 路由共享）超限直接 1013 拒绝，不让新连接
+# 排队占资源。accept 前判定，避免先建泵再关闭的浪费。
+WS_MAX_CONNECTIONS = max(1, int(os.environ.get("WS_MAX_CONNECTIONS", "64")))
+_ws_conn_count = 0
+_ws_conn_lock = asyncio.Lock()
+
+
+async def ws_conn_begin() -> bool:
+    """尝试占一个 WS 连接名额；满员返回 False（调用方 close 1013）。"""
+    global _ws_conn_count
+    async with _ws_conn_lock:
+        if _ws_conn_count >= WS_MAX_CONNECTIONS:
+            return False
+        _ws_conn_count += 1
+        return True
+
+
+async def ws_conn_end() -> None:
+    global _ws_conn_count
+    async with _ws_conn_lock:
+        _ws_conn_count = max(0, _ws_conn_count - 1)
+
+
+def ws_limited(func):
+    """WS 路由装饰器：连接数超限时在握手前拒绝（1013），全程保证释放名额。
+
+    functools.wraps 保留原签名，FastAPI 经 inspect.signature(跟随 __wrapped__)
+    拿到的仍是 (websocket, ...)，路由注册不受影响。
+    """
+    @functools.wraps(func)
+    async def wrapper(websocket: WebSocket, *args, **kwargs):
+        if not await ws_conn_begin():
+            try:
+                await websocket.close(code=1013, reason="WS 连接数已达上限")
+            except Exception:
+                pass
+            return
+        try:
+            return await func(websocket, *args, **kwargs)
+        finally:
+            await ws_conn_end()
+    return wrapper
 
 
 async def ws_pump_cleanup(stop, pump_thread, upstream=None):
@@ -565,7 +897,30 @@ app.add_middleware(AuditWriteMiddleware)
 # 用绝对路径定位模板，避免从别的目录启动 uvicorn 时找不到 templates。
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
 
-client = docker.from_env()
+# Docker 客户端（M-44/B-26）：import 期 socket 暂不可用（Docker 重启窗口、
+# 容器启动竞态）时不再让整个 manager 起不来——降级为惰性代理，首次真正
+# 调用 Docker API 时重试 from_env；仍失败则以 503 暴露（/api/health 探针
+# 本身走 client.ping，会被代理重试逻辑覆盖）。
+class _LazyDockerClient:
+    """from_env 失败时的占位客户端：属性访问时重试并替换全局 client。"""
+
+    def __getattr__(self, name):
+        global client
+        if client is None or isinstance(client, _LazyDockerClient):
+            try:
+                client = docker.from_env()
+            except Exception as e:
+                raise HTTPException(
+                    status_code=503, detail=f"Docker 暂不可用（稍后自动重试）: {e}"
+                )
+        return getattr(client, name)
+
+
+try:
+    client = docker.from_env()
+except Exception as _docker_err:
+    log.warning("Docker 客户端初始化失败，降级为惰性重试: %s", _docker_err)
+    client = _LazyDockerClient()
 # 完整内核与无头内核是两份独立镜像，改哪个只重新构建哪个。
 # 兼容旧部署：若仍只设置了 BROWSER_IMAGE，则作为 full 镜像沿用。
 BROWSER_IMAGE_FULL = os.environ.get(
@@ -677,7 +1032,7 @@ AUTO_UPDATE_STATE = {
     "enabled": AUTO_PULL_IMAGES,
     "interval_hours": AUTO_UPDATE_INTERVAL_HOURS,
     "last_check": 0.0,
-    "next_check": time.time() + 5,
+    "next_check": time.time() + float(os.environ.get("AUTO_UPDATE_START_DELAY", "5")),
     "last_status": "pending",   # pending / up_to_date / updated / skipped / error / disabled
     "last_detail": "尚未检查",
     "last_result": {},
@@ -751,13 +1106,39 @@ def check_images_status(force: bool = False) -> dict:
     - 三次里至少两次一致才算「已确认」；无法确认时不翻转上一轮的结论（黏性），
       并标记为 checking，前端显示「检测中」而不是「已是最新」。
     - 有未确认项时用短缓存尽快重试，避免错误结论停留 10 分钟。
+    - single-flight（M-43）：多个面板同时刷状态页时只放一个请求出去真正查
+      GHCR，其余直接拿缓存（没有缓存就返回 checking），避免 N 个面板触发
+      N×3 次远端采样。
     """
+    global _IMAGE_STATUS_INFLIGHT
+    # 缓存命中检查不加飞行锁：热路径零成本
     now = time.time()
     with IMAGE_STATUS_LOCK:
         cached = IMAGE_STATUS_CACHE["data"]
         cache_ttl = IMAGE_STATUS_CACHE.get("ttl", IMAGE_STATUS_TTL)
         if not force and cached and now - IMAGE_STATUS_CACHE["ts"] < cache_ttl:
             return cached
+    # single-flight：已有同款检测在跑就不再叠加（非 force 时退回缓存/空态）
+    acquired = _IMAGE_STATUS_INFLIGHT.acquire(blocking=False)
+    if not acquired:
+        with IMAGE_STATUS_LOCK:
+            cached = IMAGE_STATUS_CACHE["data"]
+        if cached:
+            return cached
+        return {k: {"status": "checking"} for k in ("full", "headless")}
+    try:
+        return _check_images_status_uncached(force)
+    finally:
+        _IMAGE_STATUS_INFLIGHT.release()
+
+
+_IMAGE_STATUS_INFLIGHT = threading.Semaphore(1)
+
+
+def _check_images_status_uncached(force: bool = False) -> dict:
+    now = time.time()
+    with IMAGE_STATUS_LOCK:
+        cached = IMAGE_STATUS_CACHE["data"]
         prev = cached or {}
 
     result = {}
@@ -897,6 +1278,9 @@ PROFILE_LABEL = "cdp.profile"
 PROFILE_OWNER_LABEL = "cdp.profile.owner"
 BROWSER_MODE_LABEL = "cdp.browser.mode"
 MANAGER_ID = os.environ.get("MANAGER_ID", "default")
+# M-38：profile 导出/导入用的临时容器打专属 label，manager 启动时按 TTL 清残留。
+TEMP_PROFILE_LABEL = "cdp.manager.temp-profile"
+TEMP_PROFILE_TTL = max(60, int(os.environ.get("TEMP_PROFILE_TTL", "3600")))
 
 # 参数白名单：与前端提示保持一致，避免同名目录映射到同一个 Volume。
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
@@ -910,13 +1294,29 @@ CAST_MAX_HEIGHT = int(os.environ.get("CAST_MAX_HEIGHT", "1080"))
 # 抓屏画质三档：省流 / 均衡 / 高清。三档都不隔帧（everyNthFrame 恒为 1），
 # 帧率一致、只差清晰度与流量：省流靠缩分辨率 + 低 JPEG 质量省带宽，画面不慢半拍。
 # 高清保持原(start.sh 窗口)上限。前端按档位把参数带在 WS 查询串上。
+def _env_int(name: str, default: int) -> int:
+    """M-45：数值型硬编码统一支持环境变量覆盖，默认值保持不变。"""
+    try:
+        return int(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+
+
 CAST_PROFILES = {
-    "low": {"quality": 45, "max_width": 960, "max_height": 540, "every_nth": 1},
-    "medium": {"quality": 65, "max_width": 1280, "max_height": 720, "every_nth": 1},
-    "high": {"quality": 80, "max_width": CAST_MAX_WIDTH, "max_height": CAST_MAX_HEIGHT, "every_nth": 1},
+    "low": {"quality": _env_int("CAST_LOW_QUALITY", 45),
+            "max_width": _env_int("CAST_LOW_MAX_WIDTH", 960),
+            "max_height": _env_int("CAST_LOW_MAX_HEIGHT", 540), "every_nth": 1},
+    "medium": {"quality": _env_int("CAST_MEDIUM_QUALITY", 65),
+               "max_width": _env_int("CAST_MEDIUM_MAX_WIDTH", 1280),
+               "max_height": _env_int("CAST_MEDIUM_MAX_HEIGHT", 720), "every_nth": 1},
+    "high": {"quality": _env_int("CAST_HIGH_QUALITY", 80),
+             "max_width": CAST_MAX_WIDTH, "max_height": CAST_MAX_HEIGHT, "every_nth": 1},
     # 监控主面板专用：多画面同屏，缩小分辨率 + 低质量，并限制推帧频率（约 1 帧/秒），
     # 避免 N 路并发把 manager 与浏览器的 CPU/带宽打满。用户在画质三档里看不到此档。
-    "monitor": {"quality": 30, "max_width": 640, "max_height": 360, "every_nth": 2, "min_interval": 1.0},
+    "monitor": {"quality": _env_int("CAST_MONITOR_QUALITY", 30),
+                "max_width": _env_int("CAST_MONITOR_MAX_WIDTH", 640),
+                "max_height": _env_int("CAST_MONITOR_MAX_HEIGHT", 360),
+                "every_nth": 2, "min_interval": float(os.environ.get("CAST_MONITOR_MIN_INTERVAL", "1.0"))},
 }
 # 无 screencast 帧时，每隔多久主动 captureScreenshot 补一帧（秒）。
 # 仅作旧前端/外部脚本不带 snap 参数时的兜底；新版前端按 snap 三档传间隔。
@@ -925,7 +1325,11 @@ CAST_KEEPALIVE_SEC = float(os.environ.get("CAST_KEEPALIVE_SEC", "1.5"))
 # Snap = 不发 startScreencast，纯 captureScreenshot 按固定间隔轮询抓图。
 # 两模式共用同一组定时抓帧间隔：快 0.2s（约 5fps）/ 标准 0.5s（约 2fps）/ 省 1s（约 1fps）。
 # Cast 的保底心跳就是这组间隔——变化推帧最快，静止时至少按此节奏兜底，画面不会定格。
-SNAP_INTERVALS = {"fast": 0.2, "normal": 0.5, "eco": 1.0}
+SNAP_INTERVALS = {
+    "fast": float(os.environ.get("SNAP_FAST_SEC", "0.2")),
+    "normal": float(os.environ.get("SNAP_NORMAL_SEC", "0.5")),
+    "eco": float(os.environ.get("SNAP_ECO_SEC", "1.0")),
+}
 
 
 def normalize_snap_interval(name: str) -> str:
@@ -1169,6 +1573,11 @@ def export_profile_bytes(name: str) -> bytes:
             img,
             command="sleep 3600",
             volumes={vname: {"bind": "/data", "mode": "ro"}},
+            labels={
+                TEMP_PROFILE_LABEL: "1",
+                "cdp.manager.id": MANAGER_ID,
+                "cdp.temp.created": str(int(time.time())),
+            },
         )
         stream, _ = tmp.get_archive("/data")
         buf = io.BytesIO()
@@ -1214,6 +1623,11 @@ def import_profile_bytes(name: str, raw: bytes) -> bool:
             img,
             command="sleep 3600",
             volumes={vname: {"bind": "/data", "mode": "rw"}},
+            labels={
+                TEMP_PROFILE_LABEL: "1",
+                "cdp.manager.id": MANAGER_ID,
+                "cdp.temp.created": str(int(time.time())),
+            },
         )
         tmp.put_archive("/", io.BytesIO(raw))
         log.info("导入持久目录 %s（%s，%d 字节）", name, vname, len(raw))
@@ -1231,6 +1645,41 @@ def import_profile_bytes(name: str, raw: bytes) -> bool:
                 tmp.remove(force=True)
             except docker.errors.APIError:
                 pass
+
+
+def cleanup_temp_profile_containers(now: float = None, docker_client=None) -> int:
+    """M-38：清理 profile 导出/导入遗留的临时容器（按 label + TTL）。
+
+    只清理带本 manager id 且超过 TEMP_PROFILE_TTL 的容器；正在导出/导入的
+    临时容器创建时间很短，不会被误删。返回清理数量。
+    """
+    cli = docker_client or client
+    now = time.time() if now is None else float(now)
+    removed = 0
+    try:
+        items = cli.containers.list(
+            all=True, filters={"label": f"{TEMP_PROFILE_LABEL}=1"})
+    except Exception as e:
+        _note_swallowed("cleanup_temp_profile.list", e)
+        return 0
+    for c in items:
+        labels = getattr(c, "labels", None) or {}
+        if labels.get("cdp.manager.id") != MANAGER_ID:
+            continue  # 不碰其它 manager 实例的临时容器
+        try:
+            created = int(labels.get("cdp.temp.created") or 0)
+        except (TypeError, ValueError):
+            created = 0
+        if created and now - created < TEMP_PROFILE_TTL:
+            continue
+        try:
+            c.remove(force=True)
+            removed += 1
+        except Exception as e:
+            _note_swallowed("cleanup_temp_profile.remove", e)
+    if removed:
+        log.info("清理 %d 个超时 profile 临时容器（TTL=%ds）", removed, TEMP_PROFILE_TTL)
+    return removed
 
 
 def sync_instances():
@@ -1340,10 +1789,60 @@ def to_view(item: dict, request: Request) -> dict:
     return data
 
 
-def remote_request(host: dict, path: str, method: str = "GET", payload=None, timeout: float = 30.0):
-    """调用远端 manager 的 HTTP API，返回 (status, bytes, content_type)。"""
-    import urllib.request
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """禁用 urllib 自动跟随重定向：3xx 交给 _remote_open 手动处理，逐跳过 SSRF 校验。
 
+    通过 install_opener 装进默认 opener——这样 `urllib.request.urlopen` 本身
+    就是禁重定向的单一入口（测试打桩 urlopen 也照常生效），不必绕过 urlopen
+    另起 opener 导致打桩失效。
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+urllib.request.install_opener(urllib.request.build_opener(_NoRedirect()))
+
+
+def _remote_open(url: str, headers=None, data=None, method: str = "GET",
+                 timeout: float = 30.0, max_hops: int = 3):
+    """带 SSRF 重定向防护的远端请求（M-10），返回 (status, bytes, content_type)。
+
+    urllib 默认 opener 已禁自动跟随（见 _NoRedirect）：遇到 3xx 读取 Location，
+    目标 URL 重新过 _remote_url_allowed 后手动跟随（303 或 301/302+POST 改写
+    为 GET，307/308 保持原方法）；非重定向的 HTTPError 原样抛出，保持旧行为
+    （调用方自行处理远端错误状态）。响应体一律走 _read_bounded（M-36）。
+    """
+    import urllib.error
+
+    cur, body, m = url, data, method
+    for _hop in range(max_hops + 1):
+        req = urllib.request.Request(cur, data=body, headers=headers or {}, method=m)
+        try:
+            resp = urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            loc = e.headers.get("Location") if e.code in (301, 302, 303, 307, 308) else None
+            if not loc:
+                raise
+            target = urljoin(cur, loc)
+            if not _remote_url_allowed(target):
+                raise RuntimeError("重定向目标被 SSRF 防护拒绝: " + target[:200])
+            cur = target
+            if e.code == 303 or (e.code in (301, 302) and m.upper() == "POST"):
+                m, body = "GET", None
+            continue
+        with resp:
+            return resp.status, _read_bounded(resp), resp.headers.get("Content-Type", "")
+    raise RuntimeError("远端重定向次数超限（> " + str(max_hops) + "）")
+
+
+def remote_request(host: dict, path: str, method: str = "GET", payload=None, timeout: float = 30.0):
+    """调用远端 manager 的 HTTP API，返回 (status, bytes, content_type)。
+
+    走 _remote_open：重定向手动跟随并逐跳过 SSRF 校验（M-10），响应体
+    流式读取并强制 REMOTE_MAX_BODY_BYTES 上限（M-36，超限抛
+    ResponseBodyTooLarge，聚合侧转 host_errors、代理侧转 413）。
+    """
     url = host["base"] + "/" + str(path).lstrip("/")
     headers = {"Accept": "application/json"}
     if host.get("key"):
@@ -1352,9 +1851,7 @@ def remote_request(host: dict, path: str, method: str = "GET", payload=None, tim
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.status, resp.read(), resp.headers.get("Content-Type", "")
+    return _remote_open(url, headers=headers, data=data, method=method, timeout=timeout)
 
 
 def remote_view(host: dict, item: dict, request: Request) -> dict:
@@ -1616,8 +2113,8 @@ def stop_instance(sid: str) -> bool:
     # 脚本注入守护与注入记录同属该实例的运行时状态，实例销毁后一并清理。
     try:
         stop_inject_watcher(sid)
-    except Exception:
-        pass
+    except Exception as e:
+        _note_swallowed("stop_instance.stop_inject_watcher", e)
     with LOCK:
         INJECTIONS.pop(sid, None)
     try:
@@ -1642,6 +2139,12 @@ except Exception as e:
     # Docker 暂时不可用时仍允许 manager 启动，后续接口给出明确错误。
     log.error("恢复已有实例失败（不影响新建）: %s", e)
 
+# M-38：清理上次异常退出遗留的 profile 临时容器（不阻塞启动）。
+try:
+    cleanup_temp_profile_containers()
+except Exception as e:
+    _note_swallowed("startup.cleanup_temp_profile", e)
+
 # manager 重启后，已运行容器的 x11vnc 仍是创建时的参数；用持久化的全局档位
 # 热改一次，让"界面显示 / 实际帧率 / 用户上次选择"三者一致。
 try:
@@ -1656,7 +2159,8 @@ def container_ip_by_id(container_id: str) -> str:
     try:
         c = client.containers.get(container_id)
         return container_ip(c)
-    except Exception:
+    except Exception as e:
+        _note_swallowed("container_ip_by_id", e)
         return ""
 
 
@@ -2169,8 +2673,8 @@ def cdp_command(sid: str, target_id: str, method: str, params: dict) -> dict:
         if ws is not None:
             try:
                 ws.close()
-            except Exception:
-                pass
+            except Exception as e:
+                _note_swallowed("cdp_command.close_ws", e)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -2226,12 +2730,13 @@ async def api_set_vnc_refresh(request: Request):
 
 # 多主机管理 API（主机清单 / 接入令牌）已拆到 app/hosts_core.py。
 # 底层工具仍留在 main 供多域共用；路由由 register 注册，依赖走 _m() 保证 patch 生效。
-try:
-    from hosts_core import *  # noqa: F401,F403
-    from hosts_core import register as _register_hosts_core, _derive_host_id, _probe_remote
-except ImportError:
+if __package__:
     from .hosts_core import *  # noqa: F401,F403
     from .hosts_core import register as _register_hosts_core, _derive_host_id, _probe_remote
+else:
+    from hosts_core import *  # noqa: F401,F403
+    from hosts_core import register as _register_hosts_core, _derive_host_id, _probe_remote
+bind_core_deps("hosts_core", sys.modules[__name__])
 _register_hosts_core(app)
 
 
@@ -2297,342 +2802,32 @@ async def api_list(request: Request):
 
 # 只读分享 API 已拆到 app/share_core.py；路由由 register 注册，
 # require_manager_key / share_payload 等共用符号由重导出保持 main 命名空间不变。
-try:
-    from share_core import *  # noqa: F401,F403
-    from share_core import register as _register_share_core
-except ImportError:
+if __package__:
     from .share_core import *  # noqa: F401,F403
     from .share_core import register as _register_share_core
+else:
+    from share_core import *  # noqa: F401,F403
+    from share_core import register as _register_share_core
+bind_core_deps("share_core", sys.modules[__name__])
 _register_share_core(app)
 
 
-# ---------- 监控主面板预览勾选：跨主机双向同步 ----------
-# monitorSids 原本只存浏览器 localStorage，多主机下各端不一致。这里把它提升到
-# 服务端：一份持久化的 sid 清单 + 单调递增的 rev（逻辑时钟）。任一端勾选时把
-# 清单 POST 到本机及所有已连接远端；各端周期性 GET 所有主机，取 rev 最大者为准。
-# sid 是 uuid4、远端聚合不加前缀，因此一份清单即可跨主机标识，不需要 host 前缀。
-MONITOR_SIDS_FILE = DATA_DIR / "monitor_sids.json"
-# sids: 当前勾选清单；rev: 全局逻辑时钟；ops: 每个 sid 最后操作的 rev（并发合并用）。
-MONITOR_SIDS_STATE = {"sids": [], "rev": 0, "ops": {}}
-
-# ---------- 面板偏好跨主机同步 ----------
-# 主题 / 语言 / 主机筛选 / 分组折叠等 UI 偏好，原本只在各面板的 localStorage，
-# 多主机下割裂。提升到服务端一份 JSON，用独立 rev 做 last-write-wins；
-# 与 monitor sids 共用 /ws/state 广播通道与 5 秒 pull 兜底。
-UI_PREFS_FILE = DATA_DIR / "ui_prefs.json"
-UI_PREFS_STATE = {"prefs": {}, "rev": 0}
-
-
-def load_ui_prefs():
-    raw = _load_json(UI_PREFS_FILE, {})
-    if not isinstance(raw, dict):
-        return
-    prefs = raw.get("prefs")
-    UI_PREFS_STATE["prefs"] = {str(k): v for k, v in prefs.items()} if isinstance(prefs, dict) else {}
-    try:
-        UI_PREFS_STATE["rev"] = max(0, int(raw.get("rev") or 0))
-    except Exception:
-        UI_PREFS_STATE["rev"] = 0
-
-
-def save_ui_prefs() -> bool:
-    return _save_json(UI_PREFS_FILE, UI_PREFS_STATE)
-
-
-def ui_prefs_payload() -> dict:
-    with _STORE_LOCK:
-        return {"prefs": dict(UI_PREFS_STATE["prefs"]), "rev": int(UI_PREFS_STATE["rev"])}
-
-
-def load_monitor_sids():
-    raw = _load_json(MONITOR_SIDS_FILE, {})
-    if not isinstance(raw, dict):
-        return
-    try:
-        rev = int(raw.get("rev") or 0)
-    except Exception:
-        rev = 0
-    MONITOR_SIDS_STATE["rev"] = max(0, rev)
-    MONITOR_SIDS_STATE["sids"] = [str(x) for x in (raw.get("sids") or []) if x]
-    # 老数据没有 ops：把当前清单当作同一批写入，ops 全记为当前 rev，向后兼容。
-    ops = raw.get("ops")
-    if isinstance(ops, dict):
-        MONITOR_SIDS_STATE["ops"] = {str(k): int(v) for k, v in ops.items()
-                                     if isinstance(k, str) and isinstance(v, (int, float))}
-    else:
-        MONITOR_SIDS_STATE["ops"] = {s: int(rev) for s in MONITOR_SIDS_STATE["sids"]}
-
-
-def save_monitor_sids() -> bool:
-    return _save_json(MONITOR_SIDS_FILE, MONITOR_SIDS_STATE)
-
-
-def monitor_sids_payload() -> dict:
-    with _STORE_LOCK:
-        return {"sids": list(MONITOR_SIDS_STATE["sids"]), "rev": int(MONITOR_SIDS_STATE["rev"])}
-
-
-load_monitor_sids()
-load_ui_prefs()
-
-
-# ---------- 监控勾选实时广播 ----------
-# 面板打开时连一条 /ws/state；任一台 manager 的清单发生有效写入后，立即把新
-# 清单推给连在它自己身上的所有面板。多主机场景下，A 勾选会 push 到 B，B 的
-# manager 收到写入后广播给 B 面板，因此另一端不再需要等 5 秒轮询。
-# 5 秒 pull 保留作为 WS 断开/错过消息时的兜底。
-STATE_WS_CLIENTS = set()
-STATE_WS_LOCK = asyncio.Lock()
-# 心跳：服务端每 HEARTBEAT 秒发一次应用层 ping，前端回 pong。客户端静默断连
-# （网络切换/系统休眠）时 TCP 不会立刻报错，靠 receive 超时计数探测，连续
-# MISSED_MAX 次未收到任何消息才判定死亡并清理，避免误杀偶发延迟的链接。
-STATE_WS_HEARTBEAT_SEC = max(5, int(os.environ.get("STATE_WS_HEARTBEAT_SEC", "25")))
-STATE_WS_MISSED_MAX = max(2, int(os.environ.get("STATE_WS_MISSED_MAX", "3")))
-STATE_WS_PING = json.dumps({"type": "ping"}, ensure_ascii=False)
-
-
-def state_event_payload() -> dict:
-    # 同一条 WS 通道承载两类状态：监控勾选（细粒度 sid 合并）与 UI 偏好（整份 LWW）。
-    # 保留 type="monitor_sids" 与原有字段，老面板只消费 sids 不受影响；
-    # 新面板额外读 prefs/prefsRev。
-    payload = monitor_sids_payload()
-    payload["type"] = "monitor_sids"
-    prefs = ui_prefs_payload()
-    payload["prefs"] = prefs["prefs"]
-    payload["prefsRev"] = prefs["rev"]
-    return payload
-
-
-async def broadcast_state_event():
-    """向所有已连接的面板广播当前监控清单（逐个发送，失败者交由下一轮 pull 兜底）。"""
-    async with STATE_WS_LOCK:
-        clients = list(STATE_WS_CLIENTS)
-    if not clients:
-        return
-    payload = json.dumps(state_event_payload(), ensure_ascii=False)
-    dead = []
-    for ws in clients:
-        try:
-            await ws.send_text(payload)
-        except Exception:
-            dead.append(ws)
-    if dead:
-        async with STATE_WS_LOCK:
-            for ws in dead:
-                STATE_WS_CLIENTS.discard(ws)
-
-
-@app.websocket("/ws/state")
-async def ws_state(websocket: WebSocket):
-    """面板状态广播通道。WS 不走 HTTP 中间件，单独校验密钥。"""
-    if not query_key_ok(websocket.query_params):
-        await websocket.close(code=4401)
-        return
-    await websocket.accept()
-    async with STATE_WS_LOCK:
-        STATE_WS_CLIENTS.add(websocket)
-    try:
-        # 连上后立即补发一份当前状态，避免"连接建立到首次广播之间"的空窗。
-        await websocket.send_text(json.dumps(state_event_payload(), ensure_ascii=False))
-        missed = 0
-        while True:
-            try:
-                msg = await asyncio.wait_for(websocket.receive_text(),
-                                             timeout=STATE_WS_HEARTBEAT_SEC)
-                missed = 0  # 收到任何消息（含 pong）都说明链路存活
-                # 前端回 pong 时顺便携带最新本地 rev：服务端可据此补发状态，
-                # 覆盖"广播发出时断线、重连后状态已变"的空窗。
-                if msg:
-                    try:
-                        pong = json.loads(msg)
-                        if isinstance(pong, dict) and pong.get("type") == "pong":
-                            continue
-                    except Exception:
-                        pass
-            except asyncio.TimeoutError:
-                # 超时先发 ping 探活；连续多次无响应才判死，避免误杀慢网络。
-                missed += 1
-                if missed >= STATE_WS_MISSED_MAX:
-                    log.info("状态通道心跳超时，清理僵尸连接")
-                    break
-                try:
-                    await websocket.send_text(STATE_WS_PING)
-                except Exception:
-                    break
-    except WebSocketDisconnect:
-        pass
-    except Exception:
-        pass
-    finally:
-        async with STATE_WS_LOCK:
-            STATE_WS_CLIENTS.discard(websocket)
-        try:
-            await websocket.close()
-        except Exception:
-            pass
-
-
-@app.get("/api/prefs")
-async def api_ui_prefs_get(request: Request, rev: int = 0):
-    """面板偏好快照（主题/语言/主机筛选/分组折叠），供跨主机同步与断线恢复。
-
-    带 rev 时做增量查询：服务端 rev 未前进则只回 {"unchanged":true, rev}，
-    省去多主机轮询时反复传输整份偏好。
-    """
-    require_manager_key(request)
-    payload = ui_prefs_payload()
-    if rev > 0 and payload["rev"] <= rev:
-        return {"unchanged": True, "rev": payload["rev"]}
-    return payload
-
-
-def _prefs_commit_sync(clean: dict, incoming_rev: int) -> dict:
-    """rev 决策 + 内存修改 + 落盘的单临界区同步函数（B-13）。
-
-    决策与写盘必须在同一临界区内原样保留旧语义（旧写入被拒、rev 单调递增、
-    落盘失败报 500），只是整体挪进池线程，磁盘 IO 不再卡事件循环。
-    返回 {"accepted": bool, "saved": bool, "payload": dict}。
-    """
-    with _STORE_LOCK:
-        current = int(UI_PREFS_STATE["rev"])
-        if incoming_rev < current:
-            # 旧写入被拒，返回当前状态让调用方收敛时钟。
-            return {"accepted": False, "saved": True, "payload": ui_prefs_payload()}
-        UI_PREFS_STATE["prefs"] = clean
-        UI_PREFS_STATE["rev"] = max(current, incoming_rev) + 1
-        saved = save_ui_prefs()
-        return {"accepted": True, "saved": saved, "payload": ui_prefs_payload()}
-
-
-@app.post("/api/prefs")
-async def api_ui_prefs_set(request: Request):
-    """更新面板偏好（整份 LWW）。
-
-    rev 是逻辑时钟：仅当传入 rev >= 当前 rev 才接受写入并递增，避免多端互推时
-    旧偏好覆盖新偏好。偏好是整份字典（不像 monitor sids 需要按 sid 合并），
-    因为各字段由同一次用户操作批量产生，整份写入语义更清晰。
-    """
-    require_manager_key(request)
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="请求体不是合法 JSON")
-    prefs = body.get("prefs")
-    if not isinstance(prefs, dict):
-        raise HTTPException(status_code=400, detail="prefs 必须是对象")
-    # 只保留白名单字段与可控大小，避免前端被诱导写入任意结构。
-    allowed = ("theme", "lang", "hostFilter", "groupsCollapsed")
-    clean = {}
-    for k in allowed:
-        if k in prefs:
-            v = prefs[k]
-            if k == "groupsCollapsed":
-                # 内层同样白名单，避免前端被诱导写入任意键。
-                clean[k] = {str(a): bool(b) for a, b in v.items()
-                            if a in ("temp", "persist", "profiles")} if isinstance(v, dict) else {}
-            else:
-                clean[k] = str(v)[:120]
-    try:
-        incoming_rev = int(body.get("rev") or 0)
-    except Exception:
-        incoming_rev = 0
-    result = await run_in_threadpool(_prefs_commit_sync, clean, incoming_rev)
-    if not result["accepted"]:
-        return result["payload"]
-    if not result["saved"]:
-        raise HTTPException(status_code=500, detail="面板偏好保存失败（数据目录不可写）")
-    await broadcast_state_event()
-    return result["payload"]
-
-
-@app.get("/api/monitor/sids")
-async def api_monitor_sids_get(request: Request, rev: int = 0):
-    require_manager_key(request)
-    payload = monitor_sids_payload()
-    if rev > 0 and payload["rev"] <= rev:
-        # 增量查询：无变化只回标记，避免多主机 N×M 轮询反复传整份清单。
-        return {"unchanged": True, "rev": payload["rev"]}
-    return payload
-
-
-def _monitor_sids_commit_sync(op: str, sid: str, incoming_rev: int, sids) -> dict:
-    """rev 决策 + 内存合并 + 落盘的单临界区同步函数（B-13）。
-
-    与旧实现逐行等价：全局时钟与 sid 级时钟的拒绝规则不变，只是整体挪进
-    池线程执行，磁盘 IO 不再卡事件循环。
-    返回 {"accepted": bool, "saved": bool, "payload": dict}。
-    """
-    with _STORE_LOCK:
-        current = int(MONITOR_SIDS_STATE["rev"])
-        if incoming_rev < current:
-            # 全局时钟更旧：整清单写入直接拒绝。细粒度操作还要看 sid 级时钟，
-            # 因为另一台主机的全局时钟可能更高，但没操作过这个 sid。
-            if op not in ("add", "remove"):
-                return {"accepted": False, "saved": True, "payload": monitor_sids_payload()}
-        ops = MONITOR_SIDS_STATE.setdefault("ops", {})
-        new_rev = max(current, incoming_rev) + 1
-        if op == "add" or op == "remove":
-            sid_rev = int(ops.get(sid) or 0)
-            # sid 级时钟更旧说明是迟到的操作，忽略，避免取消勾选被旧勾选复活。
-            if incoming_rev < sid_rev:
-                return {"accepted": False, "saved": True, "payload": monitor_sids_payload()}
-            ops[sid] = new_rev
-            cur = list(MONITOR_SIDS_STATE["sids"])
-            if op == "add" and sid not in cur:
-                cur.append(sid)
-            elif op == "remove" and sid in cur:
-                cur.remove(sid)
-            MONITOR_SIDS_STATE["sids"] = cur
-        else:
-            # 整清单写入（首启种子/兼容旧客户端）：作为权威快照覆盖。
-            MONITOR_SIDS_STATE["sids"] = sids
-            for old_sid in list(ops.keys()):
-                if old_sid not in sids:
-                    ops[old_sid] = new_rev
-            for new_sid in sids:
-                ops.setdefault(new_sid, new_rev)
-        MONITOR_SIDS_STATE["rev"] = new_rev
-        saved = save_monitor_sids()
-        return {"accepted": True, "saved": saved, "payload": monitor_sids_payload()}
-
-
-@app.post("/api/monitor/sids")
-async def api_monitor_sids_set(request: Request):
-    """更新监控预览勾选清单。
-
-    rev 是逻辑时钟：只有当传入 rev >= 当前 rev 才接受写入，并递增 rev。
-    这样多端互相 push 时，旧状态不会覆盖新状态（last-write-wins），
-    回复里带回最新 rev，调用方据此收敛本地时钟。
-    """
-    require_manager_key(request)
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="请求体不是合法 JSON")
-    try:
-        incoming_rev = int(body.get("rev") or 0)
-    except Exception:
-        incoming_rev = 0
-    # 细粒度操作：{op:"add"|"remove", sid:"...", rev:N}。按 sid 独立版本合并，
-    # 两人同时勾选不同 sid 时互不覆盖（旧版整清单 LWW 会丢掉先写的那个）。
-    op = body.get("op")
-    sid = str(body.get("sid") or "") if op in ("add", "remove") else ""
-    if op in ("add", "remove") and not sid:
-        raise HTTPException(status_code=400, detail="细粒度操作必须带 sid")
-    sids = None
-    if op not in ("add", "remove"):
-        sids = body.get("sids")
-        if not isinstance(sids, list):
-            raise HTTPException(status_code=400, detail="sids 必须是数组")
-        sids = [str(x) for x in sids if x][:1000]
-    result = await run_in_threadpool(_monitor_sids_commit_sync, op, sid, incoming_rev, sids)
-    if not result["accepted"]:
-        # 真正写入后才广播；被 rev 拒绝的迟到写入直接返回当前状态，不惊动其它面板。
-        return result["payload"]
-    if not result["saved"]:
-        raise HTTPException(status_code=500, detail="监控勾选保存失败（数据目录不可写）")
-    await broadcast_state_event()
-    return result["payload"]
+# 监控同步域已拆到 monitor_core.py（M-48）：状态 / rev 合并 / WS 广播 /
+# /api/prefs 与 /api/monitor/sids 均在该模块；符号重导出保持 main 命名空间不变。
+if __package__:
+    from .monitor_core import *  # noqa: F401,F403
+    from .monitor_core import (  # 下划线符号不被 import * 带入，显式重导出保持兼容
+        _WS_SEND_LOCKS, _ws_send_lock, _monitor_sids_commit_sync, _prefs_commit_sync,
+    )
+    from .monitor_core import register as _register_monitor_core
+else:
+    from monitor_core import *  # noqa: F401,F403
+    from monitor_core import (
+        _WS_SEND_LOCKS, _ws_send_lock, _monitor_sids_commit_sync, _prefs_commit_sync,
+    )
+    from monitor_core import register as _register_monitor_core
+bind_core_deps("monitor_core", sys.modules[__name__])
+_register_monitor_core(app)
 
 
 @app.get("/api/share/view")
@@ -3142,6 +3337,60 @@ async def api_devtools_close_tab(port: int, tid: str):
     return await api_close_target(sid, tid)
 
 
+# CDP 命令单一可审计边界（M-11/B-09）：/api/cdp 主端点与脚本注入通道共用同一
+# 白名单。全集 = 主端点原有白名单 ∪ scripts_builtin.py 内置脚本用到的 method
+# （cdp 类脚本只用 Emulation.*，已包含在内）。scripts_core 的三处直通点
+# （apply_inject_script / inject_watch_loop / api_inject 内联命令）与保存校验
+# 都从这里取，不再各自为政。
+ALLOWED_CDP_METHODS = frozenset({
+    "Page.navigate",
+    "Page.reload",
+    "Page.bringToFront",
+    "Page.getNavigationHistory",
+    "Page.navigateToHistoryEntry",
+    "Page.captureScreenshot",
+    "Page.printToPDF",
+    "Page.getLayoutMetrics",
+    "Runtime.evaluate",
+    # CDP 脚本注入：新文档持久注入 / 撤销。
+    "Page.addScriptToEvaluateOnNewDocument",
+    "Page.removeScriptToEvaluateOnNewDocument",
+    "Page.enable",
+    # 元素检查器：DOM 查询 + 计算样式 + 外链 CSS 内容。
+    "DOM.getDocument",
+    "DOM.querySelector",
+    "DOM.querySelectorAll",
+    "DOM.getBoxModel",
+    "DOM.getOuterHTML",
+    "CSS.getComputedStyleForNode",
+    "CSS.getMatchedStylesForNode",
+    "CSS.getStyleSheetText",
+    # 网络抓包：允许按需启用/停用并读取 CDP 缓存的 Cookie。
+    "Network.enable",
+    "Network.disable",
+    "Network.getCookies",
+    "Network.setExtraHTTPHeaders",
+    "Network.setUserAgentOverride",
+    # Console / 性能 / 设备模拟 / 离线限速。
+    "Runtime.enable",
+    "Runtime.discardConsoleEntries",
+    "Log.enable",
+    "Log.clear",
+    "Performance.enable",
+    "Performance.getMetrics",
+    "Emulation.setDeviceMetricsOverride",
+    "Emulation.clearDeviceMetricsOverride",
+    "Emulation.setUserAgentOverride",
+    "Emulation.setGeolocationOverride",
+    "Emulation.clearGeolocationOverride",
+    "Emulation.setTimezoneOverride",
+    "Emulation.setLocaleOverride",
+    "Network.emulateNetworkConditions",
+})
+# 允许保存/下发的 CDP 域集合（存脚本时只校验域，执行时校验精确 method）
+ALLOWED_CDP_DOMAINS = frozenset(m.split(".", 1)[0] for m in ALLOWED_CDP_METHODS)
+
+
 @app.post("/api/instance/{sid}/cmd")
 async def api_cdp_cmd(sid: str, request: Request):
     """下发 CDP 命令，如 Page.navigate / Page.reload。"""
@@ -3158,51 +3407,7 @@ async def api_cdp_cmd(sid: str, request: Request):
         raise HTTPException(status_code=400, detail="非法的标签 ID")
     # 导航条的后退/前进需要读取历史栈并按 entryId 回退/前进；
     # 与 Page.navigate 一样作用在当前 target 上，不接触其他标签页。
-    allowed = {
-        "Page.navigate",
-        "Page.reload",
-        "Page.bringToFront",
-        "Page.getNavigationHistory",
-        "Page.navigateToHistoryEntry",
-        "Page.captureScreenshot",
-        "Page.printToPDF",
-        "Page.getLayoutMetrics",
-        "Runtime.evaluate",
-        # CDP 脚本注入：新文档持久注入 / 撤销。
-        "Page.addScriptToEvaluateOnNewDocument",
-        "Page.removeScriptToEvaluateOnNewDocument",
-        "Page.enable",
-        # 元素检查器：DOM 查询 + 计算样式 + 外链 CSS 内容。
-        "DOM.getDocument",
-        "DOM.querySelector",
-        "DOM.querySelectorAll",
-        "DOM.getBoxModel",
-        "DOM.getOuterHTML",
-        "CSS.getComputedStyleForNode",
-        "CSS.getMatchedStylesForNode",
-        "CSS.getStyleSheetText",
-        # 网络抓包：允许按需启用/停用并读取 CDP 缓存的 Cookie。
-        "Network.enable",
-        "Network.disable",
-        "Network.getCookies",
-        "Network.setExtraHTTPHeaders",
-        "Network.setUserAgentOverride",
-        # Console / 性能 / 设备模拟 / 离线限速。
-        "Runtime.enable",
-        "Runtime.discardConsoleEntries",
-        "Log.enable",
-        "Log.clear",
-        "Performance.enable",
-        "Performance.getMetrics",
-        "Emulation.setDeviceMetricsOverride",
-        "Emulation.clearDeviceMetricsOverride",
-        "Emulation.setUserAgentOverride",
-        "Emulation.setGeolocationOverride",
-        "Emulation.clearGeolocationOverride",
-        "Emulation.setTimezoneOverride",
-        "Emulation.setLocaleOverride",
-        "Network.emulateNetworkConditions",
-    }
+    allowed = ALLOWED_CDP_METHODS
     if method not in allowed:
         raise HTTPException(status_code=400, detail="不支持的 CDP 命令: " + method)
     if method == "Page.navigate" and isinstance(params, dict) and "url" in params:
@@ -3217,6 +3422,7 @@ async def api_cdp_cmd(sid: str, request: Request):
 
 
 @app.websocket("/ws/cast/{sid}/{tid}")
+@ws_limited
 async def ws_cast(websocket: WebSocket, sid: str, tid: str):
     """抓屏代理：把容器 CDP 的 screencast 帧转发给浏览器，并转发输入事件。
 
@@ -3560,7 +3766,6 @@ async def remote_http_proxy(host_id: str, rest: str, request: Request):
 
     def do():
         import urllib.error
-        import urllib.request
 
         url = host["base"] + "/" + path
         headers = {}
@@ -3568,17 +3773,19 @@ async def remote_http_proxy(host_id: str, rest: str, request: Request):
             headers["X-API-Key"] = host["key"]
         if request.headers.get("content-type"):
             headers["Content-Type"] = request.headers["content-type"]
-        req = urllib.request.Request(
-            url, data=body if body else None, headers=headers, method=request.method
-        )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return resp.status, resp.read(), resp.headers.get("Content-Type", "")
+            # _remote_open：重定向手动跟随并逐跳过 SSRF 校验（M-10），
+            # 响应体走 _read_bounded 强制大小上限（M-36，超限抛 ResponseBodyTooLarge）
+            return _remote_open(url, headers=headers, data=body if body else None,
+                                method=request.method, timeout=30)
         except urllib.error.HTTPError as e:
-            return e.code, e.read(), e.headers.get("Content-Type", "")
+            # 远端错误状态原样透传（404/401 等带体），错误体同样限读
+            return e.code, _read_bounded(e, limit=1024 * 1024), e.headers.get("Content-Type", "")
 
     try:
         status, raw, ctype = await run_in_threadpool(do)
+    except ResponseBodyTooLarge as e:
+        raise HTTPException(status_code=413, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"远端主机 {host_id} 请求失败: {e}")
 
@@ -3625,6 +3832,7 @@ async def remote_http_proxy(host_id: str, rest: str, request: Request):
 
 
 @app.websocket("/remote/{host_id}/{rest:path}")
+@ws_limited
 async def remote_ws_proxy(websocket: WebSocket, host_id: str, rest: str):
     import websocket as ws_client
 
@@ -3756,10 +3964,13 @@ async def cdp_json_proxy(port: int, rest: str, request: Request):
             method=request.method,
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.read().decode("utf-8", "replace")
+            # 响应体大小上限（M-36）：CDP JSON 一般很小，超限视为异常
+            return _read_bounded(resp).decode("utf-8", "replace")
 
     try:
         raw = await run_in_threadpool(do)
+    except ResponseBodyTooLarge as e:
+        raise HTTPException(status_code=413, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"CDP 请求失败: {e}")
 
@@ -3772,18 +3983,7 @@ async def cdp_json_proxy(port: int, rest: str, request: Request):
 
 
 # DevTools 注入逻辑已拆到 app/devtools_core.py（纯字符串处理，命名空间不变）
-try:
-    from devtools_core import *  # noqa: F401,F403
-    from devtools_core import (
-        _dt_event_cache, _dt_event_lock, _dt_event_key, _dt_event_put,
-        _dt_event_replay, _dt_event_clear, _dt_event_is_replayable,
-        _dt_body_cache, _dt_body_lock, _dt_body_put, _dt_body_get, _dt_body_clear,
-        _dt_asset_cache, _dt_asset_lock, _dt_asset_key, _dt_asset_get,
-        _dt_asset_put, _dt_asset_etag, _dt_prepare, _dt_fetch, _dt_discover,
-        _dt_prewarm, _IMPORT_RE,
-    )
-    import devtools_core as _dt_core
-except ImportError:  # 作为 app 包导入时（import app.main）
+if __package__:  # app.main 使用包内副本，顶层 main 使用顶层副本
     from .devtools_core import *  # noqa: F401,F403
     from .devtools_core import (
         _dt_event_cache, _dt_event_lock, _dt_event_key, _dt_event_put,
@@ -3794,7 +3994,19 @@ except ImportError:  # 作为 app 包导入时（import app.main）
         _dt_prewarm, _IMPORT_RE,
     )
     from . import devtools_core as _dt_core
+else:
+    from devtools_core import *  # noqa: F401,F403
+    from devtools_core import (
+        _dt_event_cache, _dt_event_lock, _dt_event_key, _dt_event_put,
+        _dt_event_replay, _dt_event_clear, _dt_event_is_replayable,
+        _dt_body_cache, _dt_body_lock, _dt_body_put, _dt_body_get, _dt_body_clear,
+        _dt_asset_cache, _dt_asset_lock, _dt_asset_key, _dt_asset_get,
+        _dt_asset_put, _dt_asset_etag, _dt_prepare, _dt_fetch, _dt_discover,
+        _dt_prewarm, _IMPORT_RE,
+    )
+    import devtools_core as _dt_core
 _dt_core.log = log
+bind_core_deps("devtools_core", sys.modules[__name__])
 
 
 # 事件/body 缓存与 WS watch 注入已拆到 devtools_core.py
@@ -3848,10 +4060,13 @@ async def cdp_devtools_http(port: int, rest: str, request: Request):
 
             req = urllib.request.Request(f"http://{ip}:9222{path}", method="GET")
             with urllib.request.urlopen(req, timeout=10) as resp:
-                return resp.read(), resp.headers.get("Content-Type", "application/octet-stream")
+                # 响应体大小上限（M-36）：DevTools 资产最大也就几 MB
+                return _read_bounded(resp), resp.headers.get("Content-Type", "application/octet-stream")
 
         try:
             raw, ctype = await run_in_threadpool(do)
+        except ResponseBodyTooLarge as e:
+            raise HTTPException(status_code=413, detail=str(e))
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"DevTools 资源请求失败: {e}")
         entry = await run_in_threadpool(_dt_prepare, raw, ctype, rest, bare)
@@ -3882,6 +4097,7 @@ async def cdp_devtools_http(port: int, rest: str, request: Request):
 
 
 @app.websocket("/{port:int}/devtools/{rest:path}")
+@ws_limited
 async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
     """CDP WebSocket 通用透传：browser 级与 page 级都支持，供自动化客户端连接。"""
     import websocket as ws_client
@@ -3902,17 +4118,26 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
     # 先把上游 CDP 连接建好再 accept 浏览器：目标标签已关闭时上游会握手失败，
     # 若先 accept 再报错，DevTools frontend 会误报「Debugging connection was
     # closed」并让用户检查 --remote-allow-origins（实际是 No such target id）。
+    # accept 与建连放在同一个 try 里（R2-07）：上游握手最长 10s，期间客户端
+    # 断连会让 accept 抛错——此前这条路径跳过收尾、upstream 不显式 close。
     upstream = None
     try:
         upstream = await run_in_threadpool(lambda: ws_client.create_connection(
             f"ws://{ip}:9222/devtools/{rest}", timeout=10, suppress_origin=True
         ))
+        await websocket.accept()
     except Exception as e:
+        if upstream is not None:
+            try:
+                upstream.close()  # accept 失败/建连失败都要关掉已建立的连接
+            except Exception:
+                pass
         audit("inspect.devtools_failed", item.get("sid", ""), detail=("upstream=" + rest + " err=" + str(e)[:160]))
-        await websocket.close(code=4404, reason=("目标不可达: " + str(e)[:120]))
+        try:
+            await websocket.close(code=4404, reason=("目标不可达: " + str(e)[:120]))
+        except Exception:
+            pass
         return
-
-    await websocket.accept()
     stop = threading.Event()
     loop = asyncio.get_running_loop()
     # rest 形如 "page/<tid>" 或 "browser"；page 级才做事件回放缓存。
@@ -4122,16 +4347,20 @@ async def novnc_http_proxy(port: int, rest: str, request: Request):
             method=request.method,
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.read(), resp.headers.get("Content-Type", "application/octet-stream")
+            # 响应体大小上限（M-36）：noVNC 静态资源均为 KB 级
+            return _read_bounded(resp), resp.headers.get("Content-Type", "application/octet-stream")
 
     try:
         data, ctype = await run_in_threadpool(do)
+    except ResponseBodyTooLarge as e:
+        raise HTTPException(status_code=413, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"noVNC 请求失败: {e}")
     return Response(content=data, media_type=ctype)
 
 
 @app.websocket("/{port:int}/websockify")
+@ws_limited
 async def novnc_ws_proxy(websocket: WebSocket, port: int):
     """noVNC websockify 二进制 WS 同源透传（RFB 协议帧，非文本）。"""
     import websocket as ws_client
@@ -4330,12 +4559,13 @@ async def delete_profile(name: str):
 # 通用持久化（审计 / 标签 / 片段 / 模板 / 录制）已拆到 app/store_core.py。
 # 该模块在 import 时把路由注册到 app，符号由下方 `from store_core import *` 重导出，
 # 对 main 的依赖走 _m() 运行时访问，保证测试对 main.X 的 patch 生效。
-try:
-    from store_core import *  # noqa: F401,F403
-    from store_core import register as _register_store_core
-except ImportError:  # 作为 app 包导入时（import app.main）
+if __package__:
     from .store_core import *  # noqa: F401,F403
     from .store_core import register as _register_store_core
+else:
+    from store_core import *  # noqa: F401,F403
+    from store_core import register as _register_store_core
+bind_core_deps("store_core", sys.modules[__name__])
 _register_store_core(app)
 
 
@@ -4362,6 +4592,7 @@ INSPECT_DOMAINS = {
 
 
 @app.websocket("/ws/inspect/{sid}/{tid}")
+@ws_limited
 async def ws_inspect(websocket: WebSocket, sid: str, tid: str):
     import websocket as ws_client
 
@@ -4487,7 +4718,7 @@ async def ws_inspect(websocket: WebSocket, sid: str, tid: str):
 # ---- 批量执行 CDP 命令：对多个实例/标签下发同一 Runtime.evaluate ----
 @app.post("/api/batch/exec")
 async def api_batch_exec(request: Request):
-    body = await request.json()
+    body = await parse_json_body(request)
     targets = body.get("targets") or []   # [{sid, tid}]
     method = str(body.get("method") or "Runtime.evaluate")
     params = body.get("params") or {}
@@ -4552,22 +4783,24 @@ async def api_metrics():
 
 # 定时任务调度器已拆到 app/schedules_core.py；路由由 register 注册，
 # 后台 schedule_loop 线程由模块 import 时启动（行为与拆分前一致）。
-try:
-    from schedules_core import *  # noqa: F401,F403
-    from schedules_core import register as _register_schedules_core
-except ImportError:
+if __package__:
     from .schedules_core import *  # noqa: F401,F403
     from .schedules_core import register as _register_schedules_core
+else:
+    from schedules_core import *  # noqa: F401,F403
+    from schedules_core import register as _register_schedules_core
+bind_core_deps("schedules_core", sys.modules[__name__])
 _register_schedules_core(app)
 
 
 # ===========================================================================
 # CDP 脚本注入（指纹伪装 / 反调试 / 实用片段 / 注入记录 / 自动守护）
 # 已拆到 app/scripts_core.py。符号重导出保持命名空间不变；路由由 register 注册。
-try:
-    from scripts_core import *  # noqa: F401,F403
-    from scripts_core import register as _register_scripts_core
-except ImportError:  # 作为 app 包导入时
+if __package__:
     from .scripts_core import *  # noqa: F401,F403
     from .scripts_core import register as _register_scripts_core
+else:
+    from scripts_core import *  # noqa: F401,F403
+    from scripts_core import register as _register_scripts_core
+bind_core_deps("scripts_core", sys.modules[__name__])
 _register_scripts_core(app)

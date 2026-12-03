@@ -7,9 +7,23 @@
 
 import base64
 import json
+import logging
 import time
 
 import websocket
+
+log = logging.getLogger("cdp-manager.selftest")
+
+# M-47：用例级异常一律计数 + debug 留痕（结果记录逻辑不变）。
+SWALLOWED_ERRORS: "dict[str, int]" = {}
+
+
+def _note_swallowed(where: str, exc=None) -> None:
+    SWALLOWED_ERRORS[where] = SWALLOWED_ERRORS.get(where, 0) + 1
+    try:
+        log.debug("自测用例异常 [%s]: %s", where, exc)
+    except Exception:
+        pass
 
 
 class CDPClient:
@@ -113,6 +127,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
         browser = ver.get("Browser", "")
         record("HTTP /json/version", bool(browser), browser)
     except Exception as e:
+        _note_swallowed("record", e)
         record("HTTP /json/version", False, f"{type(e).__name__}: {e}")
 
     page = None
@@ -123,6 +138,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
         page = pages[0] if pages else None
         record("HTTP /json/list 列出页面", bool(page), f"共 {len(pages)} 个页面")
     except Exception as e:
+        _note_swallowed("record", e)
         record("HTTP /json/list 列出页面", False, f"{type(e).__name__}: {e}")
 
     if not page:
@@ -140,6 +156,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             val = _eval(client, "21*2")
             record("Runtime.evaluate JS 计算", val == 42, f"21*2={val}")
         except Exception as e:
+            _note_swallowed("record", e)
             record("Runtime.evaluate JS 计算", False, str(e))
 
         # 2) Page.navigate：导航到 data URL
@@ -150,6 +167,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             text = _eval(client, "document.getElementById('t').textContent")
             record("Page.navigate 导航并读 DOM", text == "CDPTEST", f"h1={text}")
         except Exception as e:
+            _note_swallowed("record", e)
             record("Page.navigate 导航并读 DOM", False, str(e))
 
         # 2a) Runtime.evaluate：获取完整页面源码
@@ -162,6 +180,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
                 f"HTML {len(html)} 字符，含测试标记={'CDPTEST' in html}",
             )
         except Exception as e:
+            _note_swallowed("record", e)
             record("Runtime.evaluate 获取页面源码", False, str(e))
 
         # 2b) DOM.getDocument / querySelector / getOuterHTML：通过 CDP 读取节点源码
@@ -179,6 +198,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
                 f"{len(outer)} 字符: {outer[:60]}",
             )
         except Exception as e:
+            _note_swallowed("record", e)
             record("DOM.getOuterHTML 读取节点源码", False, str(e))
 
         # 2c) Page.getResourceTree：读取页面资源树
@@ -187,6 +207,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             url = frame.get("url", "")
             record("Page.getResourceTree 读取资源树", bool(url), f"frame url={url[:80]}")
         except Exception as e:
+            _note_swallowed("record", e)
             record("Page.getResourceTree 读取资源树", False, str(e))
 
         # 2d) Runtime.evaluate：awaitPromise 异步求值
@@ -194,6 +215,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             val = _eval(client, "Promise.resolve(21*2)", await_promise=True)
             record("Runtime.evaluate awaitPromise 异步求值", val == 42, f"Promise={val}")
         except Exception as e:
+            _note_swallowed("record", e)
             record("Runtime.evaluate awaitPromise 异步求值", False, str(e))
 
         # 2e) Page.reload：刷新后页面内容仍在
@@ -203,6 +225,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             text = _eval(client, "document.getElementById('t').textContent")
             record("Page.reload 刷新页面", text == "CDPTEST", f"h1={text}")
         except Exception as e:
+            _note_swallowed("record", e)
             record("Page.reload 刷新页面", False, str(e))
 
         # 2f) Runtime.consoleAPICalled：捕获页面控制台事件
@@ -222,6 +245,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
                 f"type={params.get('type')}",
             )
         except Exception as e:
+            _note_swallowed("record", e)
             record("Runtime.consoleAPICalled 控制台事件", False, str(e))
 
         # 2g) DOM.getBoxModel：读取元素布局盒模型（reload 后重新取节点）
@@ -236,6 +260,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             content = model.get("content", [])
             record("DOM.getBoxModel 读取盒模型", len(content) == 8, f"content={len(content)} 点")
         except Exception as e:
+            _note_swallowed("record", e)
             record("DOM.getBoxModel 读取盒模型", False, str(e))
 
         # 2h) Emulation.setDeviceMetricsOverride：修改并恢复视口尺寸
@@ -248,6 +273,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             client.call("Emulation.clearDeviceMetricsOverride")
             record("Emulation.setDeviceMetricsOverride 视口", width == 800, f"innerWidth={width}")
         except Exception as e:
+            _note_swallowed("record", e)
             record("Emulation.setDeviceMetricsOverride 视口", False, str(e))
 
         # 2i) Performance.getMetrics：读取页面性能指标
@@ -257,6 +283,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             names = {m.get("name") for m in metrics}
             record("Performance.getMetrics 性能指标", "Timestamp" in names, f"共 {len(metrics)} 项")
         except Exception as e:
+            _note_swallowed("record", e)
             record("Performance.getMetrics 性能指标", False, str(e))
 
         # 3) Runtime.evaluate：表单读写
@@ -265,6 +292,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             val = _eval(client, "document.getElementById('i').value")
             record("表单输入与读回", val == "abc123", f"value={val}")
         except Exception as e:
+            _note_swallowed("record", e)
             record("表单输入与读回", False, str(e))
 
         # 4) Input.dispatchMouseEvent：真实鼠标点击
@@ -288,6 +316,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             clicked = _eval(client, "window.__clicked")
             record("Input.dispatchMouseEvent 点击", clicked is True, f"clicked={clicked}")
         except Exception as e:
+            _note_swallowed("record", e)
             record("Input.dispatchMouseEvent 点击", False, str(e))
 
         # 5) Input.dispatchKeyEvent：真实键盘输入
@@ -299,6 +328,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             val = _eval(client, "document.getElementById('i').value")
             record("Input.dispatchKeyEvent 键盘输入", val == "XYZ", f"value={val}")
         except Exception as e:
+            _note_swallowed("record", e)
             record("Input.dispatchKeyEvent 键盘输入", False, str(e))
 
         # 5a2) Input.insertText：直接插入文本
@@ -308,6 +338,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             val = _eval(client, "document.getElementById('i').value")
             record("Input.insertText 插入文本", val == "INSERTED", f"value={val}")
         except Exception as e:
+            _note_swallowed("record", e)
             record("Input.insertText 插入文本", False, str(e))
 
         # 5a) Network.setCookie / getCookies：Cookie 写入并读回
@@ -329,6 +360,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             value = hit.get("value") if hit else None
             record("Network.setCookie/getCookies Cookie 读写", value == "cookie-ok", f"value={value}")
         except Exception as e:
+            _note_swallowed("record", e)
             record("Network.setCookie/getCookies Cookie 读写", False, str(e))
 
         # 5b) Network.getAllCookies：列出全部 Cookie
@@ -341,6 +373,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
                 f"共 {len(cookies)} 个 Cookie",
             )
         except Exception as e:
+            _note_swallowed("record", e)
             record("Network.getAllCookies 列出 Cookie", False, str(e))
 
         # 5c) Network.deleteCookies：清理测试 Cookie，避免污染持久化目录
@@ -353,6 +386,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             count = sum(1 for c in left if c.get("name") == "cdp_selftest")
             record("Network.deleteCookies 清理 Cookie", count == 0, f"剩余测试 Cookie {count} 个")
         except Exception as e:
+            _note_swallowed("record", e)
             record("Network.deleteCookies 清理 Cookie", False, str(e))
 
         # 5d) Storage.getUsageAndQuota：读取存储配额
@@ -365,6 +399,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
                 f"usage={usage}, quota={quota}",
             )
         except Exception as e:
+            _note_swallowed("record", e)
             record("Storage.getUsageAndQuota 存储配额", False, str(e))
 
         # 5e) Page.getLayoutMetrics：读取页面布局尺寸
@@ -377,6 +412,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
                 f"viewport={width}x{height}",
             )
         except Exception as e:
+            _note_swallowed("record", e)
             record("Page.getLayoutMetrics 布局尺寸", False, str(e))
 
         # 6) Page.captureScreenshot：截图（同时校验 PNG 文件头）
@@ -390,6 +426,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
                 f"{len(raw)} 字节，PNG 签名={'OK' if png_ok else '错误'}",
             )
         except Exception as e:
+            _note_swallowed("record", e)
             record("Page.captureScreenshot 截图", False, str(e))
 
         # 7) Page.startScreencast：连续抓屏帧（用事件缓存，避免漏掉首帧）
@@ -418,6 +455,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             client.call("Page.stopScreencast")
             record("Page.startScreencast 抓屏帧", frames >= 1, f"收到 {frames} 帧")
         except Exception as e:
+            _note_swallowed("record", e)
             record("Page.startScreencast 抓屏帧", False, str(e))
 
         # 8) Target.createTarget / closeTarget：多标签页管理
@@ -427,12 +465,14 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             new_tid = res.get("targetId", "")
             record("Target.createTarget 新建标签", bool(new_tid), new_tid)
         except Exception as e:
+            _note_swallowed("record", e)
             record("Target.createTarget 新建标签", False, str(e))
         if new_tid:
             try:
                 client.call("Target.closeTarget", {"targetId": new_tid})
                 record("Target.closeTarget 关闭标签", True, new_tid)
             except Exception as e:
+                _note_swallowed("record", e)
                 record("Target.closeTarget 关闭标签", False, str(e))
 
         # 9) Runtime.evaluate：用户代理读取
@@ -441,6 +481,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             ua = str(_eval(client, "navigator.userAgent") or "")
             record("Runtime.evaluate 读取 UA", bool(ua), ua[:100])
         except Exception as e:
+            _note_swallowed("record", e)
             record("Runtime.evaluate 读取 UA", False, str(e))
 
         # 10) 身份伪装断言：三种模式都不应暴露 HeadlessChrome。
@@ -462,6 +503,7 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
                 ("brands=" + ",".join(parts[1:]) if len(parts) > 1 else "") + f" ua={str(fp.get('ua',''))[:60]}",
             )
         except Exception as e:
+            _note_swallowed("record", e)
             record("身份伪装 无 HeadlessChrome 痕迹", False, str(e))
 
         # 11) navigator.webdriver：三种模式都应被启动参数隐藏为 false。
@@ -469,9 +511,11 @@ def run_all(cdp_base: str, emit, browser_mode: str = "full") -> dict:
             wd = _eval(client, "navigator.webdriver")
             record("身份伪装 webdriver 已隐藏", wd is False, f"webdriver={wd}")
         except Exception as e:
+            _note_swallowed("record", e)
             record("身份伪装 webdriver 已隐藏", False, str(e))
 
     except Exception as e:
+        _note_swallowed("record", e)
         record("WebSocket 会话", False, f"{type(e).__name__}: {e}")
     finally:
         if client is not None:

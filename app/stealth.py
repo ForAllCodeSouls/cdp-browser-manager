@@ -68,6 +68,10 @@ class StealthGuard:
         # 已打过补丁的页面 target，避免重复 attach（实测重复 attach 会让
         # userAgentData.brands 变空，且无谓占用 session）。
         self._patched: set[str] = set()
+        # M-39：当前 CDP WS 引用。recv() 阻塞最长 10s，靠 Event 只能等超时；
+        # stop() 主动 close 可立即打断阻塞读，让守护线程即时退出。
+        self._ws = None
+        self._ws_lock = threading.Lock()
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -80,6 +84,13 @@ class StealthGuard:
 
     def stop(self):
         self._stop.set()
+        with self._ws_lock:
+            ws = self._ws
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
 
     # ---------- 内部实现 ----------
 
@@ -112,6 +123,11 @@ class StealthGuard:
                 ws = websocket.create_connection(
                     self._ws_url(), timeout=10, suppress_origin=True
                 )
+                with self._ws_lock:
+                    self._ws = ws
+                    stop_now = self._stop.is_set()
+                if stop_now:  # stop() 在连接建立前就发出：不再进入命令阶段
+                    break
                 # flatten=true 时事件里直接带 sessionId，命令也带 sessionId 即可
                 # 下发到对应页面，无需自己维护多级 target 会话。
                 self._call(ws, "Target.setAutoAttach", {
@@ -157,6 +173,9 @@ class StealthGuard:
                     )
             finally:
                 if ws is not None:
+                    with self._ws_lock:
+                        if self._ws is ws:
+                            self._ws = None
                     try:
                         ws.close()
                     except Exception:

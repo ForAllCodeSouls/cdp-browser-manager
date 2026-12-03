@@ -19,7 +19,24 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
 
+if __package__:
+    from .deps import get_deps
+else:
+    from deps import get_deps
+
+# M-46：本模块真正使用的 main 全局，main 导入后显式绑定；_m() 仅作兼容层。
+REQUIRED_DEPS = (
+    "API_KEY", "LINK_TOKENS", "REMOTE_HOSTS", "UI_HOSTS_FILE", "UI_REMOTE_HOSTS",
+    "_STORE_LOCK", "_mask_secret", "key_ok", "log", "long_lived_key_ok",
+    "reload_hosts", "remote_request", "request_credential", "run_in_threadpool",
+    "save_link_tokens", "save_ui_hosts", "valid_host_entry",
+)
+
+
 def _m():
+    deps = get_deps(sys.modules[__name__])
+    if deps is not None:
+        return deps
     return sys.modules.get("app.main") or sys.modules["main"]
 
 
@@ -100,7 +117,7 @@ async def api_hosts_add(request: Request):
         if "401" in text or "Unauthorized" in text:
             raise HTTPException(
                 status_code=400,
-                detail="远端开启了 _m().API_KEY 鉴权，但连接串里的令牌无效",
+                detail="远端开启了 API_KEY 鉴权，但连接串里的令牌无效",
             )
         raise HTTPException(
             status_code=400, detail="无法连接远端面板，请确认地址与网络可达：" + text
@@ -131,7 +148,7 @@ async def api_hosts_delete(host_id: str, request: Request):
         if len(_m().UI_REMOTE_HOSTS) == before:
             raise HTTPException(
                 status_code=400,
-                detail="该主机不是面板添加的（环境变量 _m().REMOTE_HOSTS 配置的需在服务端修改）",
+                detail="该主机不是面板添加的（环境变量 REMOTE_HOSTS 配置的主机需在服务端修改）",
             )
         _m().save_ui_hosts()
         _m().reload_hosts()
@@ -149,7 +166,7 @@ async def api_link_tokens(request: Request):
         raise HTTPException(status_code=401, detail="API 密钥无效或缺失")
     with _m()._STORE_LOCK:
         tokens = [
-            {"masked": t[:10] + "…" + t[-6:], "created": int((m or {}).get("created", 0)), "token": t}
+            {"masked": _m()._mask_secret(t), "created": int((m or {}).get("created", 0)), "token": t}
             for t, m in _m().LINK_TOKENS.items()
         ]
     return {"auth_required": bool(_m().API_KEY), "tokens": tokens}
@@ -173,9 +190,23 @@ async def api_link_token_create(request: Request):
 
 
 async def api_link_token_revoke(request: Request, token: str = ""):
-    """吊销接入令牌：token 为空时吊销全部。吊销后旧连接串立即失效。"""
+    """吊销接入令牌：token 为空时吊销全部。吊销后旧连接串立即失效。
+
+    token 的取值优先级（M-50）：query `?token=`（旧前端兼容）< `X-Token` 头
+    < body JSON `{"token": ...}`——body/header 不进访问日志，是前端迁移的
+    目标形态；三者同时出现时以后者为准。
+    """
     if not _m().long_lived_key_ok(_m().request_credential(request)):
         raise HTTPException(status_code=401, detail="API 密钥无效或缺失")
+    if not token:
+        token = str(request.headers.get("x-token") or "").strip()
+    if not token:
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                token = str(body.get("token") or "").strip()
+        except Exception:
+            token = ""
     with _m()._STORE_LOCK:
         if token:
             if token not in _m().LINK_TOKENS:

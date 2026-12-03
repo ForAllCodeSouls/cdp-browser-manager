@@ -12,7 +12,22 @@ import time
 from fastapi import HTTPException, Request
 
 
+if __package__:
+    from .deps import get_deps
+else:
+    from deps import get_deps
+
+# M-46：显式依赖边界（详见 deps.py）。
+REQUIRED_DEPS = (
+    "API_KEY", "SHARE_STATE", "SHARE_TTLS", "_STORE_LOCK", "external_base",
+    "key_ok", "log", "query_key_ok", "save_share",
+)
+
+
 def _m():
+    deps = get_deps(sys.modules[__name__])
+    if deps is not None:
+        return deps
     return sys.modules.get("app.main") or sys.modules["main"]
 
 

@@ -16,32 +16,50 @@
         // 换好并定时续期，keyQuery 同步取用取不到时回退 key（不阻塞 UI）。
         let uiTicket = { v: "", exp: 0, ttl: 60 };
         let uiTicketTimer = null;
-        function ticketValid() {
-            return !!(uiTicket.v && Date.now() < uiTicket.exp);
+        let uiTicketPending = null;
+        let authExpiredNotified = false;
+        // M-62：票据判定/写入/守卫与续期时机统一在 CDMP_SHARED，这里只保留页面变量。
+        function ticketValid() { return CDMP_SHARED.ticketValid(uiTicket); }
+        function scheduleTicketRenewal() {
+            uiTicketTimer = CDMP_SHARED.scheduleRenewal(
+                uiTicket, !!(authRequired && apiKey), refreshTicket, uiTicketTimer);
         }
         async function refreshTicket() {
             if (!authRequired || !apiKey) return;
-            try {
-                const r = await api("/api/ticket", { method: "POST" }, 5000);
-                if (r && r.ticket) {
-                    uiTicket.v = r.ticket;
-                    uiTicket.ttl = Math.max(10, parseInt(r.ttl, 10) || 60);
-                    uiTicket.exp = Date.now() + uiTicket.ttl * 1000;
-                }
-            } catch (e) { /* 换不到票据时 keyQuery 回退 key，功能不受影响 */ }
-            // TTL 过半就续期，保证任意时刻打开 WS / iframe 都有有效票据可拼。
-            if (uiTicketTimer) clearTimeout(uiTicketTimer);
-            const wait = ticketValid()
-                ? Math.max(5000, Math.floor((uiTicket.exp - Date.now()) / 2))
-                : 30000;  // 失败时稍后再试
-            uiTicketTimer = setTimeout(refreshTicket, wait);
+            if (uiTicketPending) return uiTicketPending;  // in-flight 守卫，避免旧票覆盖新票
+            uiTicketPending = CDMP_SHARED.refreshTicket(
+                uiTicket, apiKey, function () { return api("/api/ticket", { method: "POST" }, 5000); },
+                { onFinally: scheduleTicketRenewal }
+            ).finally(function () { uiTicketPending = null; });
+            return uiTicketPending;
         }
-        function keyQuery(url) {
-            if (!apiKey) return url;
-            const k = ticketValid() ? "ticket" : "key";
-            const v = ticketValid() ? uiTicket.v : apiKey;
-            return url + (url.includes("?") ? "&" : "?") + k + "=" + encodeURIComponent(v);
+        // 重载 iframe / 重连 WS 前确认票据还有效，落在 TTL 末段就先续期。
+        async function ensureTicket() {
+            if (!authRequired || !apiKey) return;
+            if (!ticketValid() || (uiTicket.exp - Date.now()) <= 5000) await refreshTicket();
         }
+        // 401 且换票也失败：明确提示刷新，不再静默失败（三页文案一致）。
+        function notifyTicketExpired() {
+            if (authExpiredNotified) return;
+            authExpiredNotified = true;
+            toast("凭证已过期，请刷新页面", "error");
+        }
+        window.addEventListener("beforeunload", function () {
+            if (uiTicketTimer) { clearTimeout(uiTicketTimer); uiTicketTimer = null; }
+            if (remotePollTimer) { clearInterval(remotePollTimer); remotePollTimer = null; }
+            if (selftestPollTimer) { clearInterval(selftestPollTimer); selftestPollTimer = null; }
+        });
+        document.addEventListener("visibilitychange", function () {
+            if (document.hidden) {
+                // 后台页面不空转；回前台立即续期并重新安排定时器。
+                if (uiTicketTimer) { clearTimeout(uiTicketTimer); uiTicketTimer = null; }
+                if (remotePollTimer) { clearInterval(remotePollTimer); remotePollTimer = null; }
+            } else {
+                refreshTicket();
+                if ($("remoteMask") && $("remoteMask").classList.contains("open")) openRemote();
+            }
+        });
+        function keyQuery(url) { return CDMP_SHARED.keyQuery(url, apiKey, uiTicket); }
         function updateKeyLabel() {
             const btn = $("btnKey");
             // 服务端没设 API_KEY 时按钮没有任何作用，直接隐藏；401 时由 api() 强制显示。
@@ -59,6 +77,8 @@
             // 密钥变更后原 /ws/state 带的还是旧 key（或无 key 被拒），断开重连。
             if (stateWs) { stateWsManualClose = true; try { stateWs.close(); } catch (e) {} stateWs = null; }
             if (stateWsRetry) { clearTimeout(stateWsRetry); stateWsRetry = null; }
+            stateWsRetryDelay = 1000;  // 新密钥重连从最短退避开始
+            authExpiredNotified = false;
             initHosts().then(() => { load(); loadRemoteProfiles(); refreshTicket(); connectStateWs(); });
         }
         function showKeyMask(msg) {
@@ -117,13 +137,13 @@
         // 实例所在主机的面板地址：远端实例跳到那台主机自己的面板（跟「远程」列表一致），
         // 本机实例用当前面板。hosts 由 initHosts() 在 load() 前加载好。
         function instancePanelBase(i) {
-            if (!i || !i.host || i.host === "local") return "";
+            if (!i || !i.host || i.host === CDMP_CONST.HOST_LOCAL) return "";
             const h = (hosts || []).find(x => x.id === i.host);
             return h ? safeHostUrl(h.base) : "";
         }
 
         function renderRemoteHosts(list) {
-            const remotes = list.filter(h => h.id !== "local");
+            const remotes = list.filter(h => h.id !== CDMP_CONST.HOST_LOCAL);
             $("remoteHostStat").textContent = remotes.length ? remotes.length + " 台" : "";
             const box = $("remoteHostList");
             if (!remotes.length) {
@@ -240,8 +260,10 @@
         async function revokeLinkToken(token) {
             if (!await ask("吊销该令牌？使用它的连接串会立即失效。", { title: "吊销令牌", danger: true })) return;
             try {
-                const res = await fetch(addQuery("/api/link/token", "token", token), {
-                    method: "DELETE", headers: authHeaders()
+                // M-50：令牌改走请求体，不再拼进 URL query（避免泄漏进访问日志/Referer）。
+                const res = await fetch("/api/link/token", {
+                    method: "DELETE", headers: { ...authHeaders(), "Content-Type": "application/json" },
+                    body: JSON.stringify({ token: token })
                 });
                 if (!res.ok) {
                     const d = await res.json().catch(() => ({}));
@@ -306,14 +328,14 @@
             const m = s.match(/^\/(?:api\/)?instance\/([^/?]+)/);
             if (!m) return s;
             const inst = instances[decodeURIComponent(m[1])];
-            if (inst && inst.host && inst.host !== "local") {
+            if (inst && inst.host && inst.host !== CDMP_CONST.HOST_LOCAL) {
                 return "/remote/" + encodeURIComponent(inst.host) + s;
             }
             return s;
         }
 
-        const SETTINGS_KEY = "cdpManagerSettings";
-        const QUALITY_KEY = "cdpManagerQualitySuggested";
+        const SETTINGS_KEY = CDMP_CONST.STORAGE.settings;
+        const QUALITY_KEY = CDMP_CONST.STORAGE.qualitySuggested;
         // 按浏览器报告的网络自动建议画质档位；仅首次访问、用户未手动保存时生效。
         function suggestQuality() {
             try {
@@ -330,7 +352,7 @@
         function loadSettings() {
             try {
                 const s = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
-                let q = ["low", "medium", "high"].includes(s.quality) ? s.quality : "";
+                let q = CDMP_CONST.QUALITY_VALUES.includes(s.quality) ? s.quality : "";
                 if (!q) {
                     // 没有手动保存过画质：用自动建议，并记住"已建议"，之后仍允许手动覆盖。
                     if (!localStorage.getItem(QUALITY_KEY)) {
@@ -341,27 +363,27 @@
                     }
                 }
                 return {
-                    preview: s.preview === "cast" ? "cast" : "vnc",
+                    preview: s.preview === CDMP_CONST.PREVIEW_CAST ? CDMP_CONST.PREVIEW_CAST : CDMP_CONST.PREVIEW_VNC,
                     page: s.page === "vnc.html" ? "vnc.html" : "vnc_lite.html",
                     scale: s.scale === "0" ? "0" : "1",
                     screenLocked: s.screenLocked === true,
                     // VNC 新标签自动切换默认关闭：脚本控制浏览器时不要抢焦点/激活标签。
                     autoSwitchTab: s.autoSwitchTab === true,
                     quality: q,
-                    captureMode: s.captureMode === "snap" ? "snap" : "cast",
-                    snapRate: ["fast", "normal", "eco"].includes(s.snapRate) ? s.snapRate : "normal",
+                    captureMode: s.captureMode === CDMP_CONST.CAPTURE_SNAP ? CDMP_CONST.CAPTURE_SNAP : CDMP_CONST.CAPTURE_CAST,
+                    snapRate: CDMP_CONST.SNAP_RATES.includes(s.snapRate) ? s.snapRate : "normal",
                 };
             } catch (e) {
-                return { preview: "vnc", page: "vnc_lite.html", scale: "1", screenLocked: false,
+                return { preview: CDMP_CONST.PREVIEW_VNC, page: "vnc_lite.html", scale: "1", screenLocked: false,
                     autoSwitchTab: false, quality: suggestQuality(),
-                    captureMode: "cast", snapRate: "normal" };
+                    captureMode: CDMP_CONST.CAPTURE_CAST, snapRate: "normal" };
             }
         }
         let settings = loadSettings();
         screenLocked = settings.screenLocked === true;
 
         // 记住当前所在的实例与标签：管理页面刷新后回到原来的画面，而不是跳回列表第一个。
-        const LAST_VIEW_KEY = "cdpManagerLastView";
+        const LAST_VIEW_KEY = CDMP_CONST.STORAGE.lastView;
         let restoreView = null;
         try {
             const lv = JSON.parse(localStorage.getItem(LAST_VIEW_KEY) || "null");
@@ -755,6 +777,7 @@
                 toast("自测已启动，结果卡片在下方实时更新，画面将依次展示被测浏览器", "ok");
                 if (selftestPollTimer) clearInterval(selftestPollTimer);
                 selftestPollTimer = setInterval(async () => {
+                    if (document.hidden) return;  // 后台暂停，回前台下一轮继续收集结果
                     try {
                         const s = await api("/api/selftest/status", {}, 10000);
                         if (s.result && s.result.modes) renderSelftestCards(s.result, s.running);

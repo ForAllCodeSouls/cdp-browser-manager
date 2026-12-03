@@ -71,7 +71,7 @@ class ParseHostsTests(unittest.TestCase):
         self.assertEqual(hosts[0]["key"], "k")
 
     def test_simple_format(self):
-        hosts = main.parse_remote_hosts("b|主机B|https://b.example.com|k;c|C|http://127.0.0.1:8000")
+        hosts = main.parse_remote_hosts("b|主机B|https://b.example.com|k;c|C|http://10.0.0.8:8000")
         self.assertEqual([h["id"] for h in hosts], ["b", "c"])
         self.assertEqual(hosts[1]["key"], "")
 
@@ -171,7 +171,7 @@ class QualityToggleJsTests(unittest.TestCase):
         self.assertIn("qseg", self.src)
         self.assertIn("QUALITY_LABELS", self.src)
         # 三档都渲染成按钮，点击调用全局 setQuality。
-        self.assertIn("['low', 'medium', 'high'].map", self.src)
+        self.assertIn("CDMP_CONST.QUALITY_VALUES.map", self.src)
         self.assertIn("setQuality(\\'' + k + '\\')", self.src)
 
     def test_set_quality_persists_and_reconnects(self):
@@ -186,7 +186,8 @@ class QualityToggleJsTests(unittest.TestCase):
         self.assertIn("qualityHint(mode, settings.quality, cm, settings.snapRate)", self.src)
         self.assertIn('class="qhint"', self.src)
         i = self.src.index("function qualityHint")
-        seg = self.src[i:i + 700]
+        # 窗口留足余量：函数体内常量名比字面量长，窗口过紧会截断断言目标。
+        seg = self.src[i:i + 1000]
         for q in ("low", "medium", "high"):
             self.assertIn(q + ":", seg)
         self.assertIn("cast:", seg)
@@ -455,8 +456,8 @@ class CaptureModeTests(unittest.TestCase):
     def test_js_mode_switch_persists_and_reconnects(self):
         self.assertIn("function setCaptureMode(m)", self.js)
         self.assertIn("function setSnapRate(r)", self.js)
-        self.assertIn("captureMode: s.captureMode === \"snap\" ? \"snap\" : \"cast\"", self.js)
-        self.assertIn("snapRate: [\"fast\", \"normal\", \"eco\"].includes(s.snapRate)", self.js)
+        self.assertIn("captureMode: s.captureMode === CDMP_CONST.CAPTURE_SNAP ? CDMP_CONST.CAPTURE_SNAP : CDMP_CONST.CAPTURE_CAST", self.js)
+        self.assertIn("snapRate: CDMP_CONST.SNAP_RATES.includes(s.snapRate)", self.js)
         # 切换模式/间隔都要重连画面
         i = self.js.index("function setCaptureMode(m)")
         seg = self.js[i:i + 500]
@@ -521,7 +522,7 @@ class MonitorPanelJsTests(unittest.TestCase):
         self.assertIn('class="mon-toggle switch-wrap"', self.src)
         self.assertIn('this.checked)', self.src)
         self.assertIn('<span class="switch"></span>', self.src)
-        self.assertIn('const MONITOR_KEY = "cdpManagerMonitorSids"', self.src)
+        self.assertIn('const MONITOR_KEY = CDMP_CONST.STORAGE.monitorSids', self.src)
 
     def test_monitor_view_not_hidden_with_layout(self):
         # 回归：曾把整个 .layout display:none 导致监控面板（其子元素）一起被藏。
@@ -533,7 +534,7 @@ class MonitorPanelJsTests(unittest.TestCase):
 
     def test_sidebar_global_toggle_and_persistence(self):
         # 全局侧栏显隐：普通视图与监控面板都生效，状态持久化。
-        for token in ('id="btnSidebar"', 'const SIDEBAR_KEY = "cdpManagerSidebarHidden"',
+        for token in ('id="btnSidebar"', 'const SIDEBAR_KEY = CDMP_CONST.STORAGE.sidebarHidden',
                       'let sidebarHidden = false;', 'function toggleSidebar(force)',
                       'function loadSidebarHidden()', 'function applySidebar()',
                       '.layout.sidebar-hidden > aside { display: none; }',
@@ -574,7 +575,7 @@ class MonitorPanelJsTests(unittest.TestCase):
 
     def test_instances_local_first_then_created_at(self):
         self.assertIn("Object.values(instances).sort((a, b)", self.src)
-        self.assertIn('const ha = (a.host && a.host !== "local") ? 1 : 0;', self.src)
+        self.assertIn('const ha = (a.host && a.host !== CDMP_CONST.HOST_LOCAL) ? 1 : 0;', self.src)
         self.assertIn("if (ha !== hb) return ha - hb;", self.src)
         self.assertIn("(b.created_at || 0) - (a.created_at || 0)", self.src)
 
@@ -593,18 +594,18 @@ class HostFilterJsTests(unittest.TestCase):
 
     def test_host_filter_ui_and_state(self):
         self.assertIn('id="hostFilter"', self.src)
-        self.assertIn('const HOST_FILTER_KEY = "cdpManagerHostFilter"', self.src)
+        self.assertIn('const HOST_FILTER_KEY = CDMP_CONST.STORAGE.hostFilter', self.src)
         self.assertIn("function setHostFilter(id)", self.src)
         self.assertIn("function renderHostFilter(all)", self.src)
         self.assertIn("loadHostFilter();", self.src)
         # 筛选标签含「全部」「本机」与远端主机
         self.assertIn('{ id: "all", name: "全部"', self.src)
-        self.assertIn('{ id: "local", name: "本机"', self.src)
+        self.assertIn('{ id: CDMP_CONST.HOST_LOCAL, name: "本机"', self.src)
 
     def test_filter_applies_to_list(self):
         seg = self.src[self.src.index("const list = all.filter"):self.src.index("const list = all.filter") + 220]
         self.assertIn('hostFilter === "all"', seg)
-        self.assertIn('i.host === hostFilter', seg)
+        self.assertIn('i.host === CDMP_CONST.HOST_LOCAL', seg)
 
     def test_remote_address_opens_host_panel(self):
         self.assertIn("function safeHostUrl(base)", self.src)
@@ -901,9 +902,14 @@ class IntegrationTests(unittest.TestCase):
         cls.thread.start()
         cls.base = "http://127.0.0.1:%d" % cls.server.server_address[1]
         cls.hosts = [{"id": "B", "name": "主机B", "base": cls.base, "key": "remote-secret"}]
+        # M-10 SSRF 防护默认拒绝环回目标；本套件用本机 ThreadingHTTPServer 模拟
+        # 远端 manager，走文档化的 REMOTE_HOSTS_ALLOW_LOOPBACK=1 放行路径。
+        cls._loopback_patch = patch.object(main, "_REMOTE_HOSTS_ALLOW_LOOPBACK", True)
+        cls._loopback_patch.start()
 
     @classmethod
     def tearDownClass(cls):
+        cls._loopback_patch.stop()
         cls.server.shutdown()
         cls.server.server_close()
 
@@ -1136,10 +1142,16 @@ class PanelUiStateTests(unittest.TestCase):
 
     def test_401_reveals_key_entry(self):
         i = self.src.index("async function api(")
-        seg = self.src[i:i + 1100]
-        self.assertIn("res.status === 401", seg)
+        # R2-05 + M-62：401 判定已收敛到共享 requestJson，页面只保留 on401 语义。
+        seg = self.src[i:i + 1600]
+        self.assertIn("on401: async function", seg)
+        self.assertIn("res.status === 401 && ctx.on401", self.src)
         self.assertIn("authRequired = true", seg)
+        self.assertIn("updateKeyLabel()", seg)  # 密钥入口仍可见
         self.assertIn("showKeyMask(", seg)
+        self.assertIn("await refreshTicket()", seg)
+        self.assertIn("notifyTicketExpired()", seg)
+        self.assertIn("凭证已过期，请刷新页面", seg)  # 换票失败有明确提示
 
     def test_manual_refresh_button_removed(self):
         self.assertNotIn('<button onclick="load()">刷新</button>', self.src)
@@ -1147,7 +1159,7 @@ class PanelUiStateTests(unittest.TestCase):
         self.assertIn("setInterval(() => { if (!document.hidden && !bgEcoMode) load(true); }, 10000)", self.src)
 
     def test_monitor_view_persisted(self):
-        self.assertIn('const MONITOR_VIEW_KEY = "cdpManagerMonitorView";', self.src)
+        self.assertIn('const MONITOR_VIEW_KEY = CDMP_CONST.STORAGE.monitorView;', self.src)
         self.assertIn("pendingMonitorRestore = loadMonitorView();", self.src)
         i = self.src.index("function toggleMonitorView(")
         seg = self.src[i:i + 700]
@@ -1157,7 +1169,7 @@ class PanelUiStateTests(unittest.TestCase):
         self.assertIn("toggleMonitorView(true, true)", self.src)
 
     def test_instances_split_into_temp_and_persist_groups(self):
-        self.assertIn('const GROUP_STATE_KEY = "cdpManagerGroups";', self.src)
+        self.assertIn('const GROUP_STATE_KEY = CDMP_CONST.STORAGE.groups;', self.src)
         self.assertIn('renderInstGroup("temp", "临时实例"', self.src)
         self.assertIn('renderInstGroup("persist", "持久实例"', self.src)
         self.assertNotIn('renderInstGroup("temp", "临时列表"', self.src)
@@ -1398,7 +1410,7 @@ class PanelEcoAndShareTests(unittest.TestCase):
     def test_new_tab_auto_switch_and_restore_button(self):
         # 新标签（含脚本弹出）自动切到最新打开的；VNC 同步激活。
         i = self.src.index("async function pollCastTargets(")
-        seg = self.src[i:i + 2200]
+        seg = self.src[i:i + 2600]
         self.assertIn("const added = targets.filter(t => !knownIds.has(t.id));", seg)
         self.assertIn("const newest = added[added.length - 1].id;", seg)
         self.assertIn("setPreferredTid(newest)", seg)
@@ -1408,7 +1420,7 @@ class PanelEcoAndShareTests(unittest.TestCase):
         seg2 = self.src[j:j + 1300]
         self.assertNotIn("confirm(", seg2)
         # 恢复上次关闭标签：栈持久化 + 允许连续恢复 + 导航条图标按钮（VNC 共用）。
-        for token in ('const CLOSED_TABS_KEY = "cdpManagerClosedTabs"',
+        for token in ('const CLOSED_TABS_KEY = CDMP_CONST.STORAGE.closedTabs',
                       "function pushClosedTab(sid, url, title)",
                       "async function restoreClosedTab()",
                       "list.pop()", "pushClosedTab(sel.sid, target.url, target.title)",
@@ -1542,11 +1554,14 @@ class PanelEcoAndShareTests(unittest.TestCase):
         self.assertIn('<input class="url" id="castUrl"', c)
         self.assertIn('if (document.activeElement !== urlBox) urlBox.value = cur.url || "";', c)
         self.assertNotIn('$("navRow").innerHTML', c)
-        # 断线自动重试 2 次（600ms/1200ms），与管理页一致。
+        # M-52：断线指数退避 1/2/4/8/16s（上限 30s），成功后 onopen 归零。
         self.assertIn("function connect(attempt)", c)
-        self.assertIn("if (attempt < 2)", c)
-        self.assertIn("600 * (attempt + 1)", c)
-        self.assertIn("setTimeout(() => { if (myGen === gen) connect(attempt + 1);", c)
+        self.assertIn("let curAttempt = Number(attempt) || 0", c)
+        self.assertIn("if (curAttempt < 5)", c)  # 重连仍有上限
+        self.assertIn("1000 * (1 << curAttempt)", c)
+        self.assertIn("const delay = Math.min(30000, 1000 * (1 << curAttempt));", c)
+        self.assertIn("setTimeout(() => { if (myGen === gen) connect(curAttempt + 1); }, delay);", c)
+        self.assertIn('curAttempt = 0; setState("实时", "live");', c)
 
         # 4) 管理页 document mouseup 监听可解绑：重挂载前移除，避免切换实例累积。
         self.assertIn("let castDocMouseup = null;", self.src)
@@ -1554,12 +1569,14 @@ class PanelEcoAndShareTests(unittest.TestCase):
         self.assertIn('document.addEventListener("mouseup", castDocMouseup)', self.src)
 
         # 5) HTTP fetch 只带 X-API-Key 头，不再把密钥拼进 URL（WS/脚本展示除外）。
+        #    M-62：面板 API 走 CDMP_SHARED.requestJson，鉴权头由共享层统一拼接。
         self.assertNotIn('fetch(keyQuery("/api/hosts")', self.src)
         self.assertNotIn('fetch(keyQuery("/api/link/token")', self.src)
         for token in (
             'fetch("/api/hosts", { headers: authHeaders() })',
             'fetch("/api/link/token", { headers: authHeaders() })',
-            'fetch(scopeUrl(url), opts)',
+            'CDMP_SHARED.requestJson(url, options, timeoutMs',
+            'headers: { ...((options || {}).headers || {}), ...authHeaders(ctx.apiKey) }',
         ):
             self.assertIn(token, self.src)
 
@@ -1611,7 +1628,7 @@ class PanelEcoAndShareTests(unittest.TestCase):
         self.assertNotIn(">VNC 画面 ↗</button>", self.src)
         self.assertNotIn(">桌面画面 ↗</button>", self.src)
         self.assertNotIn(">网页画面 ↗</button>", self.src)
-        self.assertIn('mode === "vnc" && vncUrl(sel)', self.src)
+        self.assertIn('mode === CDMP_CONST.PREVIEW_VNC && vncUrl(sel)', self.src)
         # VNC 画面：VNC 模式下渲染，打开 noVNC 地址。
         self.assertIn("function openVncPage()", self.src)
         self.assertIn('onclick="openVncPage()"', self.src)
@@ -1739,11 +1756,17 @@ class PanelEcoAndShareTests(unittest.TestCase):
         self.assertIn("if (cur && cur.used_by)", s)
         self.assertIn("正在使用该目录，请先停止实例再删除", s)
         # 远端目录拉取与 10 秒实例轮询解耦，另有 60 秒独立定时器。
-        self.assertIn("setInterval(() => { if (!document.hidden && !bgEcoMode) loadRemoteProfiles(); }, 60000);", s)
+        # M-57：定时器统一在 startBgPollTimers() 里登记句柄，语义不变。
+        self.assertIn("setInterval(() => { if (!document.hidden && !bgEcoMode) loadRemoteProfiles(); }, 60000)", s)
+        self.assertIn("function startBgPollTimers()", s)
+        self.assertIn("window.addEventListener(\"beforeunload\", stopBgPollTimers)", s)
+        # 隐藏（blur/visibilitychange）时暂停定时轮询，保留原本「后台不空转」意图。
+        i = s.index("function enterBgEco()")
+        self.assertIn("stopBgPollTimers();", s[i:i + 400])
         # 「复用已有持久目录」下拉跟随目标主机：本机列 profiles，远端列那台主机的
         # remoteProfiles；不能像以前那样只列本机（选远程时永远「无可用目录」）。
         seg = s[s.index("async function refreshReuseOptions()"):s.index("async function confirmCreate()")]
-        self.assertIn('host === "local"', seg)
+        self.assertIn('host === CDMP_CONST.HOST_LOCAL', seg)
         self.assertIn("pool = profiles.filter(p => !p.used_by)", seg)
         self.assertIn("remoteProfiles.filter(p => p.host === host && !p.used_by)", seg)
         self.assertIn('onchange="refreshReuseOptions()"', s)
@@ -1804,10 +1827,10 @@ class WebConfirmAndRemoteUsageTests(unittest.TestCase):
         s = self.src
         # 创建远端实例后主动刷新，否则「使用中」要等 60 秒轮询。
         create_seg = s[s.index("closeCreate();"):s.index("async function loadRemoteProfiles") ]
-        self.assertIn('if (createHost !== "local") await loadRemoteProfiles(true, createHost)', create_seg)
+        self.assertIn('if (createHost !== CDMP_CONST.HOST_LOCAL) await loadRemoteProfiles(true, createHost)', create_seg)
         stop_seg = s[s.index("async function stop(sid)"):s.index("async function confirmStopSelected()")]
-        self.assertIn("const stoppedHost = (instances[sid] || {}).host || \"local\"", stop_seg)
-        self.assertIn('if (stoppedHost !== "local") await loadRemoteProfiles(true, stoppedHost)', stop_seg)
+        self.assertIn("const stoppedHost = (instances[sid] || {}).host || CDMP_CONST.HOST_LOCAL", stop_seg)
+        self.assertIn('if (stoppedHost !== CDMP_CONST.HOST_LOCAL) await loadRemoteProfiles(true, stoppedHost)', stop_seg)
         bulk_seg = s[s.index("async function confirmStopSelected()"):s.index("// ---- 只读分享")]
         self.assertIn("const remoteHosts = new Set(", bulk_seg)
         self.assertIn("for (const h of remoteHosts) await loadRemoteProfiles(true, h);", bulk_seg)
@@ -1915,7 +1938,7 @@ class ProfileSafetyAndMigrationTests(unittest.TestCase):
         # 复现：选远程主机后「复用已有持久目录」下拉为空。修复点是下拉跟随目标主机。
         self.assertIn("async function refreshReuseOptions()", s)
         seg = s[s.index("async function refreshReuseOptions()"):s.index("async function confirmCreate()")]
-        self.assertIn('$("createHost") ? $("createHost").value : "local"', seg)
+        self.assertIn('$("createHost") ? $("createHost").value : CDMP_CONST.HOST_LOCAL', seg)
         self.assertIn("remoteProfiles.filter(p => p.host === host && !p.used_by)", seg)
         self.assertIn("await loadRemoteProfiles()", seg)  # 首次切主机主动拉取
         self.assertIn('id="reuseHint"', s)
@@ -1969,7 +1992,7 @@ class ProfileSafetyAndMigrationTests(unittest.TestCase):
         seg = s[s.index("async function confirmStopSelected()"):
                 s.index("// ---- 只读分享")]
         self.assertIn("const remoteHosts = new Set(", seg)
-        self.assertIn(".filter(h => h !== \"local\")", seg)
+        self.assertIn(".filter(h => h !== CDMP_CONST.HOST_LOCAL)", seg)
         self.assertIn("for (const h of remoteHosts) await loadRemoteProfiles(true, h);", seg)
 
 
@@ -2124,6 +2147,77 @@ class ShareBackendTests(unittest.TestCase):
             self.assertEqual(self.client.post("/api/share", json={}).status_code, 401)
             self.assertEqual(self.client.post("/api/share/renew").status_code, 401)
 
+
+class FrontendConstantConvergenceTests(unittest.TestCase):
+    """M-63：跨页面/跨模块的魔法字符串收敛到 CDMP_CONST。
+
+    收敛的红线是「值不能变」——localStorage 键、主机标识、状态值、画质/抓屏档位
+    都直接参与老用户本地存储与后端接口约定，一旦改动会导致升级后丢配置或 404。
+    """
+
+    EXPECTED_STORAGE = {
+        "apiKey": "cdpManagerApiKey",
+        "settings": "cdpManagerSettings",
+        "lang": "cdpLang",
+        "closedTabs": "cdpManagerClosedTabs",
+        "hostFilter": "cdpManagerHostFilter",
+        "monitorSids": "cdpManagerMonitorSids",
+        "monitorView": "cdpManagerMonitorView",
+        "monitorRev": "cdpManagerMonitorRev",
+        "uiPrefsRev": "cdpManagerUiPrefsRev",
+        "groups": "cdpManagerGroups",
+        "sidebarHidden": "cdpManagerSidebarHidden",
+        "lastView": "cdpManagerLastView",
+        "qualitySuggested": "cdpManagerQualitySuggested",
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        jsdir = Path(ROOT) / "app" / "static" / "js"
+        cls.shared = (jsdir / "00-shared.js").read_text(encoding="utf-8", errors="replace")
+        cls.other_js = {
+            p.name: p.read_text(encoding="utf-8", errors="replace")
+            for p in sorted(jsdir.glob("*.js"))
+            if p.name != "00-shared.js"
+        }
+        cls.index_src = read_index_source()
+
+    def test_const_object_defined(self):
+        self.assertIn("window.CDMP_CONST = Object.freeze({", self.shared)
+        for token in ('HOST_LOCAL: "local"', 'STATUS_RUNNING: "running"',
+                      'CAPTURE_CAST: "cast"', 'CAPTURE_SNAP: "snap"',
+                      'PREVIEW_VNC: "vnc"', 'CAPTURE_VALUES', "QUALITY_VALUES", "SNAP_RATES"):
+            self.assertIn(token, self.shared, token)
+
+    def test_storage_key_values_unchanged(self):
+        # 升级兼容红线：键名一个字符都不能改。
+        for name, value in self.EXPECTED_STORAGE.items():
+            self.assertIn('%s: "%s"' % (name, value), self.shared, name)
+
+    def test_storage_keys_not_duplicated_outside_shared(self):
+        for name, js in self.other_js.items():
+            for value in self.EXPECTED_STORAGE.values():
+                self.assertNotIn('"%s"' % value, js, "%s 仍硬编码 %s" % (name, value))
+
+    def test_semantic_literals_not_duplicated_outside_shared(self):
+        # 主机标识/状态/抓屏与预览模式取值只能出现在共享常量里，页面一律引用常量。
+        for name, js in self.other_js.items():
+            for lit in ('"local"', '"running"', '"snap"', '"cast"', '"vnc"'):
+                self.assertNotIn(lit, js, "%s 仍硬编码 %s" % (name, lit))
+
+    def test_quality_and_snap_rate_arrays_centralised(self):
+        for name, js in self.other_js.items():
+            for lit in ('["low", "medium", "high"]', "['low', 'medium', 'high']",
+                        '["fast", "normal", "eco"]', "['fast', 'normal', 'eco']",
+                        "['cast', 'snap']"):
+                self.assertNotIn(lit, js, "%s 仍硬编码档位数组 %s" % (name, lit))
+
+    def test_pages_use_constants(self):
+        # 四类页面（面板/抓屏/同屏工具/分享）都引用了收敛后的常量。
+        for token in ("const API_KEY_STORAGE = CDMP_CONST.STORAGE.apiKey",
+                      "const SETTINGS_KEY = CDMP_CONST.STORAGE.settings",
+                      "const LAST_VIEW_KEY = CDMP_CONST.STORAGE.lastView"):
+            self.assertIn(token, self.index_src, token)
 
 if __name__ == "__main__":
     print("集成测试:", "启用" if HAS_TESTCLIENT else "跳过（本地缺少 fastapi/httpx）")

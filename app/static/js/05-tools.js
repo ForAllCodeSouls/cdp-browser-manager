@@ -1,9 +1,32 @@
         // ---------------- 后台省流 ----------------
+        // M-57：低频轮询统一登记句柄，后台/卸载时清理，回前台重建；
+        // 先 clear 再 set，保证重复初始化不会叠加定时器。
+        let bgPollTimers = [];
+        function stopBgPollTimers() {
+            for (const t of bgPollTimers) clearInterval(t);
+            bgPollTimers = [];
+            if (monitorPullTimer) { clearInterval(monitorPullTimer); monitorPullTimer = null; }
+        }
+        function startBgPollTimers() {
+            stopBgPollTimers();
+            bgPollTimers.push(setInterval(() => { if (!document.hidden && !bgEcoMode) load(true); }, 10000));
+            monitorPullTimer = setInterval(() => {
+                if (!document.hidden && !bgEcoMode && (!authRequired || apiKey)) {
+                    pullMonitorSids();
+                    pullPrefs();
+                }
+            }, 5000);
+            bgPollTimers.push(monitorPullTimer);
+            bgPollTimers.push(setInterval(() => { if (!document.hidden && !bgEcoMode) loadRemoteProfiles(); }, 60000));
+            bgPollTimers.push(setInterval(() => { if (!document.hidden && !bgEcoMode) pollCastTargets(); }, 2500));
+            bgPollTimers.push(setInterval(() => { if (!document.hidden) checkImageStatus(); }, 300000));
+        }
         // 标签页切走/窗口失焦时断开所有画面通道（含 iframe 内的 VNC），回前台
         // 立即重挂，不等待 10 秒轮询，既省流量又不牺牲切回来的第一响应。
         function enterBgEco() {
             if (bgEcoMode) return;
             bgEcoMode = true;
+            stopBgPollTimers();
             document.body.classList.add("bg-eco");
             if (castWs) { try { castWs.close(); } catch (e) {} castWs = null; }
             if (frameTimer) { clearTimeout(frameTimer); frameTimer = null; }
@@ -21,6 +44,7 @@
         function leaveBgEco() {
             if (!bgEcoMode) return;
             bgEcoMode = false;
+            startBgPollTimers();
             document.body.classList.remove("bg-eco");
             // 监控视图：用已保存的 tid 立刻重连每张卡片。
             for (const sid of Object.keys(monitorCards)) {
@@ -43,7 +67,7 @@
             if (monitorViewOpen) return;  // 监控面板打开时不维护普通视图的抓屏通道
             const sel = currentSel();
             if (!sel || !castState || castState.sid !== sel.sid) return;
-            const vncMode = effectiveMode(sel) === "vnc";
+            const vncMode = effectiveMode(sel) === CDMP_CONST.PREVIEW_VNC;
             try {
                 let targets = await fetchTargets(sel);
                 if (!targets.length) {
@@ -142,13 +166,13 @@
             // 统计各主机实例数（本机永远在第一个，远端按 hosts 顺序）。
             const counts = {};
             for (const i of all) {
-                const key = (i.host && i.host !== "local") ? i.host : "local";
+                const key = (i.host && i.host !== CDMP_CONST.HOST_LOCAL) ? i.host : CDMP_CONST.HOST_LOCAL;
                 counts[key] = (counts[key] || 0) + 1;
             }
             const opts = [{ id: "all", name: "全部", n: all.length }];
-            opts.push({ id: "local", name: "本机", n: counts.local || 0 });
+            opts.push({ id: CDMP_CONST.HOST_LOCAL, name: "本机", n: counts.local || 0 });
             for (const h of hosts) {
-                if (h.id === "local") continue;
+                if (h.id === CDMP_CONST.HOST_LOCAL) continue;
                 opts.push({ id: h.id, name: h.name || h.id, n: counts[h.id] || 0 });
             }
             // 选中项已不存在（主机被删/实例清空）时回落到全部，避免空白列表。
@@ -219,7 +243,7 @@
                             : '') +
                     '</div>' +
                     '<div class="meta">' + statusBadge(i) + kernelBadge(i) + profileBadge(i) +
-                        (i.host && i.host !== "local"
+                        (i.host && i.host !== CDMP_CONST.HOST_LOCAL
                             ? (instancePanelBase(i)
                                 ? '<a class="badge host badge-host-link"' +
                                     ' href="' + esc(instancePanelBase(i) + "/") + '"' +
@@ -252,16 +276,16 @@
         function render() {
             // 排序：本机在前、远端主机在后，各自按创建时间倒序（最新在前）。
             const all = Object.values(instances).sort((a, b) => {
-                const ha = (a.host && a.host !== "local") ? 1 : 0;
-                const hb = (b.host && b.host !== "local") ? 1 : 0;
+                const ha = (a.host && a.host !== CDMP_CONST.HOST_LOCAL) ? 1 : 0;
+                const hb = (b.host && b.host !== CDMP_CONST.HOST_LOCAL) ? 1 : 0;
                 if (ha !== hb) return ha - hb;
                 return (b.created_at || 0) - (a.created_at || 0);
             });
             renderHostFilter(all);
             const list = all.filter(i =>
                 hostFilter === "all" ||
-                (hostFilter === "local"
-                    ? (!i.host || i.host === "local")
+                (hostFilter === CDMP_CONST.HOST_LOCAL
+                    ? (!i.host || i.host === CDMP_CONST.HOST_LOCAL)
                     : i.host === hostFilter)
             );
             $("sideStat").textContent = hostFilter === "all"
@@ -269,7 +293,7 @@
                 : list.length + "/" + all.length;
 
             if (!list.some(i => i.sid === selectedSid)) {
-                const first = list.find(i => i.status === "running") || list[0];
+                const first = list.find(i => i.status === CDMP_CONST.STATUS_RUNNING) || list[0];
                 selectedSid = first ? first.sid : null;
                 saveLastView();
             }
@@ -297,14 +321,14 @@
 
             // 持久目录：本机 + 各远端主机合并展示。排序与实例一致——本机在前、
             // 远端在后，各自按创建时间倒序；同样受顶部主机筛选器约束。
-            const allProfiles = profiles.map(p => Object.assign({}, p, { host: "local" }))
+            const allProfiles = profiles.map(p => Object.assign({}, p, { host: CDMP_CONST.HOST_LOCAL }))
                 .concat(remoteProfiles);
             const shownProfiles = allProfiles.filter(p =>
                 hostFilter === "all" ||
-                (hostFilter === "local" ? p.host === "local" : p.host === hostFilter)
+                (hostFilter === CDMP_CONST.HOST_LOCAL ? p.host === CDMP_CONST.HOST_LOCAL : p.host === hostFilter)
             ).sort((a, b) => {
-                const ha = a.host === "local" ? 0 : 1;
-                const hb = b.host === "local" ? 0 : 1;
+                const ha = a.host === CDMP_CONST.HOST_LOCAL ? 0 : 1;
+                const hb = b.host === CDMP_CONST.HOST_LOCAL ? 0 : 1;
                 if (ha !== hb) return ha - hb;
                 return String(b.created || "").localeCompare(String(a.created || ""));
             });
@@ -313,7 +337,7 @@
                 : shownProfiles.length + "/" + allProfiles.length;
             // 拉取失败的远端主机单独标注，别让用户把「离线/未授权」误当成「没目录」。
             const offlineHosts = (hosts || []).filter(h =>
-                h.id !== "local" && remoteProfileFail[h.id] &&
+                h.id !== CDMP_CONST.HOST_LOCAL && remoteProfileFail[h.id] &&
                 (hostFilter === "all" || hostFilter === h.id));
             const offlineHint = offlineHosts.length
                 ? '<div class="side-empty profile-offline" title="' +
@@ -331,7 +355,7 @@
                 $("profileList").innerHTML = shownProfiles.map(p =>
                     '<div class="profile-item">' +
                         '<span class="pname" title="' + esc(p.volume) + '">' + esc(p.name) + '</span>' +
-                        (p.host === "local"
+                        (p.host === CDMP_CONST.HOST_LOCAL
                             ? ''
                             : '<span class="badge host" title="' + esc(p.volume) + '">' +
                                 esc(p.host_name || p.host) + '</span>') +
@@ -340,7 +364,7 @@
                                 esc(p.used_by) + '" onclick="jumpToInstance(' + jsArg(p.used_by) + ')">使用中 ↗</span>'
                             : '<button class="btn-danger btn-mini" onclick="deleteProfile(' +
                                 jsArg(p.name) + ', ' + jsArg(p.host) + ')">删除</button>') +
-                        (p.host !== "local"
+                        (p.host !== CDMP_CONST.HOST_LOCAL
                             ? '<button class="btn-mini" title="复制该目录到本机" onclick="openImportProfile(' +
                                 jsArg(p.host) + ', ' + jsArg(p.name) + ')">导入</button>'
                             : '') +
@@ -377,35 +401,35 @@
                     : '';
                 const qseg =
                     '<span class="seg qseg" title="全局画质档位，对所有实例生效">' +
-                        ['low', 'medium', 'high'].map(k =>
+                        CDMP_CONST.QUALITY_VALUES.map(k =>
                             '<button class="' + (settings.quality === k ? "on" : "") + '"' +
                             ' title="' + QUALITY_LABELS[k] + '"' +
                             ' onclick="setQuality(\'' + k + '\')">' + QUALITY_LABELS[k] + '</button>'
                         ).join('') +
                     '</span>';
                 // 抓屏方式只在「抓屏」模式下有意义：Cast 变化推帧 / Snap 定时截图。
-                const cm = settings.captureMode === "snap" ? "snap" : "cast";
-                const capseg = mode !== "cast" ? '' :
+                const cm = settings.captureMode === CDMP_CONST.CAPTURE_SNAP ? CDMP_CONST.CAPTURE_SNAP : CDMP_CONST.CAPTURE_CAST;
+                const capseg = mode !== CDMP_CONST.PREVIEW_CAST ? '' :
                     '<span class="seg qseg" title="全局抓屏方式：Cast 变化推帧，Snap 定时截图">' +
-                        ['cast', 'snap'].map(k =>
+                        CDMP_CONST.CAPTURE_VALUES.map(k =>
                             '<button class="' + (cm === k ? "on" : "") + '"' +
-                            ' title="' + (k === "cast" ? "变化推帧 + 定时保底，最跟手" : "纯定时截图，帧率固定") + '"' +
+                            ' title="' + (k === CDMP_CONST.CAPTURE_CAST ? "变化推帧 + 定时保底，最跟手" : "纯定时截图，帧率固定") + '"' +
                             ' onclick="setCaptureMode(\'' + k + '\')">' + CAPTURE_LABELS[k] + '</button>'
                         ).join('') +
                     '</span>' +
                     // 两模式共用定时节奏：Snap 是抓帧间隔，Cast 是保底心跳（变化推帧更快）。
                     '<span class="seg qseg" title="定时抓帧节奏：Snap 的抓图间隔 / Cast 的保底心跳，全局生效">' +
-                        ['fast', 'normal', 'eco'].map(k =>
+                        CDMP_CONST.SNAP_RATES.map(k =>
                             '<button class="' + (settings.snapRate === k ? "on" : "") + '"' +
                             ' title="每 ' + ({ fast: "0.2", normal: "0.5", eco: "1" }[k]) + ' 秒抓一帧"' +
                             ' onclick="setSnapRate(\'' + k + '\')">' + SNAP_RATE_LABELS[k] + '</button>'
                         ).join('') + '</span>';
                 const seg =
                     '<span class="seg">' +
-                        '<button class="' + (mode === "vnc" ? "on" : "") + '"' +
+                        '<button class="' + (mode === CDMP_CONST.PREVIEW_VNC ? "on" : "") + '"' +
                             (headless ? ' disabled title="无头实例无 VNC"' : '') +
                             ' onclick="setPreview(\'vnc\')">完整浏览器</button>' +
-                        '<button class="' + (mode === "cast" ? "on" : "") + '"' +
+                        '<button class="' + (mode === CDMP_CONST.PREVIEW_CAST ? "on" : "") + '"' +
                             ' onclick="setPreview(\'cast\')">抓屏</button>' +
                     '</span>' + qseg + capseg +
                     '<span class="qhint">' + esc(qualityHint(mode, settings.quality, cm, settings.snapRate)) + '</span>';
@@ -462,7 +486,7 @@
                         '<span class="spacer"></span>' +
                         seg +
                         // 只留一个画面按钮：文字与点击都跟当前模式走（VNC / 抓屏），不再有下拉。
-                        (mode === "vnc" && vncUrl(sel)
+                        (mode === CDMP_CONST.PREVIEW_VNC && vncUrl(sel)
                             ? '<button class="btn-mini" onclick="openVncPage()"' +
                                 ' title="在新窗口打开该实例的 VNC 画面">VNC画面 ↗</button>'
                             : '<button class="btn-mini" onclick="openCastPage()"' +
@@ -480,7 +504,7 @@
 
             // 监控主面板打开时，普通视图整块隐藏，不挂载/重连画面 WS，省资源。
             if (monitorViewOpen) return;
-            if (!sel || sel.status !== "running") {
+            if (!sel || sel.status !== CDMP_CONST.STATUS_RUNNING) {
                 clearFrame();
                 $("frameWrap").style.display = "none";
                 $("viewerEmpty").style.display = "flex";
@@ -502,7 +526,7 @@
         function jumpToInstance(sid) {
             const inst = (instances || {})[sid];
             if (!inst) { toast("该实例已不存在或尚未加载", "error"); return; }
-            const owner = (inst.host && inst.host !== "local") ? inst.host : "local";
+            const owner = (inst.host && inst.host !== CDMP_CONST.HOST_LOCAL) ? inst.host : CDMP_CONST.HOST_LOCAL;
             if (hostFilter !== "all" && hostFilter !== owner) {
                 hostFilter = owner; saveHostFilter();
             }
@@ -607,7 +631,7 @@
             const i = instances[sid || selectedSid];
             if (!i) return;
             cdpInfoSid = i.sid;
-            const host = i.host && i.host !== "local" ? " · " + (i.host_name || i.host) : "";
+            const host = i.host && i.host !== CDMP_CONST.HOST_LOCAL ? " · " + (i.host_name || i.host) : "";
             $("cdpInfoSid").textContent = i.sid.slice(0, 8) + host;
             $("cdpInfoMask").classList.add("open");
             await refreshCdpInfo();
@@ -757,7 +781,7 @@
             const sel = currentSel();
             if (!sel) { toast("请先选中一个实例"); return; }
             snippetSid = sel.sid;
-            const host = sel.host && sel.host !== "local" ? " · " + (sel.host_name || sel.host) : "";
+            const host = sel.host && sel.host !== CDMP_CONST.HOST_LOCAL ? " · " + (sel.host_name || sel.host) : "";
             $("snippetSid").textContent = sel.sid.slice(0, 8) + host;
             $("snippetMask").classList.add("open");
             $("snippetWs").value = "读取中…";
@@ -823,7 +847,7 @@
 
         async function deleteProfile(name, host) {
             if (busy) return;
-            const isRemote = host && host !== "local";
+            const isRemote = host && host !== CDMP_CONST.HOST_LOCAL;
             const hostName = isRemote
                 ? ((remoteProfiles.find(p => p.host === host && p.name === name) || {}).host_name || host)
                 : "";
@@ -933,13 +957,13 @@
             if (busy) return;
             setBusy(true);
             try {
-                const stoppedHost = (instances[sid] || {}).host || "local";
+                const stoppedHost = (instances[sid] || {}).host || CDMP_CONST.HOST_LOCAL;
                 await api("/instance/" + encodeURIComponent(sid) + "/stop", { method: "POST" });
                 if (selectedSid === sid) { selectedSid = null; resetFrameState(true); }
                 toast("实例已停止", "ok");
                 await load();
                 // 停止远端实例后，它占用的持久目录应立即从「使用中」变回可删除。
-                if (stoppedHost !== "local") await loadRemoteProfiles(true, stoppedHost);
+                if (stoppedHost !== CDMP_CONST.HOST_LOCAL) await loadRemoteProfiles(true, stoppedHost);
             } catch (e) {
                 toast("停止失败: " + e.message, "error");
             } finally {
@@ -949,7 +973,7 @@
 
         // ---- 停止实例确认弹窗：默认全选，逐条展示完整浏览器信息供勾选 ----
         function stopItemHtml(i) {
-            const isLocal = !i.host || i.host === "local";
+            const isLocal = !i.host || i.host === CDMP_CONST.HOST_LOCAL;
             const host = isLocal ? "本机" : (i.host_name || i.host);
             const dir = i.profile_mode === "persistent"
                 ? "持久目录 " + (i.profile_name || "-") : "临时目录";
@@ -985,8 +1009,8 @@
             const all = Object.values(instances)
                 .filter(i => persist ? i.profile_mode === "persistent" : i.profile_mode !== "persistent")
                 .sort((a, b) => {
-                    const ha = (a.host && a.host !== "local") ? 1 : 0;
-                    const hb = (b.host && b.host !== "local") ? 1 : 0;
+                    const ha = (a.host && a.host !== CDMP_CONST.HOST_LOCAL) ? 1 : 0;
+                    const hb = (b.host && b.host !== CDMP_CONST.HOST_LOCAL) ? 1 : 0;
                     if (ha !== hb) return ha - hb;
                     return (b.created_at || 0) - (a.created_at || 0);
                 });
@@ -1017,8 +1041,8 @@
             try {
                 // 停止前先记下涉及的远端主机：load() 后实例会被移除，到时候再取 host 就是 local。
                 const remoteHosts = new Set(
-                    sids.map(sid => (instances[sid] || {}).host || "local")
-                        .filter(h => h !== "local")
+                    sids.map(sid => (instances[sid] || {}).host || CDMP_CONST.HOST_LOCAL)
+                        .filter(h => h !== CDMP_CONST.HOST_LOCAL)
                 );
                 // scopeUrl 按实例所属主机自动加 /remote/<host> 前缀，本机与远端一起停。
                 const results = await Promise.allSettled(sids.map(sid =>
@@ -1064,8 +1088,8 @@
         }
         function renderSharePanel() {
             const all = Object.values(instances).sort((a, b) => {
-                const ha = (a.host && a.host !== "local") ? 1 : 0;
-                const hb = (b.host && b.host !== "local") ? 1 : 0;
+                const ha = (a.host && a.host !== CDMP_CONST.HOST_LOCAL) ? 1 : 0;
+                const hb = (b.host && b.host !== CDMP_CONST.HOST_LOCAL) ? 1 : 0;
                 if (ha !== hb) return ha - hb;
                 return (b.created_at || 0) - (a.created_at || 0);
             });
@@ -1087,7 +1111,7 @@
         }
         function shareItemHtml(i, inShare, removable) {
             // 与左侧实例列表一致：完整信息才便于区分多个实例（状态/内核/目录/端口/主机）。
-            const host = (i.host && i.host !== "local") ? (i.host_name || i.host) : "本机";
+            const host = (i.host && i.host !== CDMP_CONST.HOST_LOCAL) ? (i.host_name || i.host) : "本机";
             return '<div class="share-item" draggable="true" data-sid="' + esc(i.sid) + '"' +
                 ' title="' + esc(i.sid) + '"' +
                 ' ondragstart="dragStart(event,' + jsArg(i.sid) + ')" ondragend="dragEnd(event)"' +
@@ -1348,19 +1372,7 @@
         checkImageStatus();
         // 应用界面语言：从 localStorage 恢复，并即时翻译已渲染的静态 DOM。
         applyLang();
-        // 页面在后台时暂停轮询，避免标签页一多就持续打 Docker API。
-        setInterval(() => { if (!document.hidden && !bgEcoMode) load(true); }, 10000);
-        // 监控勾选同步兜底：WS 实时广播为主，断线/错过消息时 5 秒 pull 补上。
-        monitorPullTimer = setInterval(() => {
-            if (!document.hidden && !bgEcoMode && (!authRequired || apiKey)) {
-                pullMonitorSids();
-                pullPrefs();
-            }
-        }, 5000);
-        // 远端持久目录独立于 10 秒实例轮询，60 秒刷新一次：远端离线时不会拖慢面板。
-        setInterval(() => { if (!document.hidden && !bgEcoMode) loadRemoteProfiles(); }, 60000);
-        // 标签/地址栏轮询加速：抓屏模式已有 CDP 导航事件实时推地址栏（WS），
-        // 这里是兜底 + VNC 模式（无抓屏 WS）的地址栏更新，2.5 秒能跟上自动化。
-        setInterval(() => { if (!document.hidden && !bgEcoMode) pollCastTargets(); }, 2500);
-        // 镜像更新检测：后端有 10 分钟缓存，这里每 5 分钟问一次即可。
-        setInterval(() => { if (!document.hidden) checkImageStatus(); }, 300000);
+        // 页面在后台时轮询由 enterBgEco/stopBgPollTimers 统一清理，
+        // 回前台由 leaveBgEco/startBgPollTimers 重建（M-57）。
+        startBgPollTimers();
+        window.addEventListener("beforeunload", stopBgPollTimers);

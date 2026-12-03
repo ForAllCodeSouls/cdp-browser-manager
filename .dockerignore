@@ -1,0 +1,52 @@
+# .dockerignore（M-14/D02）：对三个 Dockerfile 的构建上下文统一收口。
+# 目标：密钥/运行时数据绝不进镜像层；减小 context 体积；排除本地开发垃圾。
+# 注意：三个镜像只 COPY requirements*.txt、app/、start.sh——其余一概可排除。
+
+# ===== 密钥与运行时数据：绝不进镜像层 =====
+# 本地裸跑过 manager 后这些文件会落在 app/data/（含远端 API_KEY、接入令牌、审计日志）
+app/data/
+manager-data/
+remote_hosts.json
+link_tokens.json
+audit_log.json
+dt_cache.json
+schedules.json
+recordings.json
+inject_scripts.json
+*.json.tmp
+
+# ===== 版本控制 / CI / 本地运维脚本 =====
+.git/
+.github/
+.gitignore
+.gitattributes
+docker-compose*.yml
+Dockerfile*
+.dockerignore
+upgrade.sh
+ssh-connect.sh
+
+# ===== 本地开发 / 测试产物 =====
+node_modules/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+test_*
+test-*
+_preview_server.py
+package.json
+package-lock.json
+*.log
+*.bak
+*~
+
+# ===== 大文件 / 文档（不参与运行时） =====
+*.zip
+*.md
+!README.md
+docs/

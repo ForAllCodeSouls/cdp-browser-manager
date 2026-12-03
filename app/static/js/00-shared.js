@@ -1,0 +1,148 @@
+/* 前端共享安全/鉴权原语（M-62）。
+   四个页面（index / cast / devtools / share）都有独立的脚本作用域，无法互相引用；
+   这里把 HTML 转义、密钥请求头、票据选择与续期、HTTP JSON 请求收敛到单点实现，
+   页面只保留同名薄包装。任何安全策略调整只改此文件，避免 M-04/12/13 类再犯。
+   本文件不依赖 DOM，可在 classic script / jsdom 中直接执行。 */
+/* M-63：跨页面/跨模块重复字面量集中定义。localStorage key 的字符串值刻意保持不变，
+   保证老用户本地存储（密钥/语言/分组/监控清单）升级后仍可读。 */
+window.CDMP_CONST = Object.freeze({
+    HOST_LOCAL: "local",
+    STATUS_RUNNING: "running",
+    LANG_ZH: "zh",
+    LANG_EN: "en",
+    LANG_JA: "ja",
+    CAPTURE_CAST: "cast",
+    CAPTURE_SNAP: "snap",
+    // 画面预览模式（VNC 整窗 / CDP 抓屏）与抓屏方式（变化推帧 / 定时截图）取值相同，
+    // 但语义不同，分别定义，避免将来改一侧误伤另一侧。
+    PREVIEW_CAST: "cast",
+    PREVIEW_VNC: "vnc",
+    CAPTURE_VALUES: Object.freeze(["cast", "snap"]),
+    QUALITY_VALUES: Object.freeze(["low", "medium", "high"]),
+    SNAP_RATES: Object.freeze(["fast", "normal", "eco"]),
+    STORAGE: Object.freeze({
+        apiKey: "cdpManagerApiKey",
+        settings: "cdpManagerSettings",
+        lang: "cdpLang",
+        closedTabs: "cdpManagerClosedTabs",
+        hostFilter: "cdpManagerHostFilter",
+        monitorSids: "cdpManagerMonitorSids",
+        monitorView: "cdpManagerMonitorView",
+        monitorRev: "cdpManagerMonitorRev",
+        uiPrefsRev: "cdpManagerUiPrefsRev",
+        groups: "cdpManagerGroups",
+        sidebarHidden: "cdpManagerSidebarHidden",
+        lastView: "cdpManagerLastView",
+        qualitySuggested: "cdpManagerQualitySuggested",
+    }),
+});
+
+window.CDMP_SHARED = (function () {
+    "use strict";
+    function esc(s) {
+        return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+            return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+        });
+    }
+    // 内联 onclick 参数：先 JSON 序列化成 JS 字面量，再按 HTML 属性转义。
+    function jsArg(s) { return esc(JSON.stringify(String(s == null ? "" : s))); }
+    function authHeaders(apiKey) { return apiKey ? { "X-API-Key": apiKey } : {}; }
+
+    // 票据状态由调用方持有（页面里的 uiTicket 对象），共享层只操作字段，不替换对象，
+    // 这样测试/页面直接改 uiTicket.v/exp 仍然生效。
+    function ticketValid(t) { return !!(t && t.v && Date.now() < t.exp); }
+    function keyQuery(url, apiKey, ticket) {
+        if (!apiKey) return url;
+        const useTicket = ticketValid(ticket);
+        const k = useTicket ? "ticket" : "key";
+        const v = useTicket ? ticket.v : apiKey;
+        return url + (url.includes("?") ? "&" : "?") + k + "=" + encodeURIComponent(v);
+    }
+    // 换票：requester 由页面提供（面板走 api()，独立页走 fetch 包装），
+    // 便于测试继续用既有 mock，同时把 in-flight 守卫/字段写入/TTL 计算集中在共享层。
+    async function refreshTicket(t, apiKey, requester, hooks) {
+        if (!apiKey) return;
+        if (t.pending) return t.pending;
+        hooks = hooks || {};
+        t.pending = (async function () {
+            try {
+                const r = await requester();
+                if (r && r.ticket) {
+                    t.v = r.ticket;
+                    t.ttl = Math.max(10, parseInt(r.ttl, 10) || 60);
+                    t.exp = Date.now() + t.ttl * 1000;
+                    if (hooks.onSuccess) hooks.onSuccess(r);
+                }
+            } catch (e) {
+                if (hooks.onError) hooks.onError(e);
+            } finally {
+                t.pending = null;
+                if (hooks.onFinally) hooks.onFinally();
+            }
+        })();
+        return t.pending;
+    }
+    // TTL 过半续期；失败时 30 秒后再试。先清旧句柄，避免重复初始化叠加。
+    function scheduleRenewal(t, enabled, renew, oldTimer) {
+        if (oldTimer) clearTimeout(oldTimer);
+        if (!enabled) return null;
+        const wait = ticketValid(t)
+            ? Math.max(5000, Math.floor((t.exp - Date.now()) / 2))
+            : 30000;
+        return setTimeout(renew, wait);
+    }
+
+    // 统一的 HTTP JSON 请求：scopeUrl（远端前缀）、keyQuery（仅独立页）、
+    // 鉴权头、超时中断、401 回调与错误信息归一化都在此处。
+    async function requestJson(url, options, timeoutMs, ctx) {
+        ctx = ctx || {};
+        const ctrl = new AbortController();
+        const externalSignal = (options || {}).signal;
+        const onExternalAbort = function () { ctrl.abort(); };
+        if (externalSignal) {
+            if (externalSignal.aborted) ctrl.abort();
+            else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+        const timer = setTimeout(function () { ctrl.abort(); }, timeoutMs || 15000);
+        try {
+            let full = ctx.scopeUrl ? ctx.scopeUrl(url) : url;
+            if (ctx.keyQuery) full = ctx.keyQuery(full);
+            const res = await fetch(full, {
+                ...(options || {}),
+                headers: { ...((options || {}).headers || {}), ...authHeaders(ctx.apiKey) },
+                signal: ctrl.signal,
+            });
+            if (res.status === 401 && ctx.on401) await ctx.on401(url);
+            if (!res.ok) {
+                let detail = "";
+                try {
+                    const body = await res.json();
+                    detail = typeof body.detail === "string" ? body.detail
+                        : (body.detail ? JSON.stringify(body.detail) : "");
+                } catch (e) {}
+                if (ctx.formatDetail) detail = ctx.formatDetail(detail, res.statusText);
+                throw new Error(detail || ("HTTP " + res.status));
+            }
+            return await res.json();
+        } catch (e) {
+            if (e.name === "AbortError") {
+                // 调用方主动取消（如切标签）与超时区分开，便于上层忽略旧请求。
+                const cancelled = !!(externalSignal && externalSignal.aborted);
+                const err = new Error(cancelled ? "请求已取消" : "请求超时（服务器可能正忙），请稍后重试");
+                if (cancelled) err.name = "AbortError";
+                throw err;
+            }
+            throw e;
+        } finally {
+            clearTimeout(timer);
+            if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+        }
+    }
+
+    return {
+        esc: esc, jsArg: jsArg, authHeaders: authHeaders,
+        ticketValid: ticketValid, keyQuery: keyQuery,
+        refreshTicket: refreshTicket, scheduleRenewal: scheduleRenewal,
+        requestJson: requestJson,
+    };
+})();

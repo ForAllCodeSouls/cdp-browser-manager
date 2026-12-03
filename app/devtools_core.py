@@ -290,6 +290,10 @@ DT_REPLAY_METHODS = frozenset({
 })
 _dt_event_cache: "dict[tuple, deque]" = {}
 _dt_event_lock = threading.Lock()
+# 每目标骨架索引（M-35）：requestId -> 首个 requestWillBeSent 原始帧。
+# OrderedDict 按 LRU 淘汰，防长会话下骨架条数无限增长（上限 = 2×事件缓存）。
+_dt_event_skeleton: "dict[tuple, OrderedDict]" = {}
+_DT_EVENT_SKELETON_MAX = DT_EVENT_CACHE_MAX * 2
 
 
 def _dt_event_key(port: int, tid: str) -> tuple:
@@ -299,50 +303,56 @@ def _dt_event_key(port: int, tid: str) -> tuple:
 def _dt_event_put(key: tuple, raw: str) -> None:
     """缓存一条可回放的 CDP 事件帧（原始 JSON 文本）。
 
-    溢出时不是简单丢最老——而是保证每个 requestId 至少留下 requestWillBeSent，
-    这样即使 loadingFinished 被挤掉，重连后列表里仍能看到这条请求（骨架保留）。
+    骨架语义（不变）：每个 requestId 至少保留 requestWillBeSent——但不再在满队
+    时全量扫描 deque 逐条 json.loads（旧实现 O(n)×每帧，400 条 × 高频帧是泵线程
+    CPU 主项，且全程持 _dt_event_lock 阻塞 flush 快照）。改为按 requestId 维护
+    O(1) 骨架索引（M-35），重放时把 deque 里已不存在的骨架补进快照头部。
     """
+    rid = None
+    try:
+        m = json.loads(raw)
+        if isinstance(m, dict) and m.get("method") == "Network.requestWillBeSent":
+            rid = str((m.get("params") or {}).get("requestId") or "")
+    except Exception:
+        rid = None
     with _dt_event_lock:
         d = _dt_event_cache.get(key)
         if d is None:
             d = deque(maxlen=DT_EVENT_CACHE_MAX)
             _dt_event_cache[key] = d
-        # 已满且新帧会挤掉旧帧时，先抢救将被挤掉的首发事件。
-        if len(d) >= DT_EVENT_CACHE_MAX:
-            appended = False
-            try:
-                skeleton = {}
-                for old in d:
-                    m = json.loads(old)
-                    if m.get("method") == "Network.requestWillBeSent":
-                        rid = str((m.get("params") or {}).get("requestId") or "")
-                        if rid and rid not in skeleton:
-                            skeleton[rid] = old
-                # 挤掉旧帧后，把骨架补回队首（数量受 maxlen 限制，至少保住最近的）。
-                d.append(raw)
-                for old in reversed(list(skeleton.values())[:DT_EVENT_CACHE_MAX // 2]):
-                    if old not in d:
-                        d.appendleft(old)
-                appended = True
-            except Exception:
-                pass
-            if not appended:
-                d.append(raw)
-        else:
-            d.append(raw)
+        d.append(raw)
+        if rid:
+            skel = _dt_event_skeleton.setdefault(key, OrderedDict())
+            if rid not in skel:
+                skel[rid] = raw  # 只记首发，重定向产生的后续 requestWillBeSent 不覆盖
+                skel.move_to_end(rid)  # OrderedDict LRU：老会话的骨架先被淘汰
+                while len(skel) > _DT_EVENT_SKELETON_MAX:
+                    skel.popitem(last=False)
     # 落盘钩子在缓存锁外调用（flush 会重新拿缓存锁做快照，锁内调会死锁）。
     _dt_persist_mark_dirty()
 
 
 def _dt_event_replay(key: tuple) -> list:
-    """取出当前快照用于补发（不清空——同目标多次重连仍可恢复）。"""
+    """取出当前快照用于补发（不清空——同目标多次重连仍可恢复）。
+
+    deque 里已不存在的骨架帧（requestWillBeSent）从索引补到头部（M-35），
+    保证重连后列表里每个 requestId 仍能看到请求骨架。set 去重一次构建，
+    骨架上限 _DT_EVENT_SKELETON_MAX，重放仅在重连时发生，无热路径成本。
+    """
     with _dt_event_lock:
-        return list(_dt_event_cache.get(key) or ())
+        d = list(_dt_event_cache.get(key) or ())
+        skel = _dt_event_skeleton.get(key)
+        if not skel:
+            return d
+        present = set(d)
+        missing = [raw for raw in skel.values() if raw not in present]
+        return missing + d
 
 
 def _dt_event_clear(key: tuple) -> None:
     with _dt_event_lock:
         _dt_event_cache.pop(key, None)
+        _dt_event_skeleton.pop(key, None)
     _dt_persist_mark_dirty()  # 清了就置脏，由后台线程落盘，避免重启后恢复陈旧缓存
 
 
@@ -416,6 +426,8 @@ DT_PERSIST_ENABLED = os.environ.get("DT_PERSIST", "1") != "0"
 DT_PERSIST_INTERVAL = float(os.environ.get("DT_PERSIST_INTERVAL", "10"))  # 秒
 DT_PERSIST_MAX_TARGETS = int(os.environ.get("DT_PERSIST_MAX_TARGETS", "24"))
 DT_PERSIST_MAX_BODY_BYTES = int(os.environ.get("DT_PERSIST_MAX_BODY_BYTES", str(512 * 1024)))
+# M-45：落盘预算里外层结构/时间戳的粗估开销，支持环境变量覆盖。
+DT_PERSIST_META_BUDGET = max(0, int(os.environ.get("DT_PERSIST_META_BUDGET", "256")))
 # dt_cache.json 总字节预算（B-15）：默认 32MB；超预算时从最旧 target 开始先丢
 # body、再丢事件，防止高频抓包把缓存文件撑到数百 MB 拖垮磁盘。
 DT_CACHE_DISK_MAX = int(os.environ.get("DT_CACHE_DISK_MAX", str(32 * 1024 * 1024)))
@@ -426,8 +438,31 @@ _dt_persist_dirty = [False]
 _dt_persist_last = [0.0]
 
 
+if __package__:
+    from .deps import get_deps as _dt_get_deps
+else:
+    from deps import get_deps as _dt_get_deps
+
+# M-46：显式依赖边界（详见 deps.py）。
+REQUIRED_DEPS = ("DATA_DIR", "_read_bounded")
+
+# M-47：静默吞异常计数 + debug 留痕（不改变控制流）。
+SWALLOWED_ERRORS: "dict[str, int]" = {}
+
+
+def _note_swallowed(where: str, exc=None) -> None:
+    SWALLOWED_ERRORS[where] = SWALLOWED_ERRORS.get(where, 0) + 1
+    try:
+        log.debug("已忽略异常 [%s]: %s", where, exc)
+    except Exception:
+        pass
+
+
 def _m():
-    """延迟拿到 main 模块（兼容 `import main` 与 `import app.main` 两种导入）。"""
+    """兼容层：优先用 main 显式绑定的受限依赖视图，未绑定时回退旧反射。"""
+    deps = _dt_get_deps(_sys.modules[__name__])
+    if deps is not None:
+        return deps
     return _sys.modules.get("app.main") or _sys.modules["main"]
 
 
@@ -515,7 +550,8 @@ def _dt_persist_flush_now() -> bool:
                 try:
                     if len(json.dumps(obj, ensure_ascii=False)) <= DT_PERSIST_MAX_BODY_BYTES:
                         clean[rid] = obj
-                except Exception:
+                except Exception as e:
+                    _note_swallowed("dt_persist.body_serialize", e)
                     continue
             return clean
 
@@ -524,7 +560,7 @@ def _dt_persist_flush_now() -> bool:
         seen = set(ev_map)
         keys = list(ev_map) + [k for k in bd_map if k not in seen]
         keys.reverse()  # 新 -> 旧：预算不足时最旧的先被丢
-        used = 256  # 外层结构 / 时间戳等元数据的粗估开销
+        used = DT_PERSIST_META_BUDGET  # 外层结构 / 时间戳等元数据的粗估开销
         ev_out, bd_out = {}, {}
         for k in keys:
             frames = ev_map.get(k)
@@ -576,10 +612,23 @@ def _dt_persist_restore() -> int:
             continue
         with _dt_event_lock:
             d = deque(maxlen=DT_EVENT_CACHE_MAX)
+            skel = OrderedDict()
             for raw in frames[-DT_EVENT_CACHE_MAX:]:
                 if isinstance(raw, str):
                     d.append(raw)
+                    # 重建骨架索引（M-35）：从持久化帧里找回各 requestId 的首发
+                    try:
+                        m2 = json.loads(raw)
+                        if (isinstance(m2, dict)
+                                and m2.get("method") == "Network.requestWillBeSent"):
+                            rid = str((m2.get("params") or {}).get("requestId") or "")
+                            if rid and rid not in skel:
+                                skel[rid] = raw
+                    except Exception as e:
+                        _note_swallowed("dt_persist.skeleton_parse", e)
             _dt_event_cache[key] = d
+            if skel:
+                _dt_event_skeleton[key] = skel
         n += 1
     for k, m in (data.get("bodies") or {}).items():
         key = _dt_persist_parse_key(k)
@@ -734,7 +783,8 @@ def _dt_fetch(ip: str, rest: str):
     try:
         req = urllib.request.Request(f"http://{ip}:9222/devtools/{rest}", method="GET")
         with urllib.request.urlopen(req, timeout=15) as resp:
-            return resp.read(), resp.headers.get("Content-Type", "application/octet-stream")
+            # 响应体大小上限（M-36）：超限按回源失败处理（跳过缓存），main._read_bounded
+            return _m()._read_bounded(resp), resp.headers.get("Content-Type", "application/octet-stream")
     except Exception as e:
         log.debug("DevTools 回源失败 %s: %s", rest, e)
         return None

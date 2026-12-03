@@ -131,7 +131,7 @@ class MonitorSyncApiTests(unittest.TestCase):
             status = 200
             # remote_http_proxy 用 resp.headers.get("Content-Type", "")
             headers = {"Content-Type": "application/json"}
-            def read(self):
+            def read(self, amt=None):
                 return b'{"sids":["remote-sid"],"rev":7}'
             def __enter__(self): return self
             def __exit__(self, *a): return False
