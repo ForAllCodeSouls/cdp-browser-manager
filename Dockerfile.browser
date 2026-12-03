@@ -7,7 +7,7 @@ ENV BROWSER_MODE=full
 # Chrome for Testing：Google 官方为自动化测试发布的固定版本，无自动更新。
 # 升级浏览器时只改 CHROME_VERSION；若需同步升级无头内核，
 # 记得同步修改 Dockerfile.browser-headless 里的同名参数。
-ARG CHROME_VERSION=158.0.8127.91
+ARG CHROME_VERSION=158.0.8127.107
 
 # 精简说明（只删确认无用的部分，绝不碰启动必需文件）：
 #   - locales 只留 en-US / zh-CN，删掉其余语言包约 48 MB（不影响启动）
