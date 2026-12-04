@@ -301,7 +301,10 @@
             const sel = $("createHost");
             if (!sel) return;
             sel.innerHTML = hosts.map(h =>
-                '<option value="' + esc(h.id) + '">' + esc(h.name) + '</option>'
+                // R3-06：本机项是静态文案，用显式 key 翻译；远端主机名是用户数据，原样保留。
+                h.id === CDMP_CONST.HOST_LOCAL
+                    ? '<option value="' + esc(h.id) + '" data-i18n="本机">本机</option>'
+                    : '<option value="' + esc(h.id) + '">' + esc(h.name) + '</option>'
             ).join("");
             const row = $("hostRow");
             if (row) row.style.display = hosts.length > 1 ? "" : "none";

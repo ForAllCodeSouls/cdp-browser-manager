@@ -65,7 +65,8 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 | `AUTO_PULL_IMAGES` | `1` | 开启定时自动更新；设 `0` 关闭 |
 | `AUTO_UPDATE_INTERVAL_HOURS` | `6` | 定时自动更新的检查间隔（小时，最小 1）：默认每 6 小时检查一次，仅当无运行实例时拉取 |
 | `PUBLIC_HOST` | 空 | 反向代理时填对外地址，如 `https://cdp.example.com`；留空按请求 Host 生成链接 |
-| `API_KEY` | 空 | 可选。设置后本机所有管理 API / CDP / WS 都需带同一密钥；留空则完全不启用鉴权，行为与单主机部署一致 |
+| `API_KEY` | 空 | 可选。设置后本机所有管理 API 与经 manager 代理的 CDP / WS 都需带同一密钥；留空则完全不启用鉴权，行为与单主机部署一致。**注意它只保护 manager 代理路由，不保护宿主机直连的浏览器端口**（9222 / 5900 / 6080，见 `BROWSER_PORTS_BIND`） |
+| `BROWSER_PORTS_BIND` | `127.0.0.1` | 浏览器直连端口（CDP 9222 / VNC 5900 / noVNC 6080）在宿主机上的绑定地址。默认只绑回环；manager 容器经容器网络访问浏览器，不走该映射，故不影响面板代理链路。只有确实需要从外部直连 VNC/CDP 时才设 `0.0.0.0`，并须自行做网络层隔离 |
 | `REMOTE_HOSTS` | 空 | 可选。多主机聚合配置（JSON 数组或简易格式），详见「多主机统一操控」；也可免配置、直接在面板「远程」里互连 |
 | `DATA_DIR` | `app/data` | 面板添加的远程主机与本机接入令牌的持久化目录；Docker 部署挂载到 `/app/data` |
 | `MANAGER_ID` | `default` | 多个 manager 共用一台宿主机时，隔离容器标签与持久卷 |
@@ -76,9 +77,17 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 | `REMOTE_MAX_BODY_BYTES` | `67108864`（64MB） | manager 代理远端响应的单次读取上限，超限返回 413；DevTools 事件缓存回源超限按「回源失败」回退已有缓存 |
 | `REMOTE_HOSTS_DENY_PRIVATE` | `0` | 设 `1` 时远端 base 校验**额外**拒绝私网地址；环回 / 链路本地 / `.internal` 主机名始终默认拒绝 |
 | `REMOTE_HOSTS_ALLOW_LOOPBACK` | `0` | 设 `1` 时允许环回 base（本机联调、嵌套 manager 用） |
-| `WS_MAX_CONNECTIONS` | `64` | 画面 / 远程 / DevTools / noVNC / 监控 WS 共享连接上限（最小 1）；超限以 close 1013 关闭，异常退出自动归还名额 |
+| `WS_MAX_CONNECTIONS` | `64` | 画面 / 远程 / DevTools / noVNC / 监控 / `/ws/state` 全局共享连接上限（最小 1，R3-03 起 `/ws/state` 也纳入）；超限以 close 1013 关闭，异常退出自动归还名额 |
 | `STATE_WS_SEND_TIMEOUT` | `2` | `/ws/state` 单客户端广播发送超时（秒）；慢连接被移除，不阻塞其它面板与写接口 |
 | `UI_TICKET_MAX` | `200` | 未过期一次性票据上限（防御性兜底） |
+| `RATE_LIMIT_ENABLED` | `1` | 全局令牌桶限流总开关，设 `0` 关闭；默认阈值宽松，远高于常规操作频率 |
+| `RATE_LIMIT_DEFAULT` | `600` | 通用接口每来源每分钟请求上限（次/分钟），超限返回 429 + `Retry-After` |
+| `RATE_LIMIT_TICKET` | `300` | 换票接口上限（次/分钟，防暴力枚举） |
+| `RATE_LIMIT_BATCH` | `300` | 批量执行接口上限（次/分钟，防长耗时占用） |
+| `AUTH_FAIL_FLUSH_EVERY` | `50` | 401/403 鉴权失败审计聚合阈值：每累计 N 次才落盘一条汇总，避免失败风暴把审计日志打爆 |
+| `SCHEDULE_MAX_WORKERS` | `8` | 定时任务有界并发上限，同一任务防重叠，超限排队而非无限起线程 |
+| `SCHEDULE_CMD_TIMEOUT` | `30` | 单条定时命令执行超时（秒），超时即终止 |
+| `BATCH_EXEC_TIMEOUT` | `60` | `/api/batch/exec` 整体时间预算（秒），客户端断开即取消 |
 | `MANAGER_PORT_LOCK` | 空 | 非 uvicorn CLI 启动方式下设 `1` 强制启用端口预占锁（测试 / 自定义入口用） |
 | `PORT` | `8000` | 端口锁文件名使用的端口号；实际监听端口以 uvicorn `--port` 优先 |
 | `TEMP_PROFILE_TTL` | `3600` | profile 导出 / 导入临时容器的残留清理 TTL（秒），仅清理本 manager 的超时残留 |
@@ -341,11 +350,15 @@ services:
 >
 > **更新红点**：顶栏「⚙ 设置」按钮上的红点表示本地浏览器镜像落后于 GHCR 最新版本（对比镜像摘要，`GET /api/images/status`）；点开设置可看到是完整内核还是无头内核有更新。为避免误报，后端对远端摘要做**三次采样取多数**（至少两次一致才算确认），本地缺镜像不算「有更新」，红点与设置面板共用同一缓存数据源。检测无法确认时（GHCR 多节点/CDN 抖动）显示为「检测中」，沿用上一轮结论且用短缓存尽快重试，**不会把"没检测准"误显示成"已是最新"或让状态来回横跳**。红点每 5 分钟自动刷新，确认后缓存 10 分钟，无法连接 GHCR 时不亮红点。
 >
-> **浏览器跟随官网自动更新（PR 闸门）**：`.github/workflows/chrome-auto-update.yml` 每天检查 [Chrome for Testing 官方稳定版](https://googlechromelabs.github.io/chrome-for-testing/)，发现新版本且 linux64 的 `chrome` 与 `chrome-headless-shell` 都可下载时，**自动创建分支并开 Pull Request**（不再直接提交 main），人工审阅合并后才触发 `docker-build.yml` 重建 full/headless 镜像。合并前建议核对：官网确为 Stable、CI 构建通过（历史上 bookworm-slim 漂移出过动态库兼容问题）、合并后镜像会同时打 `:latest` 与 `:<CHROME_VERSION>` 版本化 tag 便于回滚。脚本对 Dockerfile 的 `ARG CHROME_VERSION` 锚点做了 fail-fast 校验，锚点缺失/多行会明确报错退出，不会静默失效。
+> **浏览器跟随官网自动更新（PR 闸门）**：`.github/workflows/chrome-auto-update.yml` 每天检查 [Chrome for Testing 官方稳定版](https://googlechromelabs.github.io/chrome-for-testing/)，发现新版本且 linux64 的 `chrome` 与 `chrome-headless-shell` 都可下载时，**自动创建分支并开 Pull Request**（不再直接提交 main），人工审阅合并后才触发 `docker-build.yml` 重建 full/headless 镜像。合并前建议核对：官网确为 Stable、CI 构建通过（历史上 bookworm-slim 漂移出过动态库兼容问题）、合并后镜像会同时打 `:latest` 与 `:<CHROME_VERSION>` 版本化 tag 便于回滚。脚本对 Dockerfile 的 `ARG CHROME_VERSION` 锚点做了 fail-fast 校验，锚点缺失/多行会明确报错退出，不会静默失效。**构建时 full 与 headless 分别读取各自 Dockerfile 的 `CHROME_VERSION` 打版本化 tag**（两个输出各自 fail-fast），因此两个内核版本允许不一致、各自升级不会把 tag 打到对方的版本号上；与「架构」章节「需要单独升级某个内核就只改对应文件」一致。
 >
 > **manager 依赖下限（2026-12 收紧）**：`requirements.txt` 把 `jinja2` 下限提到 **3.1.4**（修复 CVE-2024-22195 / CVE-2024-34064，xmlattr 属性注入 XSS）；`uvicorn` 下限提到 **0.35**、`websockets` 下限提到 **13**，且 manager 启动命令显式加 `--ws websockets-sansio`——uvicorn 0.35 起才有 websockets SansIO 实现（该实现要求 websockets≥13），否则旧 uvicorn 搭 websockets 15 会触发已移除的 legacy API，导致 `/ws/cast`、`/ws/state`、DevTools 代理整体失效。
 >
-> **供应链固化（2026-12 第二批加固）**：三份 Dockerfile 的基础镜像固定为 `debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e`（digest pin，构建可复现）；manager 镜像实际按 **`requirements.lock`** 精确安装依赖（`requirements.txt` 仅作宽松上界，两者改动需同步提交并重新生成 lock）；full/headless 浏览器镜像在 `:latest` 之外按 Chrome 版本追加版本化 tag（如 `:158.0.8127.91`），升级回滚有明确目标；CI 的第三方 Action 全部固定到 commit SHA；新增 `.dockerignore`，本地密钥数据（`app/data/`、`manager-data/` 等）不再进入镜像层。不经 Docker 裸跑时，请用 `pip install -r requirements.lock` 与镜像保持一致。
+> **供应链固化（2026-12 第二批加固）**：三份 Dockerfile 的基础镜像固定为 `debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e`（digest pin，构建可复现）；manager 镜像实际按 **`requirements.lock`** 精确安装依赖（`requirements.txt` 仅作宽松上界，两者改动需同步提交并重新生成 lock）；full/headless 浏览器镜像在 `:latest` 之外按 Chrome 版本追加版本化 tag（如 `:158.0.8127.91`），升级回滚有明确目标；CI 的第三方 Action 全部固定到 commit SHA；新增 `.dockerignore`，本地密钥数据（`app/data/`、`manager-data/` 等）不再进入镜像层。不经 Docker 裸跑时，请用 `pip install --require-hashes -r requirements.lock` 与镜像保持一致。
+>
+> **依赖完整性校验（R3-06）**：`requirements.lock` 的 23 个包共附 570 条 PyPI 发布的 sha256（`--hash=sha256:…`，逐包覆盖 wheel + sdist 全部发布文件），Dockerfile.manager 用 `pip install --require-hashes -r requirements.lock` 安装——版本与文件字节双重校验，可拦截依赖投毒 / 替换。已实测 23 个包在 Python 3.11 目标平台下带 hash 全部可装。新增或升级依赖时必须**同步刷新对应哈希**，否则 `--require-hashes` 会直接拒绝安装（这是刻意的 fail-fast，不要把哈希删掉绕过）。另注意：带 `--hash` 的 lock 会让 pip **隐式进入 `--require-hashes` 模式**，因此不能在同一条 `pip install` 里再拼一个无 hash 的包（CI 的 `httpx` 已因此拆成单独一步安装）。
+>
+> **部署前人工复核 digest**：基础镜像的 digest pin 固定的是**基础层**，不保证 registry 永久保留该清单；构建/部署前建议在本机执行一次 `docker buildx imagetools inspect debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e` 确认该清单仍可取、且为多架构 index（本次编写时受网络限制未能实时连 Docker Hub 核验，故列为部署时人工确认项）。另需注意：digest 固定只覆盖基础层，Dockerfile 里的 `apt-get install` 仍从当前 Debian 仓库取包，**系统包版本会随时间漂移**；当前加固已达成「基础层 + Python 依赖 + Action + Chrome 版本」可复现，若要连 apt 包也完全锁定，需自建并固定一个内部基础镜像。
 >
 > **CI 构建竞态**：推送代码后 GHCR 上的 `latest` 要等 GitHub Actions 跑完才会切换。若在这之前更新镜像，`pull` 会成功但拉到的是**上一版**镜像。现在拉取后会复核本地/远端摘要，发现不一致会在设置里明确提示“拉到旧版本”，并记为待重试状态，定时自动更新下一轮会再试；手动更新则需等 CI 结束后再拉一次。看到该提示时删除旧实例重建即可用上新版本。
 >
@@ -369,6 +382,8 @@ MANAGER_ID=你的部署ID CONFIRM=1 bash upgrade.sh          # 非交互/CI：�
 > **删容器前会先确认**：脚本只读列出目标容器的 ID/名称/状态；存在运行中容器时明确告警（活跃 CDP 会话会断开、临时目录实例数据会丢失，持久目录 Volume 保留）。交互终端默认需输入 `y`；非交互环境未带 `CONFIRM=1`/`--yes` 时不会删任何容器，直接退出。
 >
 > **回滚**：升级前脚本会在 `./manager-data/rollback-<时间戳>.txt` 保存当前镜像摘要与可直接复制的 `docker tag <旧digest> <仓库>:<标签>` 命令（默认保留最近 5 份，`ROLLBACK_KEEP=N` 可调整）。回滚时执行快照里的 `docker tag` 命令，再 `docker compose up -d --remove-orphans` 并重建实例。
+>
+> **回滚窗口**：digest 回滚改的是本地 `:latest` 指向；若 `AUTO_PULL_IMAGES=1`（默认），定时自动更新会在下个周期把 `:latest` 重新覆盖成远端最新版，回滚因此只能维持一个检查周期。需要长期停在旧版本时，二选一：设 `AUTO_PULL_IMAGES=0` 关闭自动拉取，或把 compose 里的 `BROWSER_IMAGE_FULL` / `BROWSER_IMAGE_HEADLESS` 直接指向版本化 tag（如 `ghcr.io/forallcodesouls/cdp-browser-full:158.0.8127.91`）——后者不受 `latest` 漂移影响，是更稳的回滚目标。
 
 等价的手动命令（同样请先确认 `MANAGER_ID` 并核对容器列表）：
 
@@ -535,6 +550,7 @@ node test_tickets_ui.js                           # 密钥票据化前端逻辑�
 python -m unittest test_state_ws_heartbeat -v      # WS 心跳/增量 pull 契约（含在上条 discover 中）
 python -m unittest test_audit_middleware -v        # 写操作审计全覆盖契约（含在上条 discover 中）
 python -m unittest test_dt_persist -v              # DevTools 缓存落盘契约（含在上条 discover 中）
+npm run test:ci                                   # 一键跑全部 10 个 jsdom 套件（= npm test，CI frontend-tests job 也用它）
 node test_e2e_browser.js                          # 真浏览器 E2E 烟测（需 playwright-core + Edge/Chrome）
 node test_e2e_multihost.js                        # 真浏览器双面板跨主机 E2E（需 playwright-core + Edge/Chrome）
 bash -n start.sh upgrade.sh                       # 启动/升级脚本
@@ -545,6 +561,8 @@ curl -fsS http://127.0.0.1:8000/api/health        # 启动后探针
 > 源码断言类测试通过 `test_support.py` / `test_support.js` 读取「逻辑源码视图」（main.py + 拆分模块拼接），
 > 因此 DevTools 纯逻辑拆到 `app/devtools_core.py` 后断言仍然有效。Dockerfile 用 `COPY app/ /app/`，
 > 新模块随 manager 镜像一起部署，启动命令仍为 uvicorn（镜像 CMD 已显式 `--ws websockets-sansio`）。
+>
+> **CI 门禁**：`.github/workflows/docker-build.yml` 的 `frontend-tests` job 会在每次 push 用 Node 22 + `npm ci` 跑 `npm run test:ci`（10 个 jsdom 套件），与 Python 测试、manager smoke、浏览器库测试并列。`test_e2e_browser.js` / `test_e2e_multihost.js` 需真浏览器与 playwright-core，不在该 job 范围。`multihost-tests` job 按 `requirements.lock` 带 hash 安装（与生产镜像同一份 lock），`httpx` 单独一步安装——因为 lock 里的 `--hash` 会让 pip 隐式进入 `--require-hashes` 模式，无 hash 的包不能拼在同一条命令里。
 > 依赖安装：镜像与 CI 均按 `requirements.lock` 精确安装（本地建议 `pip install -r requirements.lock` 与镜像保持一致）；
 > `test_module_boundaries.py` 锁定模块导入兼容契约（含在 discover 中）。
 
@@ -584,6 +602,17 @@ curl -fsS http://127.0.0.1:8000/api/health        # 启动后探针
 | 多 manager 共享数据卷时 JSON 配置互覆/损坏 | 旧版持久化写固定 `.tmp` 文件名、无 fsync | `remote_hosts.json` / `link_tokens.json` / `share.json` 已改原子替换 + fsync，临时文件名带 pid+随机串，不互相覆盖 |
 | manager 启动报 docker 客户端初始化失败直接退出 | 旧版 import 期创建客户端无容错 | 已改惰性重试：Docker 暂不可用时仍能启动，首次真正用到时重连，仍失败返回 503 并给出明确错误 |
 | 同屏工具页没选标签时切语言报错 | 旧版 tid 为空直接调用激活逻辑 | 已加空守卫：语言下拉任何时刻都可用 |
+| 大量 401/403 时审计日志暴涨 / 磁盘被打满 | 旧版每个鉴权失败都逐条落盘审计 | 已改为聚合：每累计 `AUTH_FAIL_FLUSH_EVERY`（默认 50）次才写一条汇总，正常操作不受影响 |
+| 高频请求收到 429 / `Too Many Requests` | 全局令牌桶限流生效 | 属预期防护：按 `Retry-After` 稍后重试；阈值可用 `RATE_LIMIT_DEFAULT`（600）/`RATE_LIMIT_TICKET`（300）/`RATE_LIMIT_BATCH`（300）调整，`RATE_LIMIT_ENABLED=0` 可整体关闭 |
+| 定时任务并发过多拖慢 manager / 同一任务被重复触发 | 旧版无并发上限、无防重叠 | 已改为有界并发 `SCHEDULE_MAX_WORKERS=8` + 同任务防重叠 + 单命令超时 `SCHEDULE_CMD_TIMEOUT=30` 秒 |
+| `/api/batch/exec` 长时间挂住 / 客户端已关仍在跑 | 旧版无整体时间预算 | 已加 `BATCH_EXEC_TIMEOUT=60` 秒整体预算，且客户端断开即取消 |
+| Windows 上端口锁报难懂的并发/权限错误 | flock 相关错误未做平台化处理 | 已改为友好提示；文件系统不支持 flock 或目录不可写时仍只告警放行（可用性优先） |
+| 两种 import 方式混用时 core 状态不一致 | `deps` 回退按模块名查找，双 main 实例可能取错副本 | 已改为按包归属解析：正常部署只用一种导入方式，不受影响；排障时确认没有在同一进程里混用 `import main` 与 `import app.main` |
+| 没设 `API_KEY` 时有效票据被丢弃、连不上 | 旧版无 key 分支没复用票据 | 已修复：无 API key 时仍沿用有效一次性票据，刷新/重连不再掉线 |
+| 遇到 401 提示「API 密钥无效」但其实换票就能恢复 | 旧版换票成功后未重试、且误报密钥问题 | 已修复：换票成功后自动重试一次原请求，仅在真正失败时提示「凭证已过期，请刷新页面」 |
+| 下拉里用户数据（目录名、远端主机名）被误翻成英文 | i18n 遍历把所有中文串当 key 翻译 | 已加 `data-i18n-raw` 保护运行时数据 + 显式 `data-i18n` 标记静态项，用户数据保持原文 |
+| 老录制在不同分辨率下回放点错位置 | 旧版回放坐标按录制时的绝对像素 | 已改为按视口比例换算；老录制无比例信息时降级为原像素（兼容旧数据） |
+| 多台 manager 同 rev 时面板勾选状态来回跳 | 旧版同 rev 冲突裁决不确定 | 已改为按 host + 内容摘要确定性裁决；`/api/monitor/sids` 的 HTTP 响应新增 `host` 字段供排序，WS payload 契约不变 |
 
 查看某个 browser 容器的日志（chrome 报错现在输出到 stdout，直接用 logs 即可）：
 
@@ -624,11 +653,13 @@ docker logs --tail 100 <容器名>
 
 生产部署建议（默认行为均不变，按需开启）：
 
-- **启用 `API_KEY`**：未启用时管理面板与所有管理 API 完全无需认证，而 manager 挂载了 `docker.sock`（≈宿主机 root）——任何能打开面板的人都能间接控制宿主机。在 `docker-compose.yml` 中取消 `API_KEY` 注释并设置强密钥。
-- **收紧 CDP/VNC 暴露面**：9222（CDP）与 6080（noVNC）只绑内网网卡，或置于带认证的反向代理之后；不要把实例端口直接映射到公网。
-- **跨主机聚合（SSRF 防护）**：远端 base 地址校验中，环回、链路本地与 `.internal` 主机名**默认拒绝**；私网地址默认放行（内网多 manager 是合法场景），设 `REMOTE_HOSTS_DENY_PRIVATE=1` 可额外拒绝私网段，确有环回需求（本机联调）设 `REMOTE_HOSTS_ALLOW_LOOPBACK=1`。校验对 DNS 解析出的每个 IP 逐一检查，并禁止跨到未授权目标的 3xx 重定向。
-- **凭据不落日志**：审计日志写入单点统一掩码各类凭据形态；接入令牌吊销改走请求体 / 请求头（不再进 URL query）；票据化保证 URL 不携带长期 key。
-- **供应链可复现**：基础镜像按 digest 固定（`debian:bookworm-slim@sha256:…`）、Python 依赖按 `requirements.lock` 精确安装、CI 第三方 Action 固定到 commit SHA、Chrome 自动更新走 Pull Request 人工合并——详见「部署」章节。
+- **启用 `API_KEY`**：未启用时管理面板与所有管理 API 完全无需认证，而 manager 挂载了 `docker.sock`（≈宿主机 root）——任何能打开面板的人都能间接控制宿主机。在 `docker-compose.yml` 中取消 `API_KEY` 注释并设置强密钥。**`API_KEY` 只保护经 manager 代理的路由，不保护宿主机上直接发布的浏览器端口**（9222 / 5900 / 6080）；只开放 8000 给面板即可，浏览器端口无需对外。
+- **收紧 CDP/VNC 暴露面**：浏览器直连端口（CDP 9222、VNC 5900、noVNC 6080）现在默认只绑宿主回环（`BROWSER_PORTS_BIND=127.0.0.1`），面板经 manager 容器内网的代理链路不受影响。把 8000 置于带认证的反向代理之后即可对外提供面板；**不要**为了外部直连 VNC/CDP 就设 `BROWSER_PORTS_BIND=0.0.0.0`——若确有必要，须自行在网络层（防火墙 / 安全组 / VPN）限制来源，这些无鉴权端口一旦公网可达等于完全开放。
+- **跨主机聚合（SSRF 防护）**：远端 base 地址校验中，环回、链路本地与 `.internal` 主机名**默认拒绝**；私网地址默认放行（内网多 manager 是合法场景），设 `REMOTE_HOSTS_DENY_PRIVATE=1` 可额外拒绝私网段，确有环回需求（本机联调）设 `REMOTE_HOSTS_ALLOW_LOOPBACK=1`。校验对 DNS 解析出的每个 IP 逐一检查，并禁止跨到未授权目标的 3xx 重定向。**请求路径已改 fail-closed**：DNS 解析失败即拒（配置路径仍保留可用性放行），并在连接建立后用 TCP 对端 `peername` 做二次校验，堵住「初始 URL 不校验 + DNS rebinding」的绕过。
+- **全局限流**：默认开启令牌桶限流（`RATE_LIMIT_ENABLED=1`），按来源对通用接口 / 换票 / 批量执行分别限额，超限返回 429 并带 `Retry-After`。默认阈值宽松（600/300/300 次每分钟），不影响正常使用，主要防暴力枚举与长耗时接口被打爆。
+- **凭据不落日志 + 审计降噪**：审计日志写入单点统一掩码各类凭据形态；接入令牌吊销改走请求体 / 请求头（不再进 URL query）；票据化保证 URL 不携带长期 key；401/403 失败审计改为聚合（每 `AUTH_FAIL_FLUSH_EVERY` 次落一条），避免失败风暴打爆审计日志。
+- **连接资源有界**：含 `/ws/state` 在内的全部 WS 共享 `WS_MAX_CONNECTIONS`（默认 64）上限；定时任务有界并发 8 + 单命令 30 秒超时；批量执行 60 秒整体预算且客户端断开即取消。
+- **供应链可复现**：基础镜像按 digest 固定（`debian:bookworm-slim@sha256:…`）、Python 依赖按 `requirements.lock`（逐包带 sha256，安装启用 `--require-hashes`）精确安装、CI 第三方 Action 固定到 commit SHA、Chrome 自动更新走 Pull Request 人工合并；新增 `frontend-tests` job 把 10 个 jsdom 套件纳入 CI——详见「部署」章节与「修改后自检」。
 
 ### 5. 其他
 
@@ -646,3 +677,5 @@ docker logs --tail 100 <容器名>
 - 若 GHCR 镜像为私有，先执行 `docker login ghcr.io -u ForAllCodeSouls` 再启动。
 - 前端 localStorage 配置项键名与旧版本**完全一致**（M-63 收敛为 `CDMP_CONST` 常量引用，存储键值一个字符未改）：升级后老用户的密钥、语言、分组、监控清单等全部照常可读。
 - 第 3+4/5 批改动说明已并入本文对应章节：后端（M-10/11/29/32/34/35/36/37/40/41/43/44/47/50/52 补充口径、`monitor_core.py` / `deps.py` 拆分、`SWALLOWED_ERRORS` 可观测性），前端（`00-shared.js` 共享层、i18n 全量 63→约 586 条、M-52/53/57 稳定性、转义统一、无障碍与响应式 CSS）。
+- 第 6/7 批（第三轮审计修复）改动说明已并入本文对应章节：后端（浏览器端口默认绑 `127.0.0.1`、`/ws/state` 纳入 WS 上限、SSRF 请求路径 fail-closed + 连接后 peername 二次校验、401/403 审计聚合、全局令牌桶限流 429 + `Retry-After`、定时任务有界并发与超时、batch/exec 60 秒预算与断连取消、端口锁 Windows 友好提示、`deps` 按包归属回退消除双实例歧义、`/api/monitor/sids` 响应新增 `host` 字段）；前端（无 key 时保留有效票据、401 换票成功自动重试且不再误报、i18n 动态下拉 `data-i18n-raw` 防误翻、回放坐标按视口比例换算、同 rev 冲突按 host + 内容摘要确定性裁决、`share.html` 接入 `00-shared.js`、devtools 同屏页 640px 响应式）；CI 与供应链（新增 `frontend-tests` job 跑 10 个 jsdom 套件、full/headless 分别读各自 Dockerfile 的 `CHROME_VERSION` 打版本化 tag、`requirements.lock` 带 570 条 sha256 且 Dockerfile.manager 启用 `--require-hashes`、镜像 digest 人工复核、回滚窗口与 apt 包漂移的已知限制）。以上默认值均保持「零配置可跑」。
+- **另行排期、本批明确不做**（如实记录，避免误认为已完成）：M-60（全 JS 收敛为 IIFE 全局命名空间）、M-61（前端加载顺序改为显式清单）、i18n 运行时拼装串的参数化翻译、640px 响应式布局的真机截图验证（当前仅有 CSS 规则与 jsdom 断言，未做真机多设备截图）。

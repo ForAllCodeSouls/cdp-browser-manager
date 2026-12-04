@@ -205,7 +205,8 @@
             const opts = pool.map(p =>
                 '<option value="' + esc(p.name) + '">' + esc(p.name) + '</option>'
             ).join("");
-            $("reuseName").innerHTML = opts || '<option value="">（无可用目录）</option>';
+            // R3-06：容器整体是用户数据，仅这条静态 fallback 用显式 key 翻译。
+            $("reuseName").innerHTML = opts || '<option value="" data-i18n="（无可用目录）">（无可用目录）</option>';
         }
 
         async function confirmCreate() {
@@ -454,20 +455,21 @@
                     // 这里兜底显示入口，并阻止后续轮询再次触发弹窗风暴。
                     authRequired = true;
                     updateKeyLabel();
-                    let hint = apiKey
-                        ? "API 密钥无效或缺失，请重新输入。密钥只保存在当前浏览器。"
-                        : "服务端启用了 API_KEY，请输入后再操作。密钥只保存在当前浏览器。";
-                    // R2-05：票据过期也会得到 401。先换票，仍拿不到有效票就明确提示刷新。
                     // /api/ticket 自身用长期 key 走 header，跳过检查避免递归。
                     if (apiKey && String(url).indexOf("/api/ticket") === -1) {
                         await refreshTicket();
-                        if (!ticketValid()) {
-                            hint = "凭证已过期，请刷新页面（也可重新输入 API 密钥）。";
-                            notifyTicketExpired();
-                        }
+                        // R3-05：换到有效票就返回 true，由共享层重试原请求；
+                        // 此时不再弹密钥框，也不再误报「密钥无效」。
+                        if (ticketValid()) return true;
+                        notifyTicketExpired();
+                        showKeyMask("凭证已过期，请刷新页面（也可重新输入 API 密钥）。");
+                        return false;
                     }
-                    showKeyMask(hint);
-                    throw new Error("API 密钥无效或缺失，请重新输入");
+                    // 没有可换票的长期 key，或换票接口本身返回 401：确实是密钥问题。
+                    showKeyMask(apiKey
+                        ? "API 密钥无效或缺失，请重新输入。密钥只保存在当前浏览器。"
+                        : "服务端启用了 API_KEY，请输入后再操作。密钥只保存在当前浏览器。");
+                    return false;
                 }
             });
         }

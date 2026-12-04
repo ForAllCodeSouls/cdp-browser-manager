@@ -529,4 +529,8 @@ Object.assign(I18N, {
     "提示": {en:"Tip", ja:"ヒント"},
     "错误": {en:"Error", ja:"エラー"},
     "信息": {en:"Info", ja:"情報"},
+    // R3-06：动态容器里少数静态项用显式 data-i18n / data-i18n-title 翻译。
+    "（无可用目录）": {en:"(no available profile)", ja:"（利用可能なプロファイルなし）"},
+    "只看全部的实例": {en:"Show instances on all hosts", ja:"すべてのホストのインスタンスを表示"},
+    "只看本机的实例": {en:"Show local instances", ja:"ローカル インスタンスを表示"},
 });

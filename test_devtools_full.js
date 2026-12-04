@@ -49,5 +49,13 @@ ok(indexSrc.includes("function applyLang(lang)"), "i18n 应用函数保留");
 ok(indexSrc.includes("const I18N"), "i18n 字典保留");
 ok(!html.includes("location.reload"), "无强制刷新");
 
+// 5. R3-14：分享页也接共享转义层，不再保留本地副本
+const shareHtml = fs.readFileSync(path.join(__dirname, "app", "templates", "share.html"), "utf8");
+ok(shareHtml.includes('<script src="/static/js/00-shared.js"></script>'), "share 页引入共享层");
+ok(shareHtml.includes("function esc(s) { return CDMP_SHARED.esc(s); }"), "share 页 esc 走共享层");
+ok(shareHtml.includes("function jsArg(s) { return CDMP_SHARED.jsArg(s); }"), "share 页 jsArg 走共享层");
+ok(!/return String\(s == null \? "" : s\)\.replace\(/.test(shareHtml), "share 页无本地转义副本");
+ok(shareHtml.includes("openLarge(' + jsArg(i.sid) + ')"), "分享卡片 sid 仍走 jsArg");
+
 console.log(`\n结果: ${passed} 通过, ${failed} 失败`);
 if (failed) process.exit(1);

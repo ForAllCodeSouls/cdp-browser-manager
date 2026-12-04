@@ -21,9 +21,9 @@ from starlette.concurrency import run_in_threadpool
 
 
 if __package__:
-    from .deps import get_deps
+    from .deps import get_deps, fallback_main
 else:
-    from deps import get_deps
+    from deps import get_deps, fallback_main
 
 # M-46：显式依赖边界（详见 deps.py）。
 REQUIRED_DEPS = (
@@ -37,7 +37,7 @@ def _m():
     deps = get_deps(sys.modules[__name__])
     if deps is not None:
         return deps
-    return sys.modules.get("app.main") or sys.modules["main"]
+    return fallback_main(__name__)
 
 
 # 扩展功能基础设施：通用持久化（审计日志 / 标签 / 脚本库 / 模板 / 定时任务 /

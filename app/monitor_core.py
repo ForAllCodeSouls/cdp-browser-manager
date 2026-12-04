@@ -14,9 +14,9 @@ from fastapi import HTTPException, Request, WebSocket, WebSocketDisconnect
 from starlette.concurrency import run_in_threadpool
 
 if __package__:
-    from .deps import get_deps
+    from .deps import get_deps, fallback_main
 else:
-    from deps import get_deps
+    from deps import get_deps, fallback_main
 
 # 数据目录按 main 同一公式自持，import 期不访问 main。
 DATA_DIR = Path(os.environ.get("DATA_DIR", str(Path(__file__).resolve().parent / "data")))
@@ -28,6 +28,11 @@ REQUIRED_DEPS = (
     "require_manager_key", "run_in_threadpool",
     "STATE_WS_CLIENTS", "STATE_WS_HEARTBEAT_SEC", "STATE_WS_LOCK",
     "STATE_WS_MISSED_MAX", "STATE_WS_PING", "STATE_WS_SEND_TIMEOUT",
+    # R3-13：/ws/state 套全局 WS 连接上限装饰器（main.py:ws_limited，functools.wraps
+    # 保留签名，FastAPI 注册不受影响）。运行期值以 main 为准，patch main.ws_limited 生效。
+    "ws_limited",
+    # R3-13-backend：monitor sids 响应补本机 host 标识，供前端同 rev 冲突时确定性排序。
+    "MANAGER_ID",
 )
 
 
@@ -35,7 +40,7 @@ def _m():
     deps = get_deps(sys.modules[__name__])
     if deps is not None:
         return deps
-    return sys.modules.get("app.main") or sys.modules["main"]
+    return fallback_main(__name__)
 
 
 # M-47：静默吞异常计数 + debug 留痕（不改变控制流）。
@@ -313,13 +318,24 @@ async def api_ui_prefs_set(request: Request):
     return result["payload"]
 
 
+def _with_host(payload: dict) -> dict:
+    """R3-13：HTTP 响应补本机 host 标识，供前端同 rev 冲突时确定性排序。
+
+    只作用于 /api/monitor/sids 的 HTTP 响应；monitor_sids_payload()（WS 广播
+    与内部合并）的结构保持不变，避免改动既有 payload 契约。
+    """
+    out = dict(payload)
+    out["host"] = str(_m().MANAGER_ID)
+    return out
+
+
 async def api_monitor_sids_get(request: Request, rev: int = 0):
     _m().require_manager_key(request)
     payload = monitor_sids_payload()
     if rev > 0 and payload["rev"] <= rev:
         # 增量查询：无变化只回标记，避免多主机 N×M 轮询反复传整份清单。
-        return {"unchanged": True, "rev": payload["rev"]}
-    return payload
+        return {"unchanged": True, "rev": payload["rev"], "host": str(_m().MANAGER_ID)}
+    return _with_host(payload)
 
 
 def _monitor_sids_commit_sync(op: str, sid: str, incoming_rev: int, sids) -> dict:
@@ -398,18 +414,20 @@ async def api_monitor_sids_set(request: Request):
     result = await _m().run_in_threadpool(_monitor_sids_commit_sync, op, sid, incoming_rev, sids)
     if not result["accepted"]:
         # 真正写入后才广播；被 rev 拒绝的迟到写入直接返回当前状态，不惊动其它面板。
-        return result["payload"]
+        return _with_host(result["payload"])
     if not result["saved"]:
         raise HTTPException(status_code=500, detail="监控勾选保存失败（数据目录不可写）")
     await _m().broadcast_state_event()
-    return result["payload"]
+    return _with_host(result["payload"])
 
 
 
 
 def register(app):
     """注册本域路由（迁移前用装饰器声明）。"""
-    app.add_websocket_route("/ws/state", ws_state)
+    # R3-03：/ws/state 与 main.py 其余 5 条 WS 路由一样套全局连接上限；
+    # 满员握手前 1013 拒绝，finally 释放名额（main.py:ws_limited 内保证）。
+    app.add_websocket_route("/ws/state", _m().ws_limited(ws_state))
     app.add_api_route("/api/prefs", api_ui_prefs_get, methods=["GET"])
     app.add_api_route("/api/prefs", api_ui_prefs_set, methods=["POST"])
     app.add_api_route("/api/monitor/sids", api_monitor_sids_get, methods=["GET"])

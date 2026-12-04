@@ -55,11 +55,15 @@
         }
         // 应用一份来自服务端的清单：只在 rev 更新时采纳，且只更新数据 + 重绘，
         // 不回推（回推交给正常勾选路径），这样多台主机间不会来回抖动。
-        function applyRemoteSids(sids, rev) {
+        // R3-13：rev 相等时按 host 标识 + 稳定内容摘要做字典序裁决，先到后到都收敛到同一结果。
+        function applyRemoteSids(sids, rev, host) {
             if (rev < monitorRev) return false;
             const norm = (Array.isArray(sids) ? sids : []).filter(x => typeof x === "string");
+            const tie = monitorTieKey(norm, host);
+            if (rev === monitorRev && (monitorRevTiebreak === null || tie >= monitorRevTiebreak)) return false;
             const changed = norm.length !== monitorSids.length || norm.some((s, i) => s !== monitorSids[i]);
             monitorRev = rev;
+            monitorRevTiebreak = tie;
             saveMonitorRev();
             monitorSids = norm;
             saveMonitorSids();
@@ -103,6 +107,7 @@
                         } catch (e) { /* 某台主机离线不影响其它主机 */ }
                     }));
                     monitorRev = Math.max(monitorRev, maxRev);
+                    monitorRevTiebreak = null;  // R3-13：本地刚写入，同 rev 远端不得覆盖
                     saveMonitorRev();
                 } while (monitorChangeQueue.length || monitorPushAgain);
             } finally {
@@ -113,7 +118,9 @@
         async function pullMonitorSids() {
             if (monitorPulling) return;
             monitorPulling = true;
-            let best = null;
+            // R3-13：先收集全部候选，再按 rev + 稳定键排序，避免 Promise.all 的响应顺序
+            // （由网络快慢决定）在 rev 相等时改变最终结果。
+            const candidates = [];
             try {
                 await Promise.all(monitorHostBases().map(async base => {
                     try {
@@ -121,11 +128,16 @@
                         const r = await api(base + "/api/monitor/sids?rev=" + Math.max(monitorRev, 0), {}, 8000);
                         if (r && r.unchanged) return;
                         if (r && Array.isArray(r.sids) && typeof r.rev === "number") {
-                            if (!best || r.rev > best.rev) best = r;
+                            candidates.push({ sids: r.sids, rev: r.rev, host: r.host || base });
                         }
                     } catch (e) {}
                 }));
-                if (best) applyRemoteSids(best.sids, best.rev);
+                if (candidates.length) {
+                    const maxRev = Math.max.apply(null, candidates.map(x => x.rev));
+                    const best = candidates.filter(x => x.rev === maxRev).sort((a, b) =>
+                        monitorTieKey(a.sids, a.host).localeCompare(monitorTieKey(b.sids, b.host)))[0];
+                    applyRemoteSids(best.sids, best.rev, best.host);
+                }
             } finally {
                 monitorPulling = false;
             }
@@ -251,7 +263,7 @@
                 }
                 if (msg && msg.type === "monitor_sids") {
                     if (Array.isArray(msg.sids) && typeof msg.rev === "number") {
-                        applyRemoteSids(msg.sids, msg.rev);
+                        applyRemoteSids(msg.sids, msg.rev, msg.host || "");
                     }
                     // 同一条通道携带 UI 偏好；字段名 prefs/prefsRev 与后端 payload 对应。
                     if (msg.prefs && typeof msg.prefsRev === "number") {

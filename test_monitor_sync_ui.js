@@ -182,6 +182,44 @@ function setup(w) {
     w.close();
   }
 
+  // 9. R3-13：rev 相等时按 host 稳定裁决，与到达顺序无关；重复内容幂等
+  {
+    const w = makeDom(); setup(w);
+    w.eval(`
+      monitorSids = []; monitorRev = 0; monitorRevTiebreak = null;
+      applyRemoteSids(["from-B"], 5, "/remote/hostB");
+      window.__first = monitorSids.slice();
+      applyRemoteSids(["from-A"], 5, "/remote/hostA");
+      window.__second = monitorSids.slice();
+      applyRemoteSids(["from-A"], 5, "/remote/hostA");
+      window.__third = monitorSids.slice();
+    `);
+    eq(w.eval("window.__first[0]"), "from-B", "首轮同 rev 清单被采纳");
+    eq(w.eval("window.__second[0]"), "from-A", "同 rev 时 hostA 字典序更小者胜出");
+    eq(w.eval("window.__third[0]"), "from-A", "同 host 同内容重复应用不抖动");
+    const w2 = makeDom(); setup(w2);
+    w2.eval(`
+      monitorSids = []; monitorRev = 0; monitorRevTiebreak = null;
+      applyRemoteSids(["from-A"], 5, "/remote/hostA");
+      applyRemoteSids(["from-B"], 5, "/remote/hostB");
+    `);
+    eq(w2.eval("monitorSids[0]"), "from-A", "反向到达仍收敛到同一胜者");
+    w.close(); w2.close();
+  }
+
+  // 9b. R3-13：pull 面对两台主机同 rev，也收敛到字典序更小的主机
+  {
+    const w = makeDom(); const store = setup(w);
+    store["/remote/hostB"].sids = ["from-B"]; store["/remote/hostB"].rev = 5;
+    store["/remote/hostC"].sids = ["from-C"]; store["/remote/hostC"].rev = 5;
+    w.eval("monitorRev = 0;");
+    await w.eval("pullMonitorSids()");
+    eq(w.eval("monitorSids[0]"), "from-B", "同 rev pull 收敛到 hostB 而非响应先后");
+    await w.eval("pullMonitorSids()");
+    eq(w.eval("monitorSids[0]"), "from-B", "二次 pull 结果不抖动");
+    w.close();
+  }
+
   console.log(`\n结果：${passed} 通过 / ${failed} 失败`);
   process.exit(failed ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });

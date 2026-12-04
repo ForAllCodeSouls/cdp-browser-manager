@@ -9,6 +9,12 @@ function ok(cond, msg) { if (cond) { pass++; } else { fail++; console.log('  FAI
 const root = __dirname;
 const html = fs.readFileSync(path.join(root, 'app', 'templates', 'devtools.html'), 'utf8');
 const js = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+// 审计第七节：≤640px 单列布局的静态守门（大屏规则保持原样）。
+ok(/@media\s*\(max-width:\s*640px\)/.test(html), 'devtools 页有 640px 响应式断点');
+ok(/#split\s*\{\s*flex-direction:\s*column/.test(html), '手机宽度画面与 DevTools 上下排列');
+ok(/header\s*\{\s*flex-wrap:\s*wrap/.test(html), '手机宽度顶栏可换行');
+ok(/header\s*\.tabrow\s*\{\s*max-width:\s*100%/.test(html), '手机宽度标签栏不截断');
+ok(/#splitter\s*\{\s*display:\s*none/.test(html), '手机宽度隐藏手动拖动条');
 // M-62：模板通过 <script src> 引入共享安全原语；jsdom 不自动加载外部脚本，这里显式注入。
 const sharedJs = fs.readFileSync(path.join(root, 'app', 'static', 'js', '00-shared.js'), 'utf8');
 

@@ -113,7 +113,11 @@ class ReadBoundedTests(unittest.TestCase):
         """remote_request 走 _remote_open + _read_bounded：超限抛自定义异常。"""
         host = {"id": "big", "name": "big", "base": "https://big.example", "key": ""}
         resp = self.StreamResp(total=3 * 65536)
+        # R3-07：请求路径 fail-closed，桩域名需显式解析到公网 IP（保持 urlopen 单一打桩）。
+        public_dns = mock.patch.object(socket, "getaddrinfo",
+                                       return_value=[(2, 1, 6, "", ("93.184.216.34", 0))])
         with mock.patch.object(APPMain, "REMOTE_MAX_BODY_BYTES", 2 * 65536), \
+                public_dns, \
                 mock.patch.object(urllib.request, "urlopen", return_value=resp):
             with self.assertRaises(APPMain.ResponseBodyTooLarge):
                 APPMain.remote_request(host, "/api/list")
@@ -126,7 +130,10 @@ class ReadBoundedTests(unittest.TestCase):
         resp.__enter__ = mock.Mock(return_value=resp)
         resp.__exit__ = mock.Mock(return_value=False)
         host = {"id": "ok", "name": "ok", "base": "https://ok.example", "key": ""}
-        with mock.patch.object(urllib.request, "urlopen", return_value=resp):
+        # R3-07：请求路径 fail-closed，桩域名需显式解析到公网 IP。
+        public_dns = mock.patch.object(socket, "getaddrinfo",
+                                       return_value=[(2, 1, 6, "", ("93.184.216.34", 0))])
+        with public_dns, mock.patch.object(urllib.request, "urlopen", return_value=resp):
             status, raw, ctype = APPMain.remote_request(host, "/api/list")
         self.assertEqual((status, raw, ctype), (200, b'{"instances":{}}', "application/json"))
 
@@ -350,7 +357,11 @@ class SsrfTests(_PatchedMainTest):
         def fake_urlopen(req, timeout=None):
             raise FakeHTTPError()
 
-        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+        # R3-07：请求路径 fail-closed，a.example/b.example 桩域名需解析到公网 IP。
+        public_dns = mock.patch.object(socket, "getaddrinfo",
+                                       return_value=[(2, 1, 6, "", ("93.184.216.34", 0))])
+        with public_dns, \
+                mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
             with self.assertRaises(RuntimeError) as ctx:
                 APPMain._remote_open("https://a.example/x", timeout=5)
         self.assertIn("SSRF", str(ctx.exception))
@@ -376,7 +387,12 @@ class SsrfTests(_PatchedMainTest):
                 raise Err("https://b.example/y")
             return resp
 
-        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+        # R3-07：请求路径 fail-closed，桩域名需解析到公网 IP；peername 取不到
+        # 合法 IP 的桩会跳过 peername 分类，保持 urlopen 单一打桩入口。
+        public_dns = mock.patch.object(socket, "getaddrinfo",
+                                       return_value=[(2, 1, 6, "", ("93.184.216.34", 0))])
+        with public_dns, \
+                mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
             status, raw, _ = APPMain._remote_open("https://a.example/x", timeout=5)
         self.assertEqual(status, 200)
         self.assertEqual(urls, ["https://a.example/x", "https://b.example/y"])

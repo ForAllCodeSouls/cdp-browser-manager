@@ -78,6 +78,29 @@
             const t = String(text || ""), hit = I18N[t];
             return (hit && hit[currentLang]) ? hit[currentLang] : null;
         }
+        const _i18nExplicit = new WeakMap();
+        // R3-06：显式标记的元素只翻译标记指定的 key，不受 data-i18n-raw 容器影响。
+        // 这样「容器整体是用户数据」与「容器里个别静态项可翻译」可以同时成立。
+        function applyExplicit(node) {
+            if (!node || !node.getAttribute) return;
+            const key = node.getAttribute("data-i18n");
+            if (key) {
+                const raw = _i18nExplicit.has(node) ? _i18nExplicit.get(node) : node.textContent;
+                _i18nExplicit.set(node, raw);
+                const text = currentLang === CDMP_CONST.LANG_ZH ? raw : (i18nLookup(key) || raw);
+                if (node.textContent !== text) node.textContent = text;
+            }
+            const titleKey = node.getAttribute("data-i18n-title");
+            if (titleKey) {
+                const store = _i18nAttr.get(node) || {};
+                const rawTitle = store._explicitTitle !== undefined
+                    ? store._explicitTitle : node.getAttribute("title");
+                store._explicitTitle = rawTitle;
+                const title = currentLang === CDMP_CONST.LANG_ZH ? rawTitle : (i18nLookup(titleKey) || rawTitle);
+                if (node.getAttribute("title") !== title) node.setAttribute("title", title);
+                _i18nAttr.set(node, store);
+            }
+        }
         function i18nWalk(node) {
             if (!node) return;
             if (node.nodeType === 3) {
@@ -86,9 +109,20 @@
                 const translated = currentLang === CDMP_CONST.LANG_ZH ? raw : (i18nLookup(raw) || raw);
                 if (node.nodeValue !== translated) node.nodeValue = translated;
             } else if (node.nodeType === 1) {
-                // M-08 防误翻：标记容器内的文本是运行时数据（实例名、日志、标签标题等），
-                // 即使恰好与字典 key 相同也不翻译，避免用户数据被改成另一种语言。
-                if (node.hasAttribute && node.hasAttribute("data-i18n-raw")) return;
+                // 显式标记优先：静态项按指定 key 翻译，不再按自身文本猜字典 key。
+                if (node.hasAttribute && (node.hasAttribute("data-i18n")
+                    || node.hasAttribute("data-i18n-title"))) {
+                    applyExplicit(node);
+                    return;
+                }
+                // M-08/R3-06 防误翻：标记容器内的文本是运行时数据（实例名、日志、
+                // 远端主机名、持久目录名等），即使恰好与字典 key 相同也不翻译；
+                // 容器内显式标记的静态项仍由上面的分支按需翻译。
+                if (node.hasAttribute && node.hasAttribute("data-i18n-raw")) {
+                    Array.prototype.forEach.call(
+                        node.querySelectorAll("[data-i18n],[data-i18n-title]"), applyExplicit);
+                    return;
+                }
                 ["title", "placeholder"].forEach(function (attr) {
                     if (!node.hasAttribute(attr)) return;
                     const key = "_" + attr;
@@ -112,6 +146,16 @@
             try { i18nWalk(document.body); } finally { _i18nApplying = false; }
         }
         function setLang(lang) { applyLang(lang); pushPrefs(); }
+        // R3-06：observer 拿到的是新增节点本身，看不到「父容器是 raw」这个上下文，
+        // 因此这里要向上查祖先；否则动态插入的用户数据仍会被误翻。
+        function insideRawContainer(node) {
+            let p = node && node.nodeType === 1 ? node.parentElement : null;
+            while (p) {
+                if (p.hasAttribute && p.hasAttribute("data-i18n-raw")) return true;
+                p = p.parentElement;
+            }
+            return false;
+        }
         // 动态插入的 DOM（如实例卡片、弹窗）也即时翻译；忽略自身改动触发的回调。
         try {
             const _i18nObserver = new MutationObserver(function (muts) {
@@ -119,7 +163,12 @@
                 let changed = false;
                 muts.forEach(function (m) {
                     if (m.type === "childList") {
-                        Array.prototype.forEach.call(m.addedNodes, function (n) { i18nWalk(n); });
+                        Array.prototype.forEach.call(m.addedNodes, function (n) {
+                            const explicit = n.nodeType === 1 && n.hasAttribute
+                                && (n.hasAttribute("data-i18n") || n.hasAttribute("data-i18n-title"));
+                            if (!explicit && insideRawContainer(n)) return;
+                            i18nWalk(n);
+                        });
                         changed = true;
                     }
                 });
@@ -166,6 +215,13 @@
         // 本机与各远端共享一份 sid 清单：勾选时 push 到所有主机，平时 pull 取
         // rev 最大者为准。applyRemoteSids 只更新数据不回推，避免 A→B→A 回环。
         let monitorRev = 0;
+        // R3-13：rev 相等时不再「后到者覆盖」。tiebreak 是本轮胜者的稳定键；
+        // null 表示本地权威（首轮从 localStorage 恢复或刚 push 过），同 rev 远端一律忽略。
+        let monitorRevTiebreak = null;
+        function monitorTieKey(sids, host) {
+            const norm = (Array.isArray(sids) ? sids : []).filter(x => typeof x === "string").slice().sort();
+            return String(host || "") + "|" + JSON.stringify(norm);
+        }
         let monitorPushing = false;   // push 与 pull 分开守卫
         let monitorPushAgain = false; // 整清单脏标记（无细粒度变更时用）
         let monitorChangeQueue = [];  // push 期间发生的细粒度变更队列，逐个补推不丢失

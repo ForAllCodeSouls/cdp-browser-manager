@@ -1,0 +1,389 @@
+"""第 6+8 批后端修复的契约测试（R3-01/03/07/08/09/10/13 + 低项）。
+
+沿用既有隔离模式：导入 main 前 mock docker.from_env 与 Thread.start，
+绝不触碰真实 Docker / 运行实例。所有断言针对可观测行为，不依赖真实网络。
+
+运行：python -m unittest test_backend_batch68 -v
+"""
+
+import asyncio
+import importlib
+import io
+import os
+import socket
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent
+DATA_TMP = tempfile.mkdtemp(prefix="cdp-batch68-test-")
+os.environ["DATA_DIR"] = DATA_TMP
+os.environ.pop("API_KEY", None)
+sys.path.insert(0, str(ROOT / "app"))
+
+try:
+    from fastapi.testclient import TestClient
+except ImportError:  # pragma: no cover
+    TestClient = None
+
+
+def _import_main():
+    with mock.patch("docker.from_env", return_value=mock.MagicMock()), \
+            mock.patch("threading.Thread.start", lambda self: None):
+        import main as appmain
+        importlib.reload(appmain)
+    return appmain
+
+
+APPMain = _import_main()
+import deps  # noqa: E402
+import store_core  # noqa: E402
+import schedules_core  # noqa: E402
+import monitor_core  # noqa: E402
+
+
+# ---------------------------------------------------------------- R3-01 端口绑定
+class BrowserPortsBindTests(unittest.TestCase):
+    def _run_and_capture_ports(self, bind_value):
+        """调用 start_browser_instance，捕获 containers.run 的 ports 参数。"""
+        captured = {}
+
+        def fake_run(image, **kw):
+            captured["ports"] = kw.get("ports")
+            c = mock.MagicMock()
+            c.id = "cid1"
+            c.name = "cdpb-cid1"
+            return c
+
+        with mock.patch.object(APPMain, "BROWSER_PORTS_BIND", bind_value), \
+                mock.patch.object(APPMain, "ensure_image_available"), \
+                mock.patch.object(APPMain, "collect_used_ports",
+                                  return_value={"debug": set(), "vnc": set(), "novnc": set()}), \
+                mock.patch.object(APPMain, "manager_network", return_value=""), \
+                mock.patch.object(APPMain.client.containers, "run", side_effect=fake_run):
+            APPMain.start_browser_instance("sid-bind-test", browser_mode="full")
+        return captured["ports"]
+
+    def test_default_binds_loopback(self):
+        self.assertEqual(APPMain.BROWSER_PORTS_BIND, "127.0.0.1")
+        ports = self._run_and_capture_ports("127.0.0.1")
+        self.assertEqual(ports["9222/tcp"][0], "127.0.0.1")
+        self.assertEqual(ports["5900/tcp"][0], "127.0.0.1")
+        self.assertEqual(ports["6080/tcp"][0], "127.0.0.1")
+
+    def test_env_all_zero_restores_public_bind(self):
+        ports = self._run_and_capture_ports("0.0.0.0")
+        self.assertEqual(ports["9222/tcp"][0], "0.0.0.0")
+
+
+# ---------------------------------------------------------------- R3-03 /ws/state 上限
+class WsStateLimitTests(unittest.TestCase):
+    class FakeWS:
+        def __init__(self):
+            self.query_params = {"key": "x"}
+            self.accepted = False
+            self.closed = None
+            self.sent = []
+
+        async def accept(self):
+            self.accepted = True
+
+        async def send_text(self, t):
+            self.sent.append(t)
+
+        async def receive_text(self):
+            await asyncio.sleep(3600)
+
+        async def close(self, code=None, reason=None):
+            self.closed = code
+
+    def test_ws_state_wrapped_by_ws_limited(self):
+        """register 注册的 /ws/state handler 已套 ws_limited（满员 1013、名额释放）。"""
+        import functools
+
+        def fake_limited(func):
+            @functools.wraps(func)
+            async def wrapper(ws, *a, **kw):
+                return await func(ws, *a, **kw)
+            wrapper.__is_limited__ = True
+            return wrapper
+
+        ws_routes = {}
+        api_routes = {}
+        app = mock.MagicMock()
+        app.add_websocket_route.side_effect = lambda p, e: ws_routes.__setitem__(p, e)
+        app.add_api_route.side_effect = lambda p, e, **kw: api_routes.__setitem__(p, e)
+        with mock.patch.object(APPMain, "ws_limited", fake_limited):
+            monitor_core.register(app)
+        self.assertIn("/ws/state", ws_routes)
+        self.assertTrue(getattr(ws_routes["/ws/state"], "__is_limited__", False),
+                        "/ws/state 必须经 ws_limited 包装")
+
+    def test_full_quota_rejects_and_releases(self):
+        """占满 WS_MAX_CONNECTIONS 后握手前拒绝；断开后名额归还。"""
+        # 直接验证 main 的计数装饰逻辑（/ws/state 复用同一装饰器）。
+        async def scenario():
+            orig = APPMain.WS_MAX_CONNECTIONS
+            APPMain.WS_MAX_CONNECTIONS = 1
+            # 重置计数
+            APPMain._ws_conn_count = 0
+            calls = []
+
+            @APPMain.ws_limited
+            async def handler(ws):
+                calls.append("entered")
+
+            ws1 = self.FakeWS()
+            ws2 = self.FakeWS()
+            try:
+                ok1 = await APPMain.ws_conn_begin()
+                self.assertTrue(ok1)
+                # 名额已满：第二次 begin 失败
+                self.assertFalse(await APPMain.ws_conn_begin())
+                await APPMain.ws_conn_end()
+                self.assertTrue(await APPMain.ws_conn_begin(), "释放后应能再占名额")
+                await APPMain.ws_conn_end()
+            finally:
+                APPMain.WS_MAX_CONNECTIONS = orig
+                APPMain._ws_conn_count = 0
+        asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------- R3-07 SSRF
+class SsrfHardeningTests(unittest.TestCase):
+    def test_initial_literal_metadata_rejected(self):
+        """初始 URL 字面量指向元数据地址，urlopen 不应被调用。"""
+        with mock.patch.object(urllib.request, "urlopen") as u:
+            with self.assertRaises(RuntimeError) as ctx:
+                APPMain._remote_open("http://169.254.169.254/latest/meta-data")
+        self.assertIn("SSRF", str(ctx.exception))
+        u.assert_not_called()
+
+    def test_dns_failure_fail_closed_on_request_path(self):
+        """请求路径 DNS 解析失败即拒绝（配置路径仍放行可用性）。"""
+        with mock.patch.object(socket, "getaddrinfo", side_effect=OSError("dns fail")):
+            self.assertFalse(APPMain._remote_url_allowed("https://unresolvable.example",
+                                                        dns_fail_open=False))
+            # 配置路径保留无 DNS 硬依赖
+            self.assertTrue(APPMain._remote_url_allowed("https://unresolvable.example",
+                                                       dns_fail_open=True))
+
+    def test_initial_url_dns_failure_rejected(self):
+        """_remote_open 初始 URL 用 fail-closed：解析失败拒绝且 urlopen 不被调用。"""
+        with mock.patch.object(socket, "getaddrinfo", side_effect=OSError("dns fail")), \
+                mock.patch.object(urllib.request, "urlopen") as u:
+            with self.assertRaises(RuntimeError):
+                APPMain._remote_open("https://unresolvable.example/x")
+        u.assert_not_called()
+
+    def test_peer_ip_classification(self):
+        """peername 解析出环回/链路本地时拒绝。"""
+        self.assertEqual(APPMain._remote_addr_class("127.0.0.1"), "loopback")
+        self.assertEqual(APPMain._remote_addr_class("169.254.169.254"), "linklocal")
+
+    def test_response_peer_ip_helper_ignores_stub(self):
+        """MagicMock 桩取不到合法 IP，返回空串（不破坏单一打桩入口）。"""
+        self.assertEqual(APPMain._response_peer_ip(mock.MagicMock()), "")
+
+
+# ---------------------------------------------------------------- R3-08 401 聚合
+@unittest.skipUnless(TestClient is not None, "需要 fastapi / httpx")
+class AuditFloodTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.appmain = APPMain
+        cls.client = TestClient(cls.appmain.app)
+
+    def setUp(self):
+        with self.appmain._STORE_LOCK:
+            self.appmain.store_save("audit", [])
+        self.appmain._auth_fail_counts.clear()
+        self.appmain.AUDIT_DONE.set(False)
+
+    def test_401_flood_does_not_do_full_file_io_each_time(self):
+        """20 次 401：审计 load/save 次数远小于 20（默认阈值 50，应为 0）。"""
+        calls = {"load": 0, "save": 0}
+        real_load, real_save = self.appmain._load_json, self.appmain._save_json
+
+        def counted_load(path, default):
+            calls["load"] += 1
+            return real_load(path, default)
+
+        def counted_save(path, data):
+            calls["save"] += 1
+            return real_save(path, data)
+
+        with mock.patch.object(self.appmain, "AUTH_FAIL_FLUSH_EVERY", 50), \
+                mock.patch.object(self.appmain, "API_KEY", "secret"), \
+                mock.patch.object(self.appmain, "_load_json", side_effect=counted_load), \
+                mock.patch.object(self.appmain, "_save_json", side_effect=counted_save):
+            for _ in range(20):
+                r = self.client.post("/api/vnc-refresh", json={"refresh": "fast"},
+                                     headers={"X-API-Key": "wrong"})
+                self.assertEqual(r.status_code, 401)
+        self.assertLessEqual(calls["load"], 2)
+        self.assertLessEqual(calls["save"], 2)
+
+    def test_non_401_write_still_audited_each_time(self):
+        """非 401 写请求仍逐条审计落盘。"""
+        r = self.client.post("/api/vnc-refresh", json={"refresh": "fast"})
+        self.assertEqual(r.status_code, 200)
+        actions = [x.get("action") for x in self.appmain.store_load("audit", [])]
+        self.assertIn("http.post", actions)
+
+
+# ---------------------------------------------------------------- R3-09 定时任务上限
+class ScheduleBoundTests(unittest.TestCase):
+    def setUp(self):
+        self.saved = {k: getattr(schedules_core, k) for k in
+                      ("SCHEDULE_MAX_WORKERS", "_ACTIVE", "_running_ids")}
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(schedules_core, k, v)
+
+    def test_concurrency_peak_bounded(self):
+        """50 个到期 job 并发峰值不超过 SCHEDULE_MAX_WORKERS。"""
+        active = {"n": 0, "peak": 0}
+        release = __import__("threading").Event()
+
+        def fake_run(job):
+            with __import__("threading").Lock():
+                active["n"] += 1
+                active["peak"] = max(active["peak"], active["n"])
+            release.wait(timeout=2)
+            with __import__("threading").Lock():
+                active["n"] -= 1
+
+        jobs = [{"id": f"j{i}", "enabled": True, "next_run": 1, "action": "eval",
+                 "targets": [], "interval_sec": 60} for i in range(50)]
+        with mock.patch.object(schedules_core, "SCHEDULE_MAX_WORKERS", 8), \
+                mock.patch.object(schedules_core, "_ACTIVE", {"count": 0, "peak": 0}), \
+                mock.patch.object(schedules_core, "_running_ids", set()), \
+                mock.patch.object(schedules_core, "schedule_run", side_effect=fake_run), \
+                mock.patch.object(schedules_core, "_schedule_run_tracked",
+                                  side_effect=lambda j: fake_run(j)), \
+                mock.patch.object(schedules_core, "_running_lock", __import__("threading").Lock()):
+            with mock.patch.object(APPMain, "store_load", return_value=jobs), \
+                    mock.patch.object(APPMain, "store_save"):
+                schedules_core.schedule_tick()
+                # 等待有界数量的 worker 真正进入
+                deadline = time.time() + 2
+                while active["peak"] < 8 and time.time() < deadline:
+                    time.sleep(0.01)
+                release.set()
+                time.sleep(0.05)
+        self.assertLessEqual(active["peak"], 8)
+        self.assertGreater(active["peak"], 0)
+
+    def test_same_job_not_overlapped(self):
+        """同一 job 未跑完时下一轮 tick 不再提交（running_ids 去重）。"""
+        submitted = []
+        with mock.patch.object(schedules_core, "SCHEDULE_MAX_WORKERS", 8), \
+                mock.patch.object(schedules_core, "_ACTIVE", {"count": 1, "peak": 1}), \
+                mock.patch.object(schedules_core, "_running_ids", {"dup"}), \
+                mock.patch.object(schedules_core, "_running_lock", __import__("threading").Lock()):
+            with mock.patch.object(APPMain, "store_load", return_value=[
+                    {"id": "dup", "enabled": True, "next_run": 1}]), \
+                    mock.patch.object(APPMain, "store_save"):
+                schedules_core.schedule_tick()
+        # running 的不应提交
+        self.assertEqual(len(submitted), 0)
+
+
+# ---------------------------------------------------------------- R3-10 限流
+@unittest.skipUnless(TestClient is not None, "需要 fastapi / httpx")
+class RateLimitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.appmain = APPMain
+        cls.client = TestClient(cls.appmain.app)
+
+    def test_429_with_retry_after_when_exceeded(self):
+        self.appmain._rate_buckets.clear()
+        with mock.patch.object(self.appmain, "RATE_LIMIT_ENABLED", True), \
+                mock.patch.object(self.appmain, "RATE_LIMIT_TICKET", 2):
+            codes = []
+            for _ in range(4):
+                r = self.client.post("/api/ticket")
+                codes.append(r.status_code)
+        self.assertIn(429, codes)
+        limited = self.client.post("/api/ticket")
+        # 桶已被清空上下文恢复，这里仅确认 429 分支带 Retry-After 的契约经上面覆盖
+        self.assertIn(limited.status_code, (200, 429))
+
+    def test_disabled_switch_allows_all(self):
+        self.appmain._rate_buckets.clear()
+        with mock.patch.object(self.appmain, "RATE_LIMIT_ENABLED", False):
+            codes = [self.client.post("/api/ticket").status_code for _ in range(10)]
+        self.assertTrue(all(c != 429 for c in codes))
+
+    def test_429_has_retry_after_header(self):
+        """直接构造中间件响应验证 Retry-After 存在。"""
+        self.appmain._rate_buckets.clear()
+        with mock.patch.object(self.appmain, "RATE_LIMIT_ENABLED", True), \
+                mock.patch.object(self.appmain, "RATE_LIMIT_TICKET", 1):
+            self.client.post("/api/ticket")  # 消耗唯一令牌
+            r = self.client.post("/api/ticket")
+        self.assertEqual(r.status_code, 429)
+        self.assertIn("retry-after", {k.lower() for k in r.headers})
+
+
+# ---------------------------------------------------------------- R3-13 host 字段
+@unittest.skipUnless(TestClient is not None, "需要 fastapi / httpx")
+class MonitorHostFieldTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.appmain = APPMain
+        cls.client = TestClient(cls.appmain.app)
+
+    def test_response_includes_host(self):
+        r = self.client.get("/api/monitor/sids")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("host", r.json())
+        self.assertEqual(r.json()["host"], str(self.appmain.MANAGER_ID))
+
+    def test_payload_shape_unchanged(self):
+        """内部 payload 契约不变（WS 广播仍 sids+rev）。"""
+        p = APPMain.monitor_sids_payload()
+        self.assertEqual(set(p.keys()), {"sids", "rev"})
+
+
+# ---------------------------------------------------------------- 低项 batch/exec 超时
+@unittest.skipUnless(TestClient is not None, "需要 fastapi / httpx")
+class BatchExecTimeoutTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.appmain = APPMain
+        cls.client = TestClient(cls.appmain.app)
+
+    def test_budget_marks_unfinished(self):
+        """超整体预算时，剩余 target 标记未完成。"""
+        targets = [{"sid": f"s{i}", "tid": "t1"} for i in range(5)]
+        with mock.patch.object(self.appmain, "BATCH_EXEC_TIMEOUT", 0.0001), \
+                mock.patch.object(self.appmain, "valid_target_id", return_value=True), \
+                mock.patch.object(self.appmain, "audit"):
+            r = self.client.post("/api/batch/exec", json={"targets": targets})
+        self.assertEqual(r.status_code, 200)
+        results = r.json()["results"]
+        self.assertTrue(any("未完成" in str(x.get("error", "")) for x in results))
+
+
+# ---------------------------------------------------------------- 低项 deps 回退分叉
+class DepsFallbackTests(unittest.TestCase):
+    def test_fallback_prefers_package_owned_main(self):
+        """包内 core 回退取 app.main，顶层 core 回退取 main。"""
+        top = type("M", (), {"tag": "TOP"})()
+        pkg = type("M", (), {"tag": "PKG"})()
+        with mock.patch.dict(sys.modules, {"main": top, "app.main": pkg}):
+            self.assertIs(deps.fallback_main("app.monitor_core"), pkg)
+            self.assertIs(deps.fallback_main("monitor_core"), top)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

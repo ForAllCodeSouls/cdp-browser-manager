@@ -111,9 +111,9 @@ class AuditMiddlewareTests(unittest.TestCase):
         self.assertIn("http.post", self._actions())
 
     def test_08_middleware_registered_on_both_mains(self):
-        """双模块实例各自 app 都注册了鉴权 + 审计两个中间件。"""
+        """每个 app 都注册鉴权 + 审计 + 限流三个中间件（R3-10 新增限流）。"""
         n = len(self.appmain.app.user_middleware)
-        self.assertEqual(n, 2, f"应注册 api_key_guard + audit_write_middleware 两个中间件，实际 {n}")
+        self.assertEqual(n, 3, f"应注册 api_key_guard + audit_write + rate_limit 三个中间件，实际 {n}")
 
 
 if __name__ == "__main__":

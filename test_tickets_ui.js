@@ -154,7 +154,7 @@ async function main() {
     const dtHtml = fs.readFileSync(path.join(__dirname, "app", "templates", "devtools.html"), "utf8");
     ok(dtHtml.includes('QS.get("ticket")'), "devtools 页读取 URL ticket");
     ok(dtHtml.includes('fetch("/api/ticket"'), "devtools 页可 POST /api/ticket 换票");
-    ok(dtHtml.includes('const useTicket = ticketValid()'), "devtools keyQuery 优先票据");
+    ok(dtHtml.includes('return CDMP_SHARED.keyQuery(url, apiKey, uiTicket)'), "devtools keyQuery 优先级由共享层统一判定");
     ok(dtHtml.includes('if (e.origin !== location.origin) return;'), "devtools postMessage 校验 origin (S6)");
     ok(dtHtml.includes('await ensureTicket()'), "devtools iframe 重载前先确认票据有效");
     ok(!/&key=" \+ encodeURIComponent\(apiKey\)/.test(dtHtml), "devtools iframe/src 不再拼长期 key");
@@ -236,6 +236,73 @@ async function main() {
     ok(castHtml.includes("uiTicketPending"), "cast 页换票有 in-flight 守卫");
     ok(/beforeunload[\s\S]{0,200}uiTicketTimer\)\s*clearTimeout/.test(castHtml), "cast 页 beforeunload 清理续期定时器");
     ok(castHtml.includes("console.warn"), "cast 页换票失败有显式降级提示（不静默）");
+  }
+
+  // 12. R3-04：没有长期 key 时，有效票据仍要进 URL；无凭据时保持原样
+  {
+    const w = makeDom(); setup(w);
+    w.eval('apiKey = ""; uiTicket = { v: "tk-only", exp: Date.now() + 30000, ttl: 60 };');
+    eq(w.eval('keyQuery("/ws/x")'), "/ws/x?ticket=tk-only", "无 key 但有票据时拼 ticket=");
+    w.eval('uiTicket.exp = Date.now() - 1;');
+    eq(w.eval('keyQuery("/ws/x")'), "/ws/x", "票据与 key 都没有时不拼凭据");
+    w.close();
+  }
+
+  // 13. R3-05：401 换票成功后重试原请求，且不误弹密钥框
+  {
+    const w = makeDom(); setup(w);
+    w.eval('apiKey = "long-term-key"; authRequired = true; uiTicket = { v: "", exp: 0, ttl: 60 };');
+    const calls = [];
+    // 用唯一 probe 参数区分本次请求与后台轮询；面板凭据走 X-API-Key 头，URL 本身不变。
+    let armed = true;
+    w.fetch = async function (url) {
+      const u = String(url); calls.push(u);
+      if (u.indexOf("/api/ticket") !== -1) {
+        return { status: 200, ok: true, json: async () => ({ ticket: "tk-fresh", ttl: 60 }) };
+      }
+      if (armed && u.indexOf("probe=1") !== -1) {
+        armed = false;
+        return { status: 401, ok: false, statusText: "Unauthorized", json: async () => ({ detail: "expired" }) };
+      }
+      return { status: 200, ok: true, json: async () => ({ ok: true }) };
+    };
+    const result = await w.eval('api("/api/list?probe=1")');
+    const relevant = calls.filter(u => u.indexOf("probe=1") !== -1);
+    eq(result.ok, true, "换票成功后原请求重试并成功");
+    eq(relevant.length, 2, "probe 请求先 401 后重试，共两次");
+    ok(calls.findIndex(u => u.indexOf("/api/ticket") !== -1) >= 0, "中间调用了 /api/ticket 换票");
+    eq(relevant[1], "/api/list?probe=1", "重试用同一个 URL（面板凭据走 X-API-Key 头）");
+    ok(w.eval("ticketValid()"), "票据已更新为有效");
+    ok(!w.document.getElementById("keyMask").classList.contains("open"), "换票成功不弹密钥框");
+    w.close();
+  }
+
+  // 14. R3-05：换票失败仍明确提示刷新并弹密钥框
+  {
+    const w = makeDom(); setup(w);
+    w.eval('apiKey = "long-term-key"; authRequired = true; uiTicket = { v: "", exp: 0, ttl: 60 };');
+    w.fetch = async function (url) {
+      return String(url).indexOf("/api/ticket") !== -1
+        ? { status: 401, ok: false, statusText: "Unauthorized", json: async () => ({ detail: "bad key" }) }
+        : { status: 401, ok: false, statusText: "Unauthorized", json: async () => ({ detail: "expired" }) };
+    };
+    const out = await w.eval('api("/api/list").then(() => "OK", e => "ERR:" + e.message)');
+    ok(String(out).indexOf("ERR:") === 0, "换票失败原请求仍报错");
+    ok(w.document.getElementById("keyMask").classList.contains("open"), "换票失败弹密钥框");
+    ok(w.document.getElementById("keyHint").textContent.indexOf("凭证已过期，请刷新页面") !== -1,
+      "提示文案为「凭证已过期，请刷新页面」而非误报密钥无效");
+    w.close();
+  }
+
+  // 15. R3-06：observer 也要识别 raw 祖先，动态插入的用户数据不会被异步翻译
+  {
+    const w = makeDom();
+    w.applyLang("en");
+    w.document.getElementById("reuseName").innerHTML = '<option value="x">关闭</option>';
+    await new Promise(r => setTimeout(r, 30));
+    eq(w.document.querySelector("#reuseName option").textContent, "关闭",
+      "动态插入 raw 容器的用户数据不被 observer 翻译");
+    w.close();
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);

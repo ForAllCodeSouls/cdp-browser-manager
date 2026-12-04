@@ -34,7 +34,15 @@ class DepsProxy:
         return self._required
 
     def _provider(self):
-        for name in self._provider_names:
+        # 双 main 实例（main + app.main 同时导入）时，按本 core 的包归属选择
+        # 提供者：包内 core（app.xxx_core）取 app.main，顶层 core 取 main。
+        # 否则两者都在时固定顺序会让某一侧 patch 打偏（审计 R3 遗留项）。
+        names = self._provider_names
+        if self._module_name.startswith("app."):
+            names = tuple(sorted(names, key=lambda n: 0 if n == "app.main" else 1))
+        else:
+            names = tuple(sorted(names, key=lambda n: 0 if n == "main" else 1))
+        for name in names:
             module = sys.modules.get(name)
             if module is not None:
                 return module
@@ -93,8 +101,29 @@ def get_deps(module):
     return _BINDINGS.get(module)
 
 
+def fallback_main(module_name: str = ""):
+    """未绑定时的回退 main：按 core 的包归属消除双实例分叉（R3 遗留项）。
+
+    包内 core（名字以 app. 开头）回退 app.main，顶层 core 回退 main；
+    目标不存在时退化到另一个，保证单实例场景仍可用。两实例都在时按归属
+    选取，避免固定顺序导致某一侧 patch 打偏。
+    """
+    if module_name.startswith("app."):
+        first, second = "app.main", "main"
+    else:
+        first, second = "main", "app.main"
+    module = sys.modules.get(first) or sys.modules.get(second)
+    if module is None:
+        raise KeyError(first)
+    return module
+
+
 def clear_deps(module=None):
-    """仅供边界测试使用：清理绑定，避免测试间互相污染。"""
+    """仅供边界测试使用：清理绑定，避免测试间互相污染。
+
+    清绑定后 core 会走 _m() 回退分支；此时若 main 与 app.main 双实例共存，
+    由 fallback_main() 按包归属选取，不再固定偏向 app.main。
+    """
     if module is None:
         _BINDINGS.clear()
     else:

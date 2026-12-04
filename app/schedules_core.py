@@ -17,9 +17,9 @@ from fastapi import Request
 
 
 if __package__:
-    from .deps import get_deps
+    from .deps import get_deps, fallback_main
 else:
-    from deps import get_deps
+    from deps import get_deps, fallback_main
 
 # M-46：显式依赖边界（详见 deps.py）。
 REQUIRED_DEPS = (
@@ -32,7 +32,7 @@ def _m():
     deps = get_deps(sys.modules[__name__])
     if deps is not None:
         return deps
-    return sys.modules.get("app.main") or sys.modules["main"]
+    return fallback_main(__name__)
 
 
 # 定时任务 stop 动作自调用 manager 的地址。默认沿用历史行为（容器内 127.0.0.1:8000），
@@ -44,6 +44,16 @@ SELF_BASE_URL = os.environ.get("SCHEDULE_SELF_BASE_URL", "http://127.0.0.1:8000"
 SCHEDULE_JOBS = {}
 # M-46：锁与调度线程用本模块已导入的 threading/time，import 期不再访问 main。
 SCHEDULE_LOCK = threading.Lock()
+
+# R3-09：到期任务并发上限，同一 job 未跑完时跳过本轮（防重叠）。
+SCHEDULE_MAX_WORKERS = max(1, int(os.environ.get("SCHEDULE_MAX_WORKERS", "8")))
+# 单条 CDP 命令超时；eval 任务的 targets 串行下发，防止单条卡死拖垮整个 job。
+SCHEDULE_CMD_TIMEOUT = max(1.0, float(os.environ.get("SCHEDULE_CMD_TIMEOUT", "30")))
+# 用 threading.Thread + 自管理计数实现有界并发：保留「测试 patch threading.Thread
+# 即可同步执行」的既有语义（test_backend_p0_fixes），同时限制并发峰值。
+_ACTIVE = {"count": 0, "peak": 0}
+_running_ids = set()          # 正在执行的 job id（防同一 job 重叠）
+_running_lock = threading.Lock()
 
 
 def schedule_run(job: dict) -> None:
@@ -58,7 +68,13 @@ def schedule_run(job: dict) -> None:
             urllib.request.urlopen(req, timeout=10).read()
         elif action == "eval":
             targets = job.get("targets") or []
+            # R3-09：整个 eval 有 wall-clock 预算；cdp_command 自身连接/响应各有
+            # 6s 超时，这里再加 job 级 deadline，防止 50 个 target 串行累计过长。
+            deadline = time.time() + SCHEDULE_CMD_TIMEOUT
             for t in targets[:50]:
+                if time.time() >= deadline:
+                    _m().log.warning("定时任务 eval 超时，提前结束: %s", job.get("name", ""))
+                    break
                 # 存量数据里可能混有非 dict 元素，跳过而非让整个 tick 抛错。
                 if not isinstance(t, dict):
                     continue
@@ -69,24 +85,47 @@ def schedule_run(job: dict) -> None:
         _m().log.warning("定时任务 %s 执行失败: %s", job.get("name"), e)
 
 
+def _schedule_run_tracked(job: dict) -> None:
+    """带 running_ids 与并发计数记账的执行包装：跑完（含异常）必定释放占位。"""
+    jid = job.get("id")
+    try:
+        schedule_run(job)
+    finally:
+        with _running_lock:
+            _running_ids.discard(jid)
+            _ACTIVE["count"] = max(0, _ACTIVE["count"] - 1)
+
+
 def schedule_tick() -> None:
     now = time.time()
     with SCHEDULE_LOCK:
         jobs = _m().store_load("schedules", [])
     due = [j for j in jobs if j.get("enabled") and j.get("next_run", 0) <= now]
+    submitted = []
     for job in due:
-        # 每个到期任务单独起线程执行（不串行阻塞 loop）；先占位回写再启动，
-        # 即使本轮 store_save 失败也只多跑一次，不会因执行慢而重复调度。
-        threading.Thread(target=schedule_run, args=(job,), daemon=True).start()
-    if due:
-        # 本轮所有到期任务的 next_run 合并为一次 load+save（R2-01）：消除
+        jid = job.get("id")
+        # R3-09：同一 job 仍在跑则跳过本轮（防重叠）；并发达标时本轮不提交，
+        # 下一轮 tick 重试（其 next_run 未回写，仍为 due）。并发峰值受
+        # SCHEDULE_MAX_WORKERS 限制。用 threading.Thread 保留测试同步语义。
+        with _running_lock:
+            if jid in _running_ids or _ACTIVE["count"] >= SCHEDULE_MAX_WORKERS:
+                continue
+            _running_ids.add(jid)
+            _ACTIVE["count"] += 1
+            _ACTIVE["peak"] = max(_ACTIVE["peak"], _ACTIVE["count"])
+        threading.Thread(target=_schedule_run_tracked, args=(job,),
+                         daemon=True, name=f"sched-job-{jid}").start()
+        submitted.append(job)
+    if submitted:
+        # 本轮所有已提交任务的 next_run 合并为一次 load+save（R2-01）：消除
         # N 个任务 × 全文件读写的 O(N) 放大，也把「用户编辑被 tick 旧快照
-        # 覆盖」的丢失更新窗口缩到单次原子写。
+        # 覆盖」的丢失更新窗口缩到单次原子写。被跳过的（running）不回写，
+        # 下一轮 tick 仍会被判定为 due 并重新尝试。
         with SCHEDULE_LOCK:
             current = _m().store_load("schedules", [])
-            due_ids = {j.get("id") for j in due}
+            sub_ids = {j.get("id") for j in submitted}
             for j in current:
-                if j.get("id") in due_ids:
+                if j.get("id") in sub_ids:
                     interval = max(60, int(j.get("interval_sec") or 3600))
                     j["next_run"] = now + interval
                     j["last_run"] = now

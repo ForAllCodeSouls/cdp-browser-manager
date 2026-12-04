@@ -272,8 +272,14 @@ def _remote_addr_class(ip_str: str) -> str:
     return "ok"
 
 
-def _remote_url_allowed(url: str) -> bool:
-    """校验一个远端目标 URL 是否允许访问（M-10）。只在 add/parse/重定向时调用。"""
+def _remote_url_allowed(url: str, *, dns_fail_open: bool = True) -> bool:
+    """校验一个远端目标 URL 是否允许访问（M-10/R3-07）。
+
+    add/parse 配置路径用默认 dns_fail_open=True：DNS 暂时解析不了时放行，
+    保证「配置主机无 DNS 硬依赖」的可用性（真正请求会在 _remote_open 里
+    再次、且以 fail-closed 方式校验）。请求路径（_remote_open）必须传
+    dns_fail_open=False：解析失败即拒绝，堵住「解析失败回退放行」绕过。
+    """
     try:
         p = urlsplit(url)
     except Exception:
@@ -293,9 +299,8 @@ def _remote_url_allowed(url: str) -> bool:
         try:
             infos = socket.getaddrinfo(host, None)
         except Exception:
-            # 解析不了：主机名层面的 .internal 已拒，其余放行（真实请求会再失败，
-            # 不在此处做网络判定，保证 add/parse 无 DNS 硬依赖）
-            return True
+            # R3-07：配置路径保留可用性（放行），请求路径 fail-closed（拒绝）。
+            return dns_fail_open
     for info in infos:
         cls = _remote_addr_class(info[4][0])
         if cls == "bad":
@@ -428,25 +433,42 @@ def _manager_port() -> int:
 
 
 def _acquire_port_lock(port=None, lock_dir=None):
-    """抢独占文件锁；成功返回 fd（调用方持有到进程退出），重复占用抛 RuntimeError。"""
+    """抢独占文件锁；成功返回 fd（调用方持有到进程退出），重复占用抛 RuntimeError。
+
+    低项加固：os.open 与加锁都纳入异常捕获——Windows 并发启动时 os.open 或
+    msvcrt.locking 都可能抛 PermissionError，统一转成友好的 PORT_LOCK_MESSAGE，
+    不再裸抛；msvcrt 分支对锁冲突重试一次再判定占用。
+    """
     port = _manager_port() if port is None else int(port)
     parent = Path(lock_dir) if lock_dir is not None else DATA_DIR
-    parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(parent / f"port_{port}.lock", os.O_CREAT | os.O_RDWR, 0o644)
+    fd = None
     try:
+        parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(parent / f"port_{port}.lock", os.O_CREAT | os.O_RDWR, 0o644)
         if fcntl is not None:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         elif msvcrt is not None:  # pragma: no cover - Windows 本地开发
             os.lseek(fd, 0, os.SEEK_SET)
             os.write(fd, b"0")
             os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except PermissionError:
+                # 抢占竞态：稍等重试一次；仍冲突则按占用处理。
+                import time as _t
+                _t.sleep(0.05)
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         else:  # pragma: no cover - 无锁原语的平台，放行
             return fd
     except OSError as e:
-        os.close(fd)
-        if (getattr(e, "winerror", None) == 33
-                or getattr(e, "errno", None) in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)):
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if isinstance(e, PermissionError) or (getattr(e, "winerror", None) == 33) \
+                or (getattr(e, "errno", None) in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)):
             raise RuntimeError(PORT_LOCK_MESSAGE) from e
         # 文件系统不支持/目录不可写：告警放行，可用性优先于预占检查
         log.warning("端口锁不可用（%s），跳过预占检查", e)
@@ -848,6 +870,39 @@ async def api_ticket_create(request: Request):
 #   票据是每页面打开都要换的一次性凭据、审计自身是读写通道，记进审计只有刷屏价值。
 AUDIT_SKIP_PATHS = ("/api/audit", "/api/monitor/sids", "/api/prefs", "/api/ticket")
 
+# R3-08：401/403 洪水不再逐条触发审计整文件读写。按 (status, path 前缀) 聚合，
+# 每累计 AUTH_FAIL_FLUSH_EVERY 次才落一条 http.auth_denied 汇总记录；DEBUG 级别
+# 每条留 trace。key 取 path 的前两段（有界），避免攻击者伪造任意 path 撑爆计数器。
+AUTH_FAIL_FLUSH_EVERY = max(1, int(os.environ.get("AUTH_FAIL_FLUSH_EVERY", "50")))
+_auth_fail_counts: dict = {}
+_auth_fail_lock = threading.Lock()
+
+
+def _auth_fail_bucket(status_code: int, path: str) -> tuple:
+    seg = [s for s in path.split("/") if s]
+    return (status_code, "/".join(seg[:2])[:80])
+
+
+def _record_auth_failure(status_code: int, path: str) -> bool:
+    """累计一条未授权写尝试；返回是否应落一条聚合审计（达到 flush 阈值）。
+
+    返回值供中间件决定是否调用 audit_async——绝大多数 401 只累加内存计数，
+    不产生磁盘 IO。保留「未授权尝试可观测」：DEBUG 全量、INFO 每阈值一条。
+    """
+    key = _auth_fail_bucket(status_code, path)
+    log.debug("未授权写尝试 %s %s", status_code, path)
+    with _auth_fail_lock:
+        n = _auth_fail_counts.get(key, 0) + 1
+        _auth_fail_counts[key] = n
+        # 限制 key 数量，防止 path 前缀枚举导致计数字典无界增长。
+        if len(_auth_fail_counts) > 256:
+            for k in list(_auth_fail_counts)[:128]:
+                _auth_fail_counts.pop(k, None)
+    should_flush = (n % AUTH_FAIL_FLUSH_EVERY == 0)
+    if should_flush:
+        log.info("未授权写尝试累计 %d 次: %s %s", n, key[0], key[1])
+    return should_flush
+
 
 class AuditWriteMiddleware:
     """纯 ASGI 中间件（不用 @app.middleware 的 BaseHTTPMiddleware 包装）。
@@ -883,15 +938,103 @@ class AuditWriteMiddleware:
             # IO 走 audit_async（线程池），2000 行 JSON 的读写不卡事件循环。
             try:
                 if not AUDIT_DONE.get():
-                    await audit_async(
-                        f"http.{scope['method'].lower()}", host=host,
-                        detail=f"{scope['method']} {path} -> {status['code'] or 'ERR'}",
-                    )
+                    code = status["code"]
+                    if code in (401, 403):
+                        # R3-08：未授权尝试聚合，不逐条做整文件 load+save。
+                        if _record_auth_failure(code, path):
+                            await audit_async(
+                                "http.auth_denied", host=host,
+                                detail=f"未授权写尝试累计（{code} {path.split('/')[1:3]}）",
+                            )
+                    else:
+                        await audit_async(
+                            f"http.{scope['method'].lower()}", host=host,
+                            detail=f"{scope['method']} {path} -> {code or 'ERR'}",
+                        )
             except Exception as e:
                 log.warning("审计中间件写入失败: %s", e)
 
 
 app.add_middleware(AuditWriteMiddleware)
+
+
+# ---------- 全局请求限流（R3-10）----------
+# 纯 ASGI 令牌桶，按 (client host + 端点类) 分桶，优先收紧票据与批量执行。
+# 默认开启但阈值宽松（远高于既有测试频率）；RATE_LIMIT_ENABLED=0 可整体关闭。
+# 不引入外部依赖、不建任何后台线程——令牌按调用时刻惰性补充。
+RATE_LIMIT_ENABLED = os.environ.get("RATE_LIMIT_ENABLED", "1") != "0"
+RATE_LIMIT_DEFAULT = max(1, int(os.environ.get("RATE_LIMIT_DEFAULT", "600")))   # 通用：次/分钟
+RATE_LIMIT_TICKET = max(1, int(os.environ.get("RATE_LIMIT_TICKET", "300")))     # 换票（防暴力）
+RATE_LIMIT_BATCH = max(1, int(os.environ.get("RATE_LIMIT_BATCH", "300")))       # 批量执行（防长耗时占用）
+_rate_buckets: dict = {}       # key -> (tokens, last_ts)
+_rate_lock = threading.Lock()
+
+
+def _rate_category(path: str, method: str) -> str:
+    if path == "/api/ticket":
+        return "ticket"
+    if path == "/api/batch/exec":
+        return "batch"
+    if method in ("POST", "PUT", "DELETE"):
+        return "write"
+    return "default"
+
+
+def _rate_capacity(category: str) -> int:
+    if category == "ticket":
+        return RATE_LIMIT_TICKET
+    if category == "batch":
+        return RATE_LIMIT_BATCH
+    return RATE_LIMIT_DEFAULT
+
+
+def _rate_check(key: tuple, category: str) -> float:
+    """消耗一个令牌，返回不足时需等待的秒数（0 表示放行）。线程安全。"""
+    capacity = _rate_capacity(category)
+    refill = capacity / 60.0  # 每秒补充
+    now = time.monotonic()
+    with _rate_lock:
+        tokens, last = _rate_buckets.get(key, (float(capacity), now))
+        tokens = min(float(capacity), tokens + (now - last) * refill)
+        if tokens >= 1.0:
+            _rate_buckets[key] = (tokens - 1.0, now)
+            return 0.0
+        _rate_buckets[key] = (tokens, now)
+        # 限制桶数量，防 host 伪造撑爆内存。
+        if len(_rate_buckets) > 1024:
+            for k in list(_rate_buckets)[:512]:
+                _rate_buckets.pop(k, None)
+        return (1.0 - tokens) / refill
+
+
+class RateLimitMiddleware:
+    """全局请求限流（纯 ASGI）：超限返回 429 + Retry-After。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        path = scope.get("path", "")
+        # 静态资源与根目录不参与限流（前端加载高峰不应被误伤）。
+        if path == "/" or path.startswith("/static/"):
+            return await self.app(scope, receive, send)
+        client = scope.get("client")
+        host = client[0] if client else "unknown"
+        category = _rate_category(path, scope.get("method", "GET"))
+        wait = _rate_check((host, category), category) if RATE_LIMIT_ENABLED else 0.0
+        if wait > 0:
+            resp = JSONResponse(
+                status_code=429,
+                content={"detail": "请求过于频繁，请稍后重试"},
+                headers={"Retry-After": str(max(1, int(wait + 0.999)))},
+            )
+            return await resp(scope, receive, send)
+        return await self.app(scope, receive, send)
+
+
+app.add_middleware(RateLimitMiddleware)
 
 
 # 用绝对路径定位模板，避免从别的目录启动 uvicorn 时找不到 templates。
@@ -1382,6 +1525,12 @@ PORT_VNC_END = 6000
 PORT_NOVNC_START = 7901
 PORT_NOVNC_END = 7999
 
+# R3-01：浏览器直连端口（CDP 9222 / VNC 5900 / noVNC 6080）默认只绑宿主回环，
+# 避免 Docker SDK 默认 0.0.0.0 把无鉴权的浏览器调试端口暴露到局域网。
+# manager 容器内经容器网络（container_ip:9222）访问浏览器，不走 published 映射，
+# 因此该绑定不影响 CDP 代理链路；显式设 BROWSER_PORTS_BIND=0.0.0.0 才恢复对外发布。
+BROWSER_PORTS_BIND = os.environ.get("BROWSER_PORTS_BIND", "127.0.0.1").strip() or "127.0.0.1"
+
 # 若通过反向代理访问，可设置 PUBLIC_HOST，例如 https://cdp.example.com
 PUBLIC_HOST = os.environ.get("PUBLIC_HOST", "").strip().rstrip("/")
 
@@ -1804,6 +1953,30 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 urllib.request.install_opener(urllib.request.build_opener(_NoRedirect()))
 
 
+def _response_peer_ip(resp) -> str:
+    """取 urllib 响应的 TCP 对端 IP（R3-07 peername 校验）。
+
+    用于抵御 DNS rebinding / TOCTOU：校验时的 DNS 与真实连接可能不是同一次
+    解析，连接建立后拿 socket 对端 IP 再分类一次才算数。测试桩（MagicMock）
+    取不到合法 IP 时返回空串，跳过该项校验，保持 urlopen 单一打桩入口。
+    """
+    import ipaddress as _ip
+    try:
+        fp = getattr(resp, "fp", None)
+        raw = getattr(fp, "raw", None)
+        sock = getattr(raw, "_sock", None) or raw or getattr(resp, "_sock", None)
+        peer = sock.getpeername()
+        if not isinstance(peer, (tuple, list)) or not peer:
+            return ""
+        ip = peer[0]
+        if not isinstance(ip, str):
+            return ""
+        _ip.ip_address(ip)  # 非法/桩对象直接弃用
+        return ip
+    except Exception:
+        return ""
+
+
 def _remote_open(url: str, headers=None, data=None, method: str = "GET",
                  timeout: float = 30.0, max_hops: int = 3):
     """带 SSRF 重定向防护的远端请求（M-10），返回 (status, bytes, content_type)。
@@ -1817,6 +1990,11 @@ def _remote_open(url: str, headers=None, data=None, method: str = "GET",
 
     cur, body, m = url, data, method
     for _hop in range(max_hops + 1):
+        # R3-07①：初始 URL（及每跳）在 urlopen 前一律先过 SSRF 校验，且以
+        # fail-closed 方式（解析失败即拒），堵住旧实现「初始 URL 不校验 +
+        # 解析失败回退放行」。配置路径 add/parse 仍走默认 dns_fail_open=True。
+        if not _remote_url_allowed(cur, dns_fail_open=False):
+            raise RuntimeError("SSRF 防护拒绝目标: " + str(cur)[:200])
         req = urllib.request.Request(cur, data=body, headers=headers or {}, method=m)
         try:
             resp = urllib.request.urlopen(req, timeout=timeout)
@@ -1825,12 +2003,25 @@ def _remote_open(url: str, headers=None, data=None, method: str = "GET",
             if not loc:
                 raise
             target = urljoin(cur, loc)
-            if not _remote_url_allowed(target):
+            if not _remote_url_allowed(target, dns_fail_open=False):
                 raise RuntimeError("重定向目标被 SSRF 防护拒绝: " + target[:200])
             cur = target
             if e.code == 303 or (e.code in (301, 302) and m.upper() == "POST"):
                 m, body = "GET", None
             continue
+        # R3-07②：连接建立后取真实对端 IP 再分类，防 DNS rebinding / TOCTOU
+        # （校验时解析与实际连接不是同一次 DNS）。命中环回/链路本地/bad 即拒绝。
+        peer_ip = _response_peer_ip(resp)
+        if peer_ip:
+            cls = _remote_addr_class(peer_ip)
+            if (cls == "bad" or cls == "linklocal"
+                    or (cls == "loopback" and not _REMOTE_HOSTS_ALLOW_LOOPBACK)
+                    or (cls == "private" and _REMOTE_HOSTS_DENY_PRIVATE)):
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                raise RuntimeError("SSRF 防护拒绝连接对端 IP: " + peer_ip)
         with resp:
             return resp.status, _read_bounded(resp), resp.headers.get("Content-Type", "")
     raise RuntimeError("远端重定向次数超限（> " + str(max_hops) + "）")
@@ -2015,10 +2206,10 @@ def start_browser_instance(
         else:
             environment["PROFILE_DIR"] = "/tmp/cdp-profile"
 
-        published = {"9222/tcp": debug_port}
+        published = {"9222/tcp": (BROWSER_PORTS_BIND, debug_port)}
         if browser_mode == "full":
-            published["5900/tcp"] = vnc_port
-            published["6080/tcp"] = novnc_port
+            published["5900/tcp"] = (BROWSER_PORTS_BIND, vnc_port)
+            published["6080/tcp"] = (BROWSER_PORTS_BIND, novnc_port)
 
         run_kwargs = {
             "detach": True,
@@ -4716,6 +4907,11 @@ async def ws_inspect(websocket: WebSocket, sid: str, tid: str):
 
 
 # ---- 批量执行 CDP 命令：对多个实例/标签下发同一 Runtime.evaluate ----
+# 低项：整体 wall-clock 预算（默认 60s），防止 100 targets × 单步 6s 长时间占用
+# 请求与工作线程；客户端断开时立即停止，剩余 target 标记未完成。
+BATCH_EXEC_TIMEOUT = max(1.0, float(os.environ.get("BATCH_EXEC_TIMEOUT", "60")))
+
+
 @app.post("/api/batch/exec")
 async def api_batch_exec(request: Request):
     body = await parse_json_body(request)
@@ -4725,7 +4921,23 @@ async def api_batch_exec(request: Request):
     if method != "Runtime.evaluate":
         raise HTTPException(status_code=400, detail="批量执行仅支持 Runtime.evaluate")
     results = []
-    for t in targets[:100]:
+    deadline = time.monotonic() + BATCH_EXEC_TIMEOUT
+    selected = list(targets[:100])
+    for idx, t in enumerate(selected):
+        # 客户端断开或超整体预算：剩余 target 标记未完成，提前返回。
+        try:
+            if await request.is_disconnected():
+                for rest in selected[idx:]:
+                    results.append({"sid": str(rest.get("sid") or ""), "ok": False,
+                                    "error": "客户端已断开"})
+                break
+        except Exception:
+            pass  # 某些测试桩无 is_disconnected，忽略即可
+        if time.monotonic() >= deadline:
+            for rest in selected[idx:]:
+                results.append({"sid": str(rest.get("sid") or ""), "ok": False,
+                                "error": "超出整体执行时限，未完成"})
+            break
         sid = str(t.get("sid") or "")
         tid = str(t.get("target_id") or t.get("tid") or "")
         if not sid or not valid_target_id(tid):

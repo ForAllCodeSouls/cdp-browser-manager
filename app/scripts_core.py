@@ -23,9 +23,9 @@ except ImportError:
 
 
 if __package__:
-    from .deps import get_deps
+    from .deps import get_deps, fallback_main
 else:
-    from deps import get_deps
+    from deps import get_deps, fallback_main
 
 # M-46：显式依赖边界（详见 deps.py）。
 REQUIRED_DEPS = (
@@ -40,7 +40,7 @@ def _m():
     deps = get_deps(sys.modules[__name__])
     if deps is not None:
         return deps
-    return sys.modules.get("app.main") or sys.modules["main"]
+    return fallback_main(__name__)
 
 
 # CDP 脚本注入：页面 JS 可见层的指纹伪装 / 反调试 / 环境模拟 / 实用片段。

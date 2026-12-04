@@ -231,6 +231,33 @@ function makeDom() {
     w.close();
   }
 
+  // 7c. R3-12：录制坐标按当前画面尺寸换算；老录制无元数据时沿用原像素
+  {
+    const w = makeDom();
+    w.document.getElementById("frameHost").getBoundingClientRect = () =>
+      ({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300 });
+    w.eval(`
+      window.__cmdCalls = [];
+      api = async (url, opts) => {
+        if (url === "/api/recordings") return { recordings: [{ id: "rec-scale", events: [
+          { t: "click", x: 200, y: 150, nx: 0.25, ny: 0.5, vw: 800, vh: 600 },
+          { t: "click", x: 7, y: 9 }
+        ] }] };
+        if (url.endsWith("/cmd")) { window.__cmdCalls.push(JSON.parse((opts || {}).body || "{}")); return { ok: true }; }
+        if (url.includes("/activate")) return { ok: true };
+        return {};
+      };
+    `);
+    await w.replayRecording("rec-scale");
+    await new Promise(r => setTimeout(r, 400));
+    const exprs = w.eval("window.__cmdCalls.filter(c => c.method === 'Runtime.evaluate').map(c => c.params.expression)");
+    ok(exprs[0].indexOf("elementFromPoint(100,150)") !== -1,
+      "800×600 录制的相对点回放为 400×300 下的 (100,150)");
+    ok(exprs[1].indexOf("elementFromPoint(7,9)") !== -1,
+      "老录制无 nx/ny 时沿用原像素坐标");
+    w.close();
+  }
+
   console.log(`\n结果: ${passed} 通过, ${failed} 失败`);
   if (failed) process.exit(1);
 })().catch(e => { console.error(e); process.exit(1); });

@@ -12,7 +12,8 @@ WORKDIR /app
 
 COPY requirements.lock .
 # M-26：按 lock 精确安装，构建可复现；requirements.txt 仅作宽松上界，不进镜像。
-RUN pip3 install --no-cache-dir -r requirements.lock
+# R3-06：lock 逐包带 sha256，--require-hashes 同时校验版本与文件完整性（防替换/投毒）。
+RUN pip3 install --no-cache-dir --require-hashes -r requirements.lock
 
 COPY app/ /app/
 

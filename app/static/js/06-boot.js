@@ -403,7 +403,15 @@
         }
         function recOnClick(e) {
             const host = $("frameHost").getBoundingClientRect();
-            recEvents.push({ t: "click", x: e.clientX - host.left, y: e.clientY - host.top });
+            // R3-12：像素坐标会随回放时的窗口/画面尺寸变化而失准，额外记归一化比例
+            // 与录制时视口尺寸；老录制没有这些字段，回放时仍按原像素坐标处理。
+            recEvents.push({
+                t: "click",
+                x: e.clientX - host.left, y: e.clientY - host.top,
+                nx: host.width ? (e.clientX - host.left) / host.width : 0,
+                ny: host.height ? (e.clientY - host.top) / host.height : 0,
+                vw: window.innerWidth, vh: window.innerHeight,
+            });
             $("recCount").textContent = recEvents.length + " 个事件";
         }
         function recOnKey(e) {
@@ -493,6 +501,13 @@
                 (r.events || []).forEach(ev => {
                     chain = chain.then(() => {
                         if (ev.t === "click") {
+                            // R3-12：按当前画面容器尺寸把归一化比例换回像素；
+                            // 老数据没有 nx/ny，或容器尺寸读不到时退回原始像素坐标。
+                            const box = $("frameHost").getBoundingClientRect();
+                            const px = (typeof ev.nx === "number" && box.width)
+                                ? Math.round(ev.nx * box.width) : Math.round(ev.x);
+                            const py = (typeof ev.ny === "number" && box.height)
+                                ? Math.round(ev.ny * box.height) : Math.round(ev.y);
                             return api("/api/instance/" + encodeURIComponent(selectedSid) + "/targets/" +
                                 encodeURIComponent(tid) + "/activate", { method: "POST" }).then(() => {
                                 // 用 Runtime.evaluate 在坐标处派发点击（浏览器内 DOM 坐标近似）
@@ -500,8 +515,8 @@
                                     method: "POST", headers: { "Content-Type": "application/json" },
                                     body: JSON.stringify({ target_id: tid, method: "Runtime.evaluate",
                                         params: { expression:
-                                            "document.elementFromPoint(" + Math.round(ev.x) + "," + Math.round(ev.y) +
-                                            ") && document.elementFromPoint(" + Math.round(ev.x) + "," + Math.round(ev.y) + ").click()" } })
+                                            "document.elementFromPoint(" + px + "," + py +
+                                            ") && document.elementFromPoint(" + px + "," + py + ").click()" } })
                                 });
                             });
                         }

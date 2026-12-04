@@ -79,6 +79,17 @@
         pointer-events: none;
     }
     .overlay.hide { display: none; }
+    /* 审计第七节：手机宽度下双栏并排会把两块 iframe 挤到不可用，改为上下排列。 */
+    @media (max-width: 640px) {
+        header { flex-wrap: wrap; min-height: 0; row-gap: 4px; }
+        header .title { font-size: 11px; }
+        header .tabrow { max-width: 100%; order: 10; flex-basis: 100%; }
+        header .spacer { display: none; }
+        #split { flex-direction: column; }
+        .pane.stage { flex: 0 0 var(--stage, 45%); }
+        .pane.dev { flex: 1 1 auto; }
+        #splitter { display: none; }
+    }
 </style>
 </head>
 <body>
@@ -181,9 +192,8 @@
     function esc(s) { return CDMP_SHARED.esc(s); }
     function authHeaders() { return CDMP_SHARED.authHeaders(apiKey); }
     function keyQuery(url) {
-        const useTicket = ticketValid();
-        if (!useTicket && !apiKey) return url;
-        // 有效票据优先拼 ticket=；换不到票据（含远端跨源）时回退 key=，行为与旧版一致。
+        // R3-04：优先级判定已收敛到共享层（有效票据 > key > 不带凭据），
+        // 页面不再保留「无 key 直接返回」的前置短路，否则会丢掉仅凭票据访问的场景。
         return CDMP_SHARED.keyQuery(url, apiKey, uiTicket);
     }
     function scopeUrl(url) {
@@ -211,13 +221,13 @@
         return CDMP_SHARED.requestJson(url, options, timeoutMs, {
             apiKey: apiKey, scopeUrl: scopeUrl, keyQuery: keyQuery,
             on401: async function () {
-                if (!apiKey || String(url).indexOf("/api/ticket") !== -1) return;
-                // R2-05：票据过期会 401；先换票，换不到就明确提示刷新。
+                if (!apiKey || String(url).indexOf("/api/ticket") !== -1) return false;
+                // R3-05：换票成功返回 true，共享层会用新票据重试一次原请求；
+                // 失败才进错误态并提示刷新。
                 await refreshTicket();
-                if (!ticketValid()) {
-                    notifyAuthExpired();
-                    throw new Error("凭证已过期，请刷新页面");
-                }
+                if (ticketValid()) return true;
+                notifyAuthExpired();
+                return false;
             }
         });
     }

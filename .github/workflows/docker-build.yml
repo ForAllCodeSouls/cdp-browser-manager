@@ -80,20 +80,29 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # 版本化 tag：从 Dockerfile.browser 读取 CHROME_VERSION，让 full/headless
-      # 镜像随内核版本打 tag（如 :158.0.8127.91），不再只有漂移的 :latest。
+      # 版本化 tag：full / headless 各自从自己的 Dockerfile 读取 CHROME_VERSION
+      # （R3-11：README 允许两内核版本不同，不能共用 full 的版本给 headless 打 tag）。
       # manager 镜像无独立版本号来源，保持 :latest（升级回滚靠 upgrade.sh 的 digest 快照）。
-      - name: 读取 Chrome 版本用于版本化 tag
+      - name: 读取两份 Chrome 版本用于版本化 tag
         id: chrome
         run: |
           set -euo pipefail
-          VER=$(grep -oP '^ARG CHROME_VERSION=\K[^ ]+' Dockerfile.browser)
-          if [ -z "$VER" ]; then
-            echo "FATAL: 无法从 Dockerfile.browser 读取 ARG CHROME_VERSION，拒绝构建以免打出错误 tag。" >&2
-            exit 1
-          fi
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
-          echo "Chrome 版本: $VER"
+          for pair in "full:Dockerfile.browser" "headless:Dockerfile.browser-headless"; do
+            key=${pair%%:*}
+            file=${pair#*:}
+            count=$(grep -c '^ARG CHROME_VERSION=' "$file" || true)
+            if [ "$count" -ne 1 ]; then
+              echo "FATAL: $file 中 ARG CHROME_VERSION= 出现 $count 次（期望恰好 1 次）。" >&2
+              exit 1
+            fi
+            ver=$(grep -oP '^ARG CHROME_VERSION=\K[^ ]+' "$file")
+            if [ -z "$ver" ]; then
+              echo "FATAL: 无法从 $file 读取 ARG CHROME_VERSION，拒绝构建以免打出错误 tag。" >&2
+              exit 1
+            fi
+            echo "${key}_version=$ver" >> "$GITHUB_OUTPUT"
+            echo "$file Chrome 版本: $ver"
+          done
 
       # Action pin：docker/build-push-action v6 @ 10e90e3645eae34f1e60eeb005ba3a3d33f178e8
       - name: Build & Push manager
@@ -118,7 +127,7 @@ jobs:
           push: true
           tags: |
             ghcr.io/forallcodesouls/cdp-browser-full:latest
-            ghcr.io/forallcodesouls/cdp-browser-full:${{ steps.chrome.outputs.version }}
+            ghcr.io/forallcodesouls/cdp-browser-full:${{ steps.chrome.outputs.full_version }}
           cache-from: type=gha,scope=browser-full
           cache-to: type=gha,mode=max,scope=browser-full
           # 关掉 provenance 证明：它每次构建都带时间戳，即使层完全相同也会让
@@ -136,7 +145,7 @@ jobs:
           push: true
           tags: |
             ghcr.io/forallcodesouls/cdp-browser-headless:latest
-            ghcr.io/forallcodesouls/cdp-browser-headless:${{ steps.chrome.outputs.version }}
+            ghcr.io/forallcodesouls/cdp-browser-headless:${{ steps.chrome.outputs.headless_version }}
           cache-from: type=gha,scope=browser-headless
           cache-to: type=gha,mode=max,scope=browser-headless
           provenance: false
@@ -300,9 +309,43 @@ jobs:
       - name: Install test dependencies
         # M-26/M-78：与 Dockerfile.manager 一致改用 requirements.lock 精确安装，
         # 保证 CI 与镜像内依赖完全一致；httpx 仅测试用，单独钉死。
+        # R3-06：requirements.lock 逐包带 --hash，pip 会隐式进入 --require-hashes
+        # 模式；若把无 hash 的 httpx 拼在同一条 pip install 里，干净 CI 环境会
+        # 直接报「Hashes are required ... missing from httpx==0.28.1」而失败。
+        # 故拆成两步：先按 lock 带 hash 安装，再单独装 httpx（不触发 hash 模式）。
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.lock httpx==0.28.1
+          python -m pip install --require-hashes -r requirements.lock
+          python -m pip install httpx==0.28.1
 
       - name: Run multihost / auth tests
         run: python test_multihost.py
+
+  # R3-02：前端 jsdom 自检纳入 CI（此前 10 套件 280 项零门禁）。
+  # 纯源码测试：不依赖镜像、不启动浏览器容器，任何 push 都跑。
+  frontend-tests:
+    name: 前端 jsdom 自检（10 套件）
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # Action pin：actions/checkout v4 @ 11d5960a326750d5838078e36cf38b85af677262
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      # Action pin：actions/setup-node v4 @ 49933ea5288caeca8642d1e84afbd3f7d6820020
+      # Node 22.22.2 是 jsdom 31 的最低要求（package-lock.json:161-163 engines）。
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.22.2'
+          cache: npm
+
+      - name: Install dependencies
+        # package-lock.json 带 integrity，npm ci 按锁精确安装并校验完整性。
+        run: npm ci
+
+      - name: Run jsdom self-tests (10 suites)
+        run: npm run test:ci
+        # 说明：test_e2e_browser.js / test_e2e_multihost.js 需 playwright-core +
+        # 桌面浏览器，不在本 job 范围（由独立 E2E 流程负责）。

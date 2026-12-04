@@ -176,7 +176,7 @@
                     <button id="btnMonitor" onclick="toggleMonitorView()" class="head-icon" title="监控主面板：同屏查看所有已勾选实例的实时画面"><svg class="ico"><use href="#i-grid"/></svg></button>
                 </span>
             </div>
-            <div class="host-filter" id="hostFilter"></div>
+            <div class="host-filter" id="hostFilter" data-i18n-raw></div>
             <div id="instanceList" data-i18n-raw></div>
             <div class="side-head second" id="profileHead" onclick="toggleProfiles()" title="点击折叠/展开持久用户目录"><span><span class="head-chev">▾</span>持久用户目录（保留登录态）</span><span class="side-stat" id="profileStat">0</span></div>
             <div id="profileList"></div>
@@ -300,7 +300,7 @@
             <h3 id="createTitle">新建浏览器实例</h3>
             <div class="row" id="hostRow" style="display:none">
                 <label for="createHost">目标主机</label>
-                <select id="createHost" onchange="refreshReuseOptions()"></select>
+                <select id="createHost" onchange="refreshReuseOptions()" data-i18n-raw></select>
                 <div class="hint">远端主机由本机面板代理创建，远端密钥不用填写。</div>
             </div>
             <div class="row">
@@ -330,7 +330,7 @@
             </div>
             <div class="row" id="reuseRow" style="display:none">
                 <label for="reuseName">选择已有目录</label>
-                <select id="reuseName"></select>
+                <select id="reuseName" data-i18n-raw></select>
                 <div class="hint" id="reuseHint">被运行中实例占用的目录不会出现在列表里。</div>
             </div>
             <div class="row">

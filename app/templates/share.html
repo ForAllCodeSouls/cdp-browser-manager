@@ -111,6 +111,7 @@
     </div>
     <div class="readonly-tip">只读画面 · 无任何操作入口</div>
 
+<script src="/static/js/00-shared.js"></script>
 <script>
     const token = new URLSearchParams(location.search).get("token") || "";
     const grid = document.getElementById("grid");
@@ -215,12 +216,10 @@
         list.forEach(connectCard);
     }
 
-    function esc(s) {
-        return String(s == null ? "" : s).replace(/[&<>"']/g, c =>
-            ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-    }
+    // R3-14：与其余页面共用同一套转义原语，避免两处实现日后分叉。
+    function esc(s) { return CDMP_SHARED.esc(s); }
     // 内联 onclick 参数：先 JSON 序列化再按 HTML 属性转义，引号/反斜杠不会破坏处理器。
-    function jsArg(s) { return esc(JSON.stringify(String(s == null ? "" : s))); }
+    function jsArg(s) { return CDMP_SHARED.jsArg(s); }
 
     function openLarge(sid) {
         const inst = shared[sid];

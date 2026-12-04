@@ -181,14 +181,14 @@
         return CDMP_SHARED.requestJson(url, options, timeoutMs, {
             apiKey: apiKey, scopeUrl: scopeUrl, keyQuery: keyQuery,
             on401: async function () {
-                if (!apiKey || String(url).indexOf("/api/ticket") !== -1) return;
-                // R2-05：票据过期同样会 401。先换票，仍失败就明确提示刷新，不静默。
+                if (!apiKey || String(url).indexOf("/api/ticket") !== -1) return false;
+                // R3-05：换票成功返回 true，由共享层用新票据重试原请求，不进错误态。
                 await refreshTicket();
-                if (!ticketValid()) {
-                    setState("凭证已过期，请刷新页面", "err");
-                    showOverlay("凭证已过期，请刷新页面");
-                    throw new Error("凭证已过期，请刷新页面");
-                }
+                if (ticketValid()) return true;
+                // 换票失败才明确提示刷新，不静默。
+                setState("凭证已过期，请刷新页面", "err");
+                showOverlay("凭证已过期，请刷新页面");
+                return false;
             }
         });
     }

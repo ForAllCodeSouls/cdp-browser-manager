@@ -142,8 +142,13 @@ class MonitorSyncApiTests(unittest.TestCase):
             captured["method"] = req.get_method()
             return FakeResp()
 
+        import socket
         host = {"id": "remoteB", "name": "B", "base": "https://b.example", "key": "remote-secret"}
+        # R3-07：请求路径 fail-closed，桩域名需显式解析到公网 IP。
+        public_dns = mock.patch.object(socket, "getaddrinfo",
+                                       return_value=[(2, 1, 6, "", ("93.184.216.34", 0))])
         with mock.patch.object(self.appmain, "get_remote", return_value=host), \
+                public_dns, \
                 mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
             r = self.client.get("/remote/remoteB/api/monitor/sids")
             self.assertEqual(r.status_code, 200, r.text)

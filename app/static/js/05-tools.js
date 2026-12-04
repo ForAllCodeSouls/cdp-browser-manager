@@ -169,8 +169,9 @@
                 const key = (i.host && i.host !== CDMP_CONST.HOST_LOCAL) ? i.host : CDMP_CONST.HOST_LOCAL;
                 counts[key] = (counts[key] || 0) + 1;
             }
-            const opts = [{ id: "all", name: "全部", n: all.length }];
-            opts.push({ id: CDMP_CONST.HOST_LOCAL, name: "本机", n: counts.local || 0 });
+            // R3-06：key 字段仅给静态项；远端主机名是用户数据，不参与翻译。
+            const opts = [{ id: "all", name: "全部", n: all.length, key: "全部" }];
+            opts.push({ id: CDMP_CONST.HOST_LOCAL, name: "本机", n: counts.local || 0, key: "本机" });
             for (const h of hosts) {
                 if (h.id === CDMP_CONST.HOST_LOCAL) continue;
                 opts.push({ id: h.id, name: h.name || h.id, n: counts[h.id] || 0 });
@@ -181,6 +182,8 @@
             }
             $("hostFilter").innerHTML = opts.map(o =>
                 '<button class="' + (hostFilter === o.id ? 'on' : '') + '"' +
+                    (o.key ? ' data-i18n="' + esc(o.key) + '"'
+                        + ' data-i18n-title="只看' + esc(o.key) + '的实例"' : '') +
                     ' title="只看' + esc(o.name) + '的实例"' +
                     ' onclick="setHostFilter(' + jsArg(o.id) + ')">' +
                     esc(o.name) + ' ' + o.n + '</button>'
@@ -1341,17 +1344,25 @@
                 // 若所有主机都还没有记录（rev=0 且空清单）而本机 localStorage 有
                 // 历史勾选，则把本地清单作为种子 push 上去，避免被空清单冲掉。
                 (async () => {
-                    let best = null, anyData = false;
+                    const candidates = [];
+                    let anyData = false;
                     await Promise.all(monitorHostBases().map(async base => {
                         try {
                             const r = await api(base + "/api/monitor/sids", {}, 8000);
                             if (r && Array.isArray(r.sids) && typeof r.rev === "number") {
                                 if (r.rev > 0 || r.sids.length) anyData = true;
-                                if (!best || r.rev > best.rev) best = r;
+                                candidates.push({ sids: r.sids, rev: r.rev, host: r.host || base });
                             }
                         } catch (e) {}
                     }));
-                    if (best && anyData) applyRemoteSids(best.sids, best.rev);
+                    // R3-13：同 rev 时按稳定键选唯一胜者，与响应先后无关。
+                    let best = null;
+                    if (candidates.length) {
+                        const maxRev = Math.max.apply(null, candidates.map(x => x.rev));
+                        best = candidates.filter(x => x.rev === maxRev).sort((a, b) =>
+                            monitorTieKey(a.sids, a.host).localeCompare(monitorTieKey(b.sids, b.host)))[0];
+                    }
+                    if (best && anyData) applyRemoteSids(best.sids, best.rev, best.host);
                     else if (monitorSids.length) pushMonitorSids();
                     // UI 偏好首轮：同样取 rev 最大者；服务端全空时用本地偏好做种子。
                     let bestPrefs = null, prefsAnyData = false;

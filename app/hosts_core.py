@@ -20,9 +20,9 @@ from fastapi.responses import JSONResponse
 
 
 if __package__:
-    from .deps import get_deps
+    from .deps import get_deps, fallback_main
 else:
-    from deps import get_deps
+    from deps import get_deps, fallback_main
 
 # M-46：本模块真正使用的 main 全局，main 导入后显式绑定；_m() 仅作兼容层。
 REQUIRED_DEPS = (
@@ -37,7 +37,7 @@ def _m():
     deps = get_deps(sys.modules[__name__])
     if deps is not None:
         return deps
-    return sys.modules.get("app.main") or sys.modules["main"]
+    return fallback_main(__name__)
 
 
 async def api_hosts(request: Request):

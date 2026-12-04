@@ -52,10 +52,13 @@ window.CDMP_SHARED = (function () {
     // 这样测试/页面直接改 uiTicket.v/exp 仍然生效。
     function ticketValid(t) { return !!(t && t.v && Date.now() < t.exp); }
     function keyQuery(url, apiKey, ticket) {
-        if (!apiKey) return url;
-        const useTicket = ticketValid(ticket);
-        const k = useTicket ? "ticket" : "key";
-        const v = useTicket ? ticket.v : apiKey;
+        // R3-04：票据与密钥是两条独立凭据。服务端 query_key_ok 单独接受 ticket=，
+        // 因此「浏览器没存 key、但 URL 带了有效票据」也必须把票据带上，否则会 401
+        // 且 on401 因无 key 无法自愈。两者都没有才原样返回。
+        let k, v;
+        if (ticketValid(ticket)) { k = "ticket"; v = ticket.v; }
+        else if (apiKey) { k = "key"; v = apiKey; }
+        else return url;
         return url + (url.includes("?") ? "&" : "?") + k + "=" + encodeURIComponent(v);
     }
     // 换票：requester 由页面提供（面板走 api()，独立页走 fetch 包装），
@@ -104,25 +107,37 @@ window.CDMP_SHARED = (function () {
             else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
         }
         const timer = setTimeout(function () { ctrl.abort(); }, timeoutMs || 15000);
-        try {
+        // R3-05：重试时必须重新计算 URL/鉴权头（换票后 ticket 已变），
+        // 不能复用第一次的 full，否则重试仍带旧票据。
+        function doFetch() {
             let full = ctx.scopeUrl ? ctx.scopeUrl(url) : url;
             if (ctx.keyQuery) full = ctx.keyQuery(full);
-            const res = await fetch(full, {
+            return fetch(full, {
                 ...(options || {}),
                 headers: { ...((options || {}).headers || {}), ...authHeaders(ctx.apiKey) },
                 signal: ctrl.signal,
             });
-            if (res.status === 401 && ctx.on401) await ctx.on401(url);
-            if (!res.ok) {
-                let detail = "";
-                try {
-                    const body = await res.json();
-                    detail = typeof body.detail === "string" ? body.detail
-                        : (body.detail ? JSON.stringify(body.detail) : "");
-                } catch (e) {}
-                if (ctx.formatDetail) detail = ctx.formatDetail(detail, res.statusText);
-                throw new Error(detail || ("HTTP " + res.status));
+        }
+        async function failure(res) {
+            let detail = "";
+            try {
+                const body = await res.json();
+                detail = typeof body.detail === "string" ? body.detail
+                    : (body.detail ? JSON.stringify(body.detail) : "");
+            } catch (e) {}
+            if (ctx.formatDetail) detail = ctx.formatDetail(detail, res.statusText);
+            return new Error(detail || ("HTTP " + res.status));
+        }
+        try {
+            let res = await doFetch();
+            if (res.status === 401 && ctx.on401) {
+                // on401 返回 true 表示已换到有效票；只重试一次，避免换票失败时循环。
+                const refreshed = await ctx.on401(url);
+                if (refreshed === true && !(externalSignal && externalSignal.aborted)) {
+                    res = await doFetch();
+                }
             }
+            if (!res.ok) throw await failure(res);
             return await res.json();
         } catch (e) {
             if (e.name === "AbortError") {

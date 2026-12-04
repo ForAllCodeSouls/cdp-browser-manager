@@ -82,6 +82,45 @@ for (const k of GAP_KEYS) ok(keySet.has(k), `补漏词条已入字典：${k}`);
     ok(w.document.documentElement.getAttribute("lang") === "ja", "html lang 同步");
     w.close();
 }
+// R3-06：动态下拉里的用户数据不翻译，容器内显式标记的静态项仍翻译。
+{
+    for (const id of ["hostFilter", "createHost", "reuseName"]) {
+        ok(new RegExp('id="' + id + '"[^>]*data-i18n-raw').test(html),
+            `#${id} 已标记 data-i18n-raw`);
+    }
+    const vc = new VirtualConsole(); vc.on("jsdomError", () => {});
+    const dom = new JSDOM(html, {
+        runScripts: "dangerously", url: "https://example.test/", virtualConsole: vc,
+        beforeParse(w) {
+            w.fetch = async () => ({ ok: true, json: async () => ({}) });
+            w.WebSocket = class { constructor() {} close() {} send() {} };
+        }
+    });
+    const w = dom.window;
+    loadPanelScripts(w);
+    w.eval('hosts = [{id:"local",name:"本机"},{id:"r1",name:"工具"}];'
+        + ' fillHostSelect(); renderHostFilter([{host:"local"},{host:"r1"}]);');
+    w.applyLang("en");
+    const createOpts = Array.from(w.document.querySelectorAll("#createHost option"))
+        .map(o => o.textContent.trim());
+    ok(createOpts[0] === "Local" && createOpts[1] === "工具",
+        "创建主机下拉：本机项译英文，远端主机名保持原文：" + createOpts.join("|"));
+    const btns = Array.from(w.document.querySelectorAll("#hostFilter button"));
+    ok(btns[0].textContent.trim().indexOf("All") === 0, "主机筛选静态项「全部」译英文");
+    ok(btns[1].textContent.trim().indexOf("Local") === 0, "主机筛选静态项「本机」译英文");
+    ok(btns[2].textContent.trim().indexOf("工具") === 0, "主机筛选远端主机名不被翻译");
+    ok(btns[0].getAttribute("title") === "Show instances on all hosts", "静态项 title 也按显式 key 翻译");
+    ok(btns[2].getAttribute("title") === "只看工具的实例", "用户数据的 title 保持原文");
+    w.document.getElementById("reuseName").innerHTML =
+        '<option value="" data-i18n="（无可用目录）">（无可用目录）</option>'
+        + '<option value="x">关闭</option>';
+    w.applyLang("en");
+    const reuseOpts = Array.from(w.document.querySelectorAll("#reuseName option"))
+        .map(o => o.textContent.trim());
+    ok(reuseOpts[0] === "(no available profile)" && reuseOpts[1] === "关闭",
+        "复用目录下拉：静态 fallback 译英文，用户目录名保持原文：" + reuseOpts.join("|"));
+    w.close();
+}
 const backendSrc = fs.readFileSync(path.join(__dirname, "app/devtools_core.py"), "utf8");
 ok(backendSrc.includes("'zh-Hans'") || backendSrc.includes('"zh-Hans"'), "DevTools zh→zh-Hans 映射保持不变");
 
