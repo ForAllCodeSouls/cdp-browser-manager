@@ -48,6 +48,20 @@ window.CDMP_SHARED = (function () {
     function jsArg(s) { return esc(JSON.stringify(String(s == null ? "" : s))); }
     function authHeaders(apiKey) { return apiKey ? { "X-API-Key": apiKey } : {}; }
 
+    // R4-03：断网 / DNS / CORS 失败时 fetch 抛 TypeError("Failed to fetch")，
+    // 浏览器英文原文会被 toast 直接显示给用户。这里把网络层英文标记归一化成中文，
+    // 业务错误的 detail 与其它文案原样保留，不触碰 i18n 文案字典。
+    // 既接受 Error 对象，也接受已拼好的字符串（toast 入口统一拦截用）。
+    const NET_ERR_TEXT = "网络连接失败，请检查网络后重试";
+    const _netErrTest = /Failed to fetch|NetworkError(?: when attempting to fetch resource)?|Load failed/i;
+    const _netErrReplace = /Failed to fetch|NetworkError(?: when attempting to fetch resource)?|Load failed/gi;
+    function errText(e) {
+        const s = e && e.message ? String(e.message) : String(e == null ? "" : e);
+        // TypeError + 网络标记才整体替换；字符串只替换命中的子串，保留「加载失败: 」等前缀。
+        if (e && typeof e === "object" && e.name === "TypeError" && _netErrTest.test(s)) return NET_ERR_TEXT;
+        return s.replace(_netErrReplace, NET_ERR_TEXT);
+    }
+
     // 票据状态由调用方持有（页面里的 uiTicket 对象），共享层只操作字段，不替换对象，
     // 这样测试/页面直接改 uiTicket.v/exp 仍然生效。
     function ticketValid(t) { return !!(t && t.v && Date.now() < t.exp); }
@@ -99,14 +113,18 @@ window.CDMP_SHARED = (function () {
     // 鉴权头、超时中断、401 回调与错误信息归一化都在此处。
     async function requestJson(url, options, timeoutMs, ctx) {
         ctx = ctx || {};
-        const ctrl = new AbortController();
+        // R4-08：ctrl/timer 必须可重建——401 换票可能耗时接近总超时，第一跳的 timer
+        // 已把 ctrl abort，重试若复用它会立即失败。onExternalAbort 闭包引用可变的 ctrl，
+        // 重建后自动指向新 controller，externalSignal 的 once 监听器无需重绑。
+        let ctrl = new AbortController();
         const externalSignal = (options || {}).signal;
         const onExternalAbort = function () { ctrl.abort(); };
         if (externalSignal) {
             if (externalSignal.aborted) ctrl.abort();
             else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
         }
-        const timer = setTimeout(function () { ctrl.abort(); }, timeoutMs || 15000);
+        const budget = timeoutMs || 15000;
+        let timer = setTimeout(function () { ctrl.abort(); }, budget);
         // R3-05：重试时必须重新计算 URL/鉴权头（换票后 ticket 已变），
         // 不能复用第一次的 full，否则重试仍带旧票据。
         function doFetch() {
@@ -134,6 +152,14 @@ window.CDMP_SHARED = (function () {
                 // on401 返回 true 表示已换到有效票；只重试一次，避免换票失败时循环。
                 const refreshed = await ctx.on401(url);
                 if (refreshed === true && !(externalSignal && externalSignal.aborted)) {
+                    // R4-08：换票期间总超时计时可能已把第一跳 ctrl abort。若已 abort，
+                    // 重建 controller 并给重试一段全新的超时预算，保证重试能真实发出；
+                    // 外部主动取消（externalSignal.aborted）时不重试（上方守卫已拦）。
+                    if (ctrl.signal.aborted) {
+                        clearTimeout(timer);
+                        ctrl = new AbortController();
+                        timer = setTimeout(function () { ctrl.abort(); }, budget);
+                    }
                     res = await doFetch();
                 }
             }
@@ -147,6 +173,14 @@ window.CDMP_SHARED = (function () {
                 if (cancelled) err.name = "AbortError";
                 throw err;
             }
+            // R4-03：断网时 fetch 抛 TypeError("Failed to fetch")，浏览器英文原文不该
+            // 暴露给用户。归一化成中文，保留 name="TypeError" 供上层识别网络层错误；
+            // 后端结构化 detail 走的是 new Error(detail)（name="Error"），原样保留。
+            if (e && e.name === "TypeError") {
+                const netErr = new Error(errText(e));
+                netErr.name = "TypeError";
+                throw netErr;
+            }
             throw e;
         } finally {
             clearTimeout(timer);
@@ -155,7 +189,7 @@ window.CDMP_SHARED = (function () {
     }
 
     return {
-        esc: esc, jsArg: jsArg, authHeaders: authHeaders,
+        esc: esc, jsArg: jsArg, authHeaders: authHeaders, errText: errText,
         ticketValid: ticketValid, keyQuery: keyQuery,
         refreshTicket: refreshTicket, scheduleRenewal: scheduleRenewal,
         requestJson: requestJson,

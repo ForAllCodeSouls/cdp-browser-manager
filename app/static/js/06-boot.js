@@ -355,19 +355,67 @@
             try { localStorage.setItem("uiTheme", t); } catch (e) {}
         }
         applyTheme(uiTheme);
+        // R4-05：mask id → 关闭函数显式映射，覆盖全部弹窗，Esc 不再只认其中 7 个。
+        // 用箭头函数延迟到调用时才解析函数名，避免脚本尚未加载完成时取值报错。
+        const MASK_CLOSE = {
+            stopMask: () => closeStopDialog(), shareMask: () => closeShare(),
+            createMask: () => closeCreate(), askMask: () => resolveAsk(false),
+            importMask: () => closeImportProfile(), settingsMask: () => closeSettings(),
+            keyMask: () => closeKey(), cdpInfoMask: () => closeCdpInfo(),
+            snippetMask: () => closeSnippet(), batchMask: () => closeBatch(),
+            snipLibMask: () => closeSnipLib(), tplMask: () => closeTpl(),
+            schedMask: () => closeSched(), auditMask: () => closeAudit(),
+            resMask: () => closeRes(), recMask: () => closeRec(),
+            remoteMask: () => closeRemote(), injectMask: () => closeInject(),
+        };
+        // R4-05 焦点管理：集中观察 .mask 的 open 切换，不逐个改 18 个 open 函数。
+        // 打开时记住触发元素、聚焦弹窗内首个可交互项（若 open 函数已聚焦内部则不强抢）；
+        // 关闭时把焦点归还触发元素。MutationObserver 回调为微任务，属性过滤限制开销。
+        const _maskFocus = new WeakMap();
+        function focusFirstInMask(el) {
+            if (el.contains(document.activeElement)) return;  // open 函数已自行聚焦则不覆盖
+            const cands = el.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])');
+            if (cands.length) { try { cands[0].focus(); } catch (e) {} }
+        }
+        try {
+            new MutationObserver(muts => {
+                muts.forEach(m => {
+                    if (m.attributeName !== "class") return;
+                    const el = m.target;
+                    if (!el.classList || !el.classList.contains("mask")) return;
+                    const prev = _maskFocus.get(el) || {};
+                    const nowOpen = el.classList.contains("open");
+                    if (nowOpen && !prev.open) {
+                        _maskFocus.set(el, { open: true, opener: document.activeElement });
+                        focusFirstInMask(el);
+                    } else if (!nowOpen && prev.open) {
+                        _maskFocus.set(el, { open: false, opener: null });
+                        const op = prev.opener;
+                        if (op && op.isConnected && typeof op.focus === "function") {
+                            try { op.focus(); } catch (e) {}
+                        }
+                    }
+                });
+            }).observe(document.body, { attributes: true, attributeFilter: ["class"], subtree: true });
+        } catch (e) {}
         document.addEventListener("keydown", e => {
+            // R4-05：Escape 判定必须在 INPUT guard 之前——否则在密钥框/新建框等
+            // 输入框内按 Esc 会被下面这行吞掉，弹窗关不掉。其它快捷键仍遵守 guard。
+            if (e.key === "Escape") {
+                const openMasks = document.querySelectorAll(".mask.open");
+                if (openMasks.length) {
+                    e.preventDefault();
+                    // 只关最上层：DOM 中最后一个 open 的 mask 位于最前。
+                    const top = openMasks[openMasks.length - 1];
+                    const close = MASK_CLOSE[top.id];
+                    if (close) close(); else top.classList.remove("open");
+                    return;
+                }
+            }
             if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
             if (e.ctrlKey || e.metaKey || e.altKey) return;
             if (e.key === "l" || e.key === "L") toggleScreenLock();
             else if (e.key === "d" || e.key === "D") openDev();
-            else if (e.key === "Escape") {
-                if ($("batchMask").classList.contains("open")) closeBatch();
-                else if ($("snipLibMask").classList.contains("open")) closeSnipLib();
-                else if ($("tplMask").classList.contains("open")) closeTpl();
-                else if ($("schedMask").classList.contains("open")) closeSched();
-                else if ($("auditMask").classList.contains("open")) closeAudit();
-                else if ($("resMask").classList.contains("open")) closeRes();
-            }
         });
         function toggleTheme() {
             $("toolMenu").classList.remove("open");
@@ -815,3 +863,77 @@
                 $("customId").value = ""; $("customName").value = "";
             } catch (e) { injectLog("删除失败: " + e.message, true); }
         }
+
+        // ===================================================================
+        // R4-09：同源多标签页 localStorage 同步。
+        // storage 事件只会在「其它」标签页写入时触发（本页写入不会收到），天然不回环；
+        // 本处理器只把新值灌进内存态 + 纯 DOM 重绘，绝不调用 setItem/save*，从根上
+        // 杜绝 A→B→A ping-pong。apiKey 属敏感凭据，外部变更只提示刷新，不静默替换
+        // （避免票据/鉴权状态与内存 key 不一致）。
+        // ===================================================================
+        window.addEventListener("storage", function (e) {
+            if (!e || !e.key) return;  // key 为 null 是 localStorage.clear()，保守忽略
+            if (e.storageArea && e.storageArea !== window.localStorage) return;
+            const K = CDMP_CONST.STORAGE;
+            const val = e.newValue;
+            try {
+                if (e.key === K.settings) {
+                    // 按 loadSettings 的规范化规则同步字段，但不走 loadSettings（它可能写回画质建议）。
+                    const s = JSON.parse(val || "{}") || {};
+                    settings.preview = s.preview === CDMP_CONST.PREVIEW_CAST ? CDMP_CONST.PREVIEW_CAST : CDMP_CONST.PREVIEW_VNC;
+                    settings.page = s.page === "vnc.html" ? "vnc.html" : "vnc_lite.html";
+                    settings.scale = s.scale === "0" ? "0" : "1";
+                    settings.screenLocked = s.screenLocked === true;
+                    settings.autoSwitchTab = s.autoSwitchTab === true;
+                    if (CDMP_CONST.QUALITY_VALUES.includes(s.quality)) settings.quality = s.quality;
+                    settings.captureMode = s.captureMode === CDMP_CONST.CAPTURE_SNAP ? CDMP_CONST.CAPTURE_SNAP : CDMP_CONST.CAPTURE_CAST;
+                    if (CDMP_CONST.SNAP_RATES.includes(s.snapRate)) settings.snapRate = s.snapRate;
+                } else if (e.key === K.monitorSids) {
+                    const v = JSON.parse(val || "[]");
+                    monitorSids = Array.isArray(v) ? v.filter(x => typeof x === "string") : [];
+                    renderMonitor();  // 纯 DOM，不写回
+                } else if (e.key === K.groups) {
+                    const g = JSON.parse(val || "{}") || {};
+                    groupsCollapsed = { temp: !!g.temp, persist: !!g.persist, profiles: !!g.profiles };
+                    applyProfilesCollapse();
+                    for (const grp of ["temp", "persist"]) {
+                        const sec = $("group-" + grp);
+                        if (sec) sec.classList.toggle("collapsed", !!groupsCollapsed[grp]);
+                    }
+                } else if (e.key === K.lastView) {
+                    const lv = JSON.parse(val || "null");
+                    restoreView = (lv && typeof lv === "object")
+                        ? { sid: String(lv.sid || ""), tid: String(lv.tid || "") } : null;
+                } else if (e.key === K.lang) {
+                    // 不调 applyLang（它会 setItem）。手动同步内存 + DOM，保持零写回。
+                    currentLang = (val === CDMP_CONST.LANG_EN || val === CDMP_CONST.LANG_JA) ? val : CDMP_CONST.LANG_ZH;
+                    document.documentElement.setAttribute("lang", currentLang === CDMP_CONST.LANG_ZH ? "zh-CN" : currentLang);
+                    const sel = $("langSelect"); if (sel) sel.value = currentLang;
+                    _i18nApplying = true;
+                    try { i18nWalk(document.body); } finally { _i18nApplying = false; }
+                } else if (e.key === K.hostFilter) {
+                    hostFilter = val || "all";
+                    // 只更新按钮高亮，不调 renderHostFilter（它在筛选失效时会 saveHostFilter）。
+                    document.querySelectorAll("#hostFilter button").forEach(b => {
+                        b.classList.toggle("on", b.getAttribute("onclick") === "setHostFilter(" + jsArg(hostFilter) + ")");
+                    });
+                } else if (e.key === K.sidebarHidden) {
+                    sidebarHidden = val === "1";
+                    applySidebar();  // 纯 DOM，不写回
+                } else if (e.key === K.monitorView) {
+                    monitorViewOpen = val === "1";
+                    renderMonitor();
+                } else if (e.key === "uiTheme") {
+                    uiTheme = val === "light" ? "light" : "dark";
+                    if (uiTheme === "light") document.documentElement.setAttribute("data-theme", "light");
+                    else document.documentElement.removeAttribute("data-theme");
+                } else if (e.key === K.apiKey) {
+                    // 敏感：不静默替换在途密钥，提示用户刷新本页使新凭据生效。
+                    if (val && val !== apiKey && typeof toast === "function") {
+                        toast("API 密钥已在其它标签页更新，请刷新本页以生效", "error");
+                    }
+                }
+                // monitorRev / uiPrefsRev / qualitySuggested / closedTabs 由各自的
+                // 跨主机 WS 同步或页面自身流程管理，不在 storage 事件里处理，避免回环。
+            } catch (err) { /* 外部写入脏数据不影响本页 */ }
+        });

@@ -53,9 +53,15 @@ jobs:
           echo "本次变更文件："
           echo "$CHANGED"
           m=false; f=false; h=false
-          echo "$CHANGED" | grep -qE '^(Dockerfile\.manager|requirements\.txt|app/)' && m=true || true
-          echo "$CHANGED" | grep -qE '^(Dockerfile\.browser|start\.sh)$' && f=true || true
-          echo "$CHANGED" | grep -qE '^(Dockerfile\.browser-headless|start\.sh)$' && h=true || true
+          # R4-01：三份镜像都 COPY app/ 且都受 .dockerignore 影响，故各自都要吃
+          # .dockerignore 的变化；manager 还依赖 requirements.lock（COPY + --require-hashes），
+          # 只改 lock 而 Dockerfile.manager 不变时也必须重建，否则 GHCR :latest 仍是旧依赖。
+          # 注意 Dockerfile.browser 与 Dockerfile.browser-headless 各自单独加 $ 锚点，
+          # 避免改无头 Dockerfile 误触发 full 重建（第一次实战正是靠这个区分）。
+          # 只改 README / test_* 等文件三项全 false 的行为保持不变。
+          echo "$CHANGED" | grep -qE '^(Dockerfile\.manager|requirements\.txt|requirements\.lock|app/|\.dockerignore$)' && m=true || true
+          echo "$CHANGED" | grep -qE '^(Dockerfile\.browser$|start\.sh$|\.dockerignore$)' && f=true || true
+          echo "$CHANGED" | grep -qE '^(Dockerfile\.browser-headless$|start\.sh$|\.dockerignore$)' && h=true || true
           echo "manager=$m" >> "$GITHUB_OUTPUT"
           echo "full=$f" >> "$GITHUB_OUTPUT"
           echo "headless=$h" >> "$GITHUB_OUTPUT"

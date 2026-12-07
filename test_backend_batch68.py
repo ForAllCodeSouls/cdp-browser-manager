@@ -1,4 +1,5 @@
-"""第 6+8 批后端修复的契约测试（R3-01/03/07/08/09/10/13 + 低项）。
+"""第 6+8 批后端修复与第四轮回归的契约测试
+（R3-01/03/07/08/09/10/13 + 低项 + R4-06/R4-07）。
 
 沿用既有隔离模式：导入 main 前 mock docker.from_env 与 Thread.start，
 绝不触碰真实 Docker / 运行实例。所有断言针对可观测行为，不依赖真实网络。
@@ -13,6 +14,7 @@ import os
 import socket
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -383,6 +385,140 @@ class DepsFallbackTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"main": top, "app.main": pkg}):
             self.assertIs(deps.fallback_main("app.monitor_core"), pkg)
             self.assertIs(deps.fallback_main("monitor_core"), top)
+
+
+# ---------------------------------------------------------------- 第四轮 R4-06 入参健壮性
+@unittest.skipUnless(TestClient is not None, "需要 fastapi / httpx")
+class Round4BatchExecInputTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.appmain = APPMain
+        cls.client = TestClient(cls.appmain.app)
+
+    def setUp(self):
+        self.appmain._rate_buckets.clear()
+
+    def test_non_list_targets_rejected_as_400(self):
+        """targets 非数组必须在入口被拒，不能进入切片/遍历后 500。"""
+        for bad in ("s1|t1", {"sid": "s1"}, 7, True):
+            with self.subTest(targets=bad):
+                r = self.client.post("/api/batch/exec", json={"targets": bad})
+                self.assertEqual(r.status_code, 400)
+                self.assertIn("targets", str(r.json().get("detail", "")))
+
+    def test_non_dict_elements_reported_without_500(self):
+        """数组内混有 null/数字时逐条标记参数不合法，有效元素照常执行。"""
+        with mock.patch.object(self.appmain, "valid_target_id", return_value=True), \
+                mock.patch.object(self.appmain, "cdp_command",
+                                  return_value={"value": 1}) as cdp, \
+                mock.patch.object(self.appmain, "audit"):
+            r = self.client.post("/api/batch/exec", json={
+                "targets": [None, 5, {"sid": "s1", "tid": "t1"}],
+            })
+        self.assertEqual(r.status_code, 200, r.text)
+        results = r.json()["results"]
+        self.assertEqual(len(results), 3)
+        self.assertEqual(results[0], {"sid": "", "ok": False, "error": "参数不合法"})
+        self.assertEqual(results[1], {"sid": "", "ok": False, "error": "参数不合法"})
+        self.assertTrue(results[2]["ok"])
+        cdp.assert_called_once_with("s1", "t1", "Runtime.evaluate", {})
+
+    def test_normal_targets_still_execute(self):
+        """R4-06 校验不得改变正常 targets 的成功路径。"""
+        with mock.patch.object(self.appmain, "valid_target_id", return_value=True), \
+                mock.patch.object(self.appmain, "cdp_command",
+                                  return_value={"value": 42}), \
+                mock.patch.object(self.appmain, "audit"):
+            r = self.client.post("/api/batch/exec", json={
+                "targets": [{"sid": "s1", "tid": "t1"}],
+            })
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["results"][0]["ok"])
+
+
+# ---------------------------------------------------------------- 第四轮 R4-07 调度健壮性
+class _Round4SyncThread:
+    """同步执行 job，令 tick 提交结果可确定性断言。"""
+
+    def __init__(self, target=None, args=(), kwargs=None, **_ignored):
+        self.target = target
+        self.args = args
+        self.kwargs = kwargs or {}
+
+    def start(self):
+        self.target(*self.args, **self.kwargs)
+
+
+class Round4ScheduleRobustnessTests(unittest.TestCase):
+    def setUp(self):
+        self.saved = {k: getattr(schedules_core, k) for k in
+                      ("SCHEDULE_MAX_WORKERS", "_ACTIVE", "_running_ids", "_running_lock")}
+        self._m_patcher = mock.patch.object(schedules_core, "_m", lambda: APPMain)
+        self._m_patcher.start()
+
+    def tearDown(self):
+        self._m_patcher.stop()
+        for k, v in self.saved.items():
+            setattr(schedules_core, k, v)
+
+    def _tick(self, jobs, ran, saved):
+        """跑一轮 tick；store_load/save 用内存桩，执行同步化。"""
+
+        def fake_load(kind, default=None):
+            return [dict(j) if isinstance(j, dict) else j for j in jobs]
+
+        def fake_save(kind, data):
+            saved[kind] = data
+
+        with mock.patch.object(schedules_core, "SCHEDULE_MAX_WORKERS", 8), \
+                mock.patch.object(schedules_core, "_ACTIVE", {"count": 0, "peak": 0}), \
+                mock.patch.object(schedules_core, "_running_ids", set()), \
+                mock.patch.object(schedules_core, "_running_lock", threading.Lock()), \
+                mock.patch.object(schedules_core, "schedule_run",
+                                  side_effect=lambda j: ran.append(j.get("id"))), \
+                mock.patch.object(APPMain, "store_load", side_effect=fake_load), \
+                mock.patch.object(APPMain, "store_save", side_effect=fake_save), \
+                mock.patch("threading.Thread", _Round4SyncThread):
+            schedules_core.schedule_tick()
+
+    def test_malformed_next_run_does_not_stop_other_due_jobs(self):
+        """单条 next_run/interval_sec 畸形不得让整轮 tick 抛错，正常任务照常提交与回写。"""
+        jobs = [
+            {"id": "bad", "enabled": True, "next_run": "不是时间",
+             "action": "eval", "targets": [], "interval_sec": "oops"},
+            {"id": "ok1", "enabled": True, "next_run": 1,
+             "action": "eval", "targets": [], "interval_sec": 60},
+            {"id": "ok2", "enabled": True, "next_run": "2",
+             "action": "eval", "targets": [], "interval_sec": 60},
+            "not-a-dict",
+            {"id": "off", "enabled": "false", "next_run": 1,
+             "action": "eval", "targets": [], "interval_sec": 60},
+        ]
+        ran, saved = [], {}
+        self._tick(jobs, ran, saved)
+        self.assertIn("ok1", ran)
+        self.assertIn("ok2", ran)
+        self.assertNotIn("off", ran, 'enabled="false" 必须按假值处理')
+        # 合并回写仍只写一次，且正常任务的 next_run 被推进。
+        self.assertGreater(saved["schedules"][1]["last_run"], 0)
+        self.assertGreater(saved["schedules"][1]["next_run"], time.time())
+        self.assertGreater(saved["schedules"][2]["next_run"], time.time())
+
+    def test_non_dict_and_string_disabled_jobs_are_skipped(self):
+        """非 dict 元素与字符串假值启用态都被跳过，不影响正常启用任务。"""
+        jobs = [
+            "oops", 42, None,
+            {"id": "off1", "enabled": "false", "next_run": 0,
+             "action": "eval", "targets": [], "interval_sec": 60},
+            {"id": "off2", "enabled": "0", "next_run": 0,
+             "action": "eval", "targets": [], "interval_sec": 60},
+            {"id": "on", "enabled": "true", "next_run": 0,
+             "action": "eval", "targets": [], "interval_sec": 60},
+        ]
+        ran, saved = [], {}
+        self._tick(jobs, ran, saved)
+        self.assertEqual(ran, ["on"])
+        self.assertEqual(saved["schedules"][5]["last_run"] > 0, True)
 
 
 if __name__ == "__main__":

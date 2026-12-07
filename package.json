@@ -4,7 +4,7 @@
   "description": "jsdom UI self-tests for cdp-browser-manager",
   "scripts": {
     "test": "npm run test:ci",
-    "test:ci": "node test_devtools_ui.js && node test_capture_panel.js && node test_devtools_full.js && node test_devtools_tabs.js && node test_devtools_page.js && node test_devtools_reconnect.js && node test_monitor_sync_ui.js && node test_prefs_sync_ui.js && node test_tickets_ui.js && node test_i18n_coverage.js"
+    "test:ci": "node test_devtools_ui.js && node test_capture_panel.js && node test_devtools_full.js && node test_devtools_tabs.js && node test_devtools_page.js && node test_devtools_reconnect.js && node test_monitor_sync_ui.js && node test_prefs_sync_ui.js && node test_tickets_ui.js && node test_i18n_coverage.js && node test_r4_fixes.js"
   },
   "dependencies": {
     "jsdom": "^31.0.1"

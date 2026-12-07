@@ -234,10 +234,10 @@
         </section>
     </div>
 
-    <div class="toast" id="toast"></div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
     <!-- 停止实例弹窗：默认全选，按完整浏览器信息逐条确认 -->
-    <div class="mask" id="stopMask" onclick="if(event.target===this) closeStopDialog()">
+    <div class="mask" role="dialog" aria-modal="true" id="stopMask" onclick="if(event.target===this) closeStopDialog()">
         <div class="panel stop-panel">
             <h3 id="stopTitle">停止实例</h3>
             <div class="hint" id="stopHint">默认全选。取消勾选可只停止部分实例；持久用户目录会保留，不会删除登录态。</div>
@@ -251,7 +251,7 @@
     </div>
 
     <!-- 只读分享弹窗：把实例拖进分享区，生成带有效期的观看链接 -->
-    <div class="mask" id="shareMask" onclick="if(event.target===this) closeShare()">
+    <div class="mask" role="dialog" aria-modal="true" id="shareMask" onclick="if(event.target===this) closeShare()">
         <div class="panel share-panel">
             <h3>只读分享</h3>
             <div class="hint">把左侧实例拖进右侧「分享区」即可加入观看列表，加入后该实例即从左侧消失；拖回左侧或点 × 移出，卡片可拖动排序。观看端**只能看画面，不能操控**浏览器。</div>
@@ -295,7 +295,7 @@
     </div>
 
     <!-- 新建实例弹窗 -->
-    <div class="mask" id="createMask" onclick="if(event.target===this) closeCreate()">
+    <div class="mask" role="dialog" aria-modal="true" id="createMask" onclick="if(event.target===this) closeCreate()">
         <div class="panel">
             <h3 id="createTitle">新建浏览器实例</h3>
             <div class="row" id="hostRow" style="display:none">
@@ -347,7 +347,7 @@
     </div>
 
     <!-- 通用确认弹窗（替代浏览器原生 confirm） -->
-    <div class="mask" id="askMask" onclick="if(event.target===this) resolveAsk(false)">
+    <div class="mask" role="dialog" aria-modal="true" id="askMask" onclick="if(event.target===this) resolveAsk(false)">
         <div class="panel ask-panel">
             <h3 id="askTitle">请确认</h3>
             <div class="ask-body" id="askBody"></div>
@@ -359,7 +359,7 @@
     </div>
 
     <!-- 导入远端持久目录弹窗 -->
-    <div class="mask" id="importMask" onclick="if(event.target===this) closeImportProfile()">
+    <div class="mask" role="dialog" aria-modal="true" id="importMask" onclick="if(event.target===this) closeImportProfile()">
         <div class="panel">
             <h3>导入持久目录到本机</h3>
             <div class="row">
@@ -380,7 +380,7 @@
     </div>
 
     <!-- 设置弹窗 -->
-    <div class="mask" id="settingsMask" onclick="if(event.target===this) closeSettings()">
+    <div class="mask" role="dialog" aria-modal="true" id="settingsMask" onclick="if(event.target===this) closeSettings()">
         <div class="panel">
             <h3>设置</h3>
             <div class="row">
@@ -442,7 +442,7 @@
     </div>
 
     <!-- API 密钥弹窗：只在服务端设置了 API_KEY 时需要填写 -->
-    <div class="mask" id="keyMask" onclick="if(event.target===this) closeKey()">
+    <div class="mask" role="dialog" aria-modal="true" id="keyMask" onclick="if(event.target===this) closeKey()">
         <div class="panel">
             <h3>API 密钥</h3>
             <div class="row">
@@ -458,7 +458,7 @@
     </div>
 
     <!-- CDP 信息弹窗：结构化展示 /json/version，长值可复制，不必读原始 JSON -->
-    <div class="mask" id="cdpInfoMask" onclick="if(event.target===this) closeCdpInfo()">
+    <div class="mask" role="dialog" aria-modal="true" id="cdpInfoMask" onclick="if(event.target===this) closeCdpInfo()">
         <div class="panel">
             <h3>CDP 信息 <span id="cdpInfoSid" style="font-size:12px;color:var(--muted);font-weight:400"></span></h3>
             <div id="cdpInfoBody" class="cdp-info-body">加载中…</div>
@@ -470,7 +470,7 @@
     </div>
 
     <!-- 脚本代码生成弹窗：类 curlconverter，选库实时生成连接代码 -->
-    <div class="mask" id="snippetMask" onclick="if(event.target===this) closeSnippet()">
+    <div class="mask" role="dialog" aria-modal="true" id="snippetMask" onclick="if(event.target===this) closeSnippet()">
         <div class="panel snippet-panel">
             <h3>生成脚本代码 <span id="snippetSid" style="font-size:12px;color:var(--muted);font-weight:400"></span></h3>
             <div class="row" style="margin-bottom:8px">
@@ -503,7 +503,7 @@
     </div>
 
     <!-- 批量执行弹窗 -->
-    <div class="mask" id="batchMask" onclick="if(event.target===this) closeBatch()">
+    <div class="mask" role="dialog" aria-modal="true" id="batchMask" onclick="if(event.target===this) closeBatch()">
         <div class="panel wide-panel">
             <h3>批量执行 JavaScript</h3>
             <div class="hint">对本机已选实例的所有标签页执行同一段 JS（Runtime.evaluate，只读 returnByValue）。</div>
@@ -517,7 +517,7 @@
     </div>
 
     <!-- 脚本片段库弹窗 -->
-    <div class="mask" id="snipLibMask" onclick="if(event.target===this) closeSnipLib()">
+    <div class="mask" role="dialog" aria-modal="true" id="snipLibMask" onclick="if(event.target===this) closeSnipLib()">
         <div class="panel wide-panel">
             <h3>脚本片段库</h3>
             <div class="dev-toolbar">
@@ -531,7 +531,7 @@
     </div>
 
     <!-- 模板管理弹窗 -->
-    <div class="mask" id="tplMask" onclick="if(event.target===this) closeTpl()">
+    <div class="mask" role="dialog" aria-modal="true" id="tplMask" onclick="if(event.target===this) closeTpl()">
         <div class="panel wide-panel">
             <h3>实例配置模板</h3>
             <div class="dev-toolbar">
@@ -544,7 +544,7 @@
     </div>
 
     <!-- 定时任务弹窗 -->
-    <div class="mask" id="schedMask" onclick="if(event.target===this) closeSched()">
+    <div class="mask" role="dialog" aria-modal="true" id="schedMask" onclick="if(event.target===this) closeSched()">
         <div class="panel wide-panel">
             <h3>定时任务</h3>
             <div class="dev-toolbar">
@@ -560,7 +560,7 @@
     </div>
 
     <!-- 操作审计弹窗 -->
-    <div class="mask" id="auditMask" onclick="if(event.target===this) closeAudit()">
+    <div class="mask" role="dialog" aria-modal="true" id="auditMask" onclick="if(event.target===this) closeAudit()">
         <div class="panel wide-panel">
             <h3>操作审计日志</h3>
             <div class="dev-toolbar">
@@ -574,7 +574,7 @@
     </div>
 
     <!-- 资源监控弹窗 -->
-    <div class="mask" id="resMask" onclick="if(event.target===this) closeRes()">
+    <div class="mask" role="dialog" aria-modal="true" id="resMask" onclick="if(event.target===this) closeRes()">
         <div class="panel wide-panel">
             <h3>资源监控</h3>
             <div class="dev-toolbar">
@@ -588,7 +588,7 @@
     </div>
 
     <!-- 录制回放弹窗 -->
-    <div class="mask" id="recMask" onclick="if(event.target===this) closeRec()">
+    <div class="mask" role="dialog" aria-modal="true" id="recMask" onclick="if(event.target===this) closeRec()">
         <div class="panel wide-panel">
             <h3>操作录制与回放</h3>
             <div class="hint">点「开始录制」后在画面上操作，鼠标点击与按键会被记录；保存后可选中实例回放。</div>
@@ -604,7 +604,7 @@
     </div>
 
     <!-- 远程接入弹窗：控制端添加远端主机 / 被控端生成本机接入令牌 -->
-    <div class="mask" id="remoteMask" onclick="if(event.target===this) closeRemote()">
+    <div class="mask" role="dialog" aria-modal="true" id="remoteMask" onclick="if(event.target===this) closeRemote()">
         <div class="panel">
             <h3>远程接入</h3>
             <div class="row">
@@ -635,7 +635,7 @@
     </div>
 
     <!-- CDP 脚本注入弹窗 -->
-    <div class="mask" id="injectMask" onclick="if(event.target===this) closeInject()">
+    <div class="mask" role="dialog" aria-modal="true" id="injectMask" onclick="if(event.target===this) closeInject()">
         <div class="panel inject-panel">
             <h3>CDP 脚本注入 <span style="font-size:11px;color:var(--muted);font-weight:400">页面 JS 可见层 · 指纹 / 反调试 / 环境模拟</span></h3>
             <div class="inject-grid">

@@ -4916,6 +4916,10 @@ BATCH_EXEC_TIMEOUT = max(1.0, float(os.environ.get("BATCH_EXEC_TIMEOUT", "60")))
 async def api_batch_exec(request: Request):
     body = await parse_json_body(request)
     targets = body.get("targets") or []   # [{sid, tid}]
+    # R4-06：targets 必须是数组，否则字符串/dict/数字会被切片或遍历成非 dict
+    # 元素，t.get 抛 AttributeError → 500。入口即 400 拒绝。
+    if not isinstance(targets, list):
+        raise HTTPException(status_code=400, detail="targets 必须是数组")
     method = str(body.get("method") or "Runtime.evaluate")
     params = body.get("params") or {}
     if method != "Runtime.evaluate":
@@ -4923,21 +4927,32 @@ async def api_batch_exec(request: Request):
     results = []
     deadline = time.monotonic() + BATCH_EXEC_TIMEOUT
     selected = list(targets[:100])
+
+    def _sid_of(item) -> str:
+        # R4-06：断连/超时分支也要对非 dict 元素安全取值，避免剩余元素畸形时
+        # rest.get("sid") 抛 AttributeError。
+        return str(item.get("sid") or "") if isinstance(item, dict) else ""
+
     for idx, t in enumerate(selected):
         # 客户端断开或超整体预算：剩余 target 标记未完成，提前返回。
         try:
             if await request.is_disconnected():
                 for rest in selected[idx:]:
-                    results.append({"sid": str(rest.get("sid") or ""), "ok": False,
+                    results.append({"sid": _sid_of(rest), "ok": False,
                                     "error": "客户端已断开"})
                 break
         except Exception:
             pass  # 某些测试桩无 is_disconnected，忽略即可
         if time.monotonic() >= deadline:
             for rest in selected[idx:]:
-                results.append({"sid": str(rest.get("sid") or ""), "ok": False,
+                results.append({"sid": _sid_of(rest), "ok": False,
                                 "error": "超出整体执行时限，未完成"})
             break
+        # R4-06：元素非 dict 逐条标记「参数不合法」，与 schedules_core 对同类
+        # targets 元素的处理一致，不让单条坏数据 500。
+        if not isinstance(t, dict):
+            results.append({"sid": "", "ok": False, "error": "参数不合法"})
+            continue
         sid = str(t.get("sid") or "")
         tid = str(t.get("target_id") or t.get("tid") or "")
         if not sid or not valid_target_id(tid):

@@ -53,6 +53,8 @@ Chrome 官方 zip 本身约 198 MB，但解压后是 412 MB，再加系统库和
 
 **刻意保留**：`libvk_swiftshader.so` / `libEGL.so` / `libGLESv2.so`。虽然启动参数有 `--disable-gpu`，实测删除后 WebGL 会变成 `NO_WEBGL`；它们合计仅 4 MB，不值得为省这点空间丢功能。
 
+> **平台支持：仅 amd64 / x86_64**：浏览器镜像在构建时硬编码下载 Chrome for Testing 的 `linux64` 二进制（`Dockerfile.browser` / `Dockerfile.browser-headless`），因此 **full / headless 两份 browser 镜像只支持 x86_64**。基础镜像 `debian:bookworm-slim` 的 digest 是多架构 index，但那只覆盖基础层，不代表浏览器镜像支持 ARM。在 arm64 主机（树莓派、ARM 云主机、Apple Silicon 虚拟机）上：manager 镜像是纯 Python 可以正常构建运行，但两份 browser 镜像会装进 x86_64 的 Chrome 而无法执行，容器起不来。ARM 主机要么用 QEMU（如 `docker run --platform linux/amd64` / buildx 模拟，性能下降），要么改用其它兼容方案；**原生 arm64 的 Chrome for Testing 包支持尚未验证，本版本未提供**。请勿在 ARM 主机上按 x86 的方式直接 `docker compose build` 后期待浏览器可用。
+
 manager 启动后挂载宿主机 Docker socket，按需创建/销毁 browser 容器。完整内核容器内部固定使用 9222（CDP）、5900（VNC）、6080（noVNC），无头内核只使用 9222，再通过端口映射分配宿主机独立端口。`start.sh` 由两份镜像共用，改动它会同时重建两份 browser 镜像；只升级 manager 时大镜像层命中缓存，几乎零下载。
 
 ### 可配置环境变量
@@ -142,7 +144,7 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 - **开发者工具（同屏整合页 `/devtools`，内部仍是浏览器原生 DevTools）**：点击详情栏「开发者工具」或按 `D`，打开**同屏整合页**——左侧浏览器画面、右侧原生 DevTools 并排，视觉与有头模式按 F12 一致。这是一层**套皮壳**：DevTools 本体一字不改，仍是 Chrome 自带 `inspector.html` + CDP WS（F12 同款，元素/控制台/源码/网络/性能/内存/应用/安全/设备各面板全都在）；自研九面板中文复刻已彻底移除。右侧抽屉只承载运行日志
   - **同屏实现**：整合页 `/devtools?sid=&tid=&key=` 是免鉴权页面壳（同 `/cast`），数据各自鉴权。左侧画面：**有头/无头统一走 CDP 抓屏**（`/cast`，仅当前标签的网页视口，与右侧 DevTools 调试目标一一对应，不接 noVNC 整窗、不会出现 VNC 连接栏）；切标签时画面跟着 `tid` 一起切。右侧 `<iframe>` 内嵌原生 `inspector.html?cdmp_bare=1&ws=...`，sandbox 保留脚本/同源/剪贴板但不给 `allow-top-navigation`（防跳出顶层），也不给 `allow-popups`（点 DevTools 内按钮不会再多开一个窗口）；`cdmp_bare=1` 让后端跳过向 iframe 内注入标签栏，保持原生纯净外观。顶栏可切 dock 方向（右/下）、折叠任一侧、拖拽分栏（默认**网页 60% / DevTools 40%**，贴近 F12 手感，比例随拖拽调整）；**不提供「独立窗口」按钮**，避免多开窗口。`?ws=` 只传 `主机:端口/路径`、不传协议前缀（Chrome 158+ frontend 自行补 `ws://`）。切换调试目标只能重新加载前端指向新 `ws`，这是 Chrome 原生固有限制
   - **DevTools 界面语言热切换**：顶栏右侧「中文 / English / 日本語」下拉切换 DevTools UI 语言，与主应用共用 `cdpLang` 偏好。DevTools 的 locale 只在前端启动时确定一次（Chrome 原生限制，官方语言设置也须 Reload DevTools 才生效），因此实现上按 `cdmp_lang` 在 `inspector.html` 加载前覆盖 `navigator.language`，**只重载右侧 DevTools iframe**——左侧抓屏画面、顶部标签栏、主页面全部不动，也不新开窗口，用户感知上即点即切。语言覆盖脚本在本地实例与远端代理两处 HTML 注入点都生效
-  - **加载加速**：DevTools frontend 是几百个 ES module（大模块 400~800KB，实测首屏约 184 个），逐个经 manager 回源容器内网，单文件 0.1~0.7s 累加成明显等待。代理层优化：① 打开整合页时后台**预热整棵依赖树**——从 `inspector.js` 出发 BFS 解析 ES module 的 `import`/`export` 相对路径，动态发现并并发拉取全部约 184 个 `.js`/`.css` 模块（上限 `DT_PRECORE_MAX`），不再只预热固定的 10 个入口文件；② 缓存里直接存**已注入 + 已 gzip 的最终字节**（value = final/gz/ctype/etag），命中时只做字节选择、**零 CPU**（实测 1000 次命中 0.9ms），彻底避免旧版命中后仍同步重算 sha256+gzip 抵消优化收益的问题；③ 注入/压缩/sha256 全部在工作线程（`run_in_threadpool`）完成，不阻塞事件循环，并发请求不再退化成串行；④ 静态资源带 `ETag` + `Cache-Control: immutable`，条件请求返回 **304**；HTML 按 `cdmp_bare` 变体缓存（语言由前端读 URL 不改字节），虽因 `ws=` 逐标签不同保留 `no-store` 让 activate 副作用每次触达后端，但字节来自内存缓存（零回源）。缓存按 端口+容器ID+变体 隔离，实例重建不串味，容量 `DT_ASSET_CACHE_MAX` 可调。`python -m unittest test_dt_cache` 锁定缓存键/变体/预压缩/依赖发现/304 契约；`python -m unittest test_dt_e2e` 用 FastAPI TestClient **真实走 ASGI 路由**（mock 掉 Docker 与回源网络）验证首次加载/命中零回源零压缩/gzip 协商/304/HTML 变体/activate 副作用/并发/整树预热/404 边界
+  - **加载加速**：DevTools frontend 是几百个 ES module（大模块 400~800KB，实测首屏约 184 个），逐个经 manager 回源容器内网，单文件 0.1~0.7s 累加成明显等待。代理层优化：① 打开整合页时后台**预热整棵依赖树**——从 `inspector.js` 出发 BFS 解析 ES module 的 `import`/`export` 相对路径，动态发现并并发拉取全部约 184 个 `.js`/`.css` 模块（上限为源码常量 `DT_PRECORE_MAX=400`，**硬编码、不可通过环境变量调整**），不再只预热固定的 10 个入口文件；② 缓存里直接存**已注入 + 已 gzip 的最终字节**（value = final/gz/ctype/etag），命中时只做字节选择、**零 CPU**（实测 1000 次命中 0.9ms），彻底避免旧版命中后仍同步重算 sha256+gzip 抵消优化收益的问题；③ 注入/压缩/sha256 全部在工作线程（`run_in_threadpool`）完成，不阻塞事件循环，并发请求不再退化成串行；④ 静态资源带 `ETag` + `Cache-Control: immutable`，条件请求返回 **304**；HTML 按 `cdmp_bare` 变体缓存（语言由前端读 URL 不改字节），虽因 `ws=` 逐标签不同保留 `no-store` 让 activate 副作用每次触达后端，但字节来自内存缓存（零回源）。缓存按 端口+容器ID+变体 隔离，实例重建不串味，容量 `DT_ASSET_CACHE_MAX` 可调。`python -m unittest test_dt_cache` 锁定缓存键/变体/预压缩/依赖发现/304 契约；`python -m unittest test_dt_e2e` 用 FastAPI TestClient **真实走 ASGI 路由**（mock 掉 Docker 与回源网络）验证首次加载/命中零回源零压缩/gzip 协商/304/HTML 变体/activate 副作用/并发/整树预热/404 边界
   - **顶部标签栏（切换 / 新建 / 关闭标签）**：整合页顶栏列出实例所有页面标签，点标签先 POST `/api/instance/{sid}/targets/{tid}/activate` 并等待目标真正切到前台（约 300ms，带切换竞态保护），DevTools 前端加载完成后再兜底激活一次，彻底避免连到后台冻结标签显示「此标签页不活跃」、Network 抓不到请求；激活完成后同时更新画面与 DevTools 两侧；`+` 输入网址回车新建、`×` 关闭（后端复用按 sid 实现，含关闭最后一个标签前补保底空白页防退出）。走后端 `/api/devtools/{port}/tabs`，远端自动加 `/remote/<主机ID>` 前缀。**直接贴 `inspector.html?ws=...` 直链**（不经过整合页）时，后端仍会注入一条同款标签栏（同样切/建/关、鉴权读 localStorage、语言热切换），保证直链也可用
   - **原生右键「复制为 Python」（中文）**：原生 Network 面板没有 Python。manager 同源代理 `panels/network/network.js` 时用唯一源码锚点注入「复制为 Python (requests)」与「复制为 Python (httpx)」两个中文菜单，调用内部 `NetworkRequest` 读取 URL/方法/头/体生成代码。幂等注入，锚点消失则静默跳过。该增强依赖 Chrome 前端内部结构，版本升级后需重新确认锚点。抓包（Network 面板）、复制 cURL、请求编辑重放等均使用原生功能
   - **标头页长值横向滚动**：原生 Network → 标头页的 Request URL 等长值用 `word-break:break-all` 折成十几行，而载荷页 DataGrid 天生带横向滚动条，观感不一致。manager 在 `inspector.html` 注入 `!important` CSS（`.row` 改 flex + `overflow-x:auto`、`.header-value` 改 `white-space:nowrap`），让超长值出横向滑块、与载荷页一致；不改 `.payload-value`，载荷页不受影响。纯样式覆盖、不改 DOM 不 hook 原生方法（与已废弃的自研增强面板划界）。由 `DT_HEADER_SCROLL=0` 关闭。该样式经真实 CSS 级联验证（`pre-wrap/break-all` → `nowrap/normal`）
@@ -383,7 +385,18 @@ MANAGER_ID=你的部署ID CONFIRM=1 bash upgrade.sh          # 非交互/CI：�
 >
 > **回滚**：升级前脚本会在 `./manager-data/rollback-<时间戳>.txt` 保存当前镜像摘要与可直接复制的 `docker tag <旧digest> <仓库>:<标签>` 命令（默认保留最近 5 份，`ROLLBACK_KEEP=N` 可调整）。回滚时执行快照里的 `docker tag` 命令，再 `docker compose up -d --remove-orphans` 并重建实例。
 >
+> **回滚优先用版本化 tag，而非 digest 快照**：快照里的 `docker tag <repo>@<digest> <repo>:<tag>` 只在**本机仍缓存着旧 digest 的镜像层**时可用；若做过 `docker image prune -a`、换过机器或旧层已被回收，这条命令会因本地找不到该 digest 而失败。更稳的做法是直接拉 GHCR 上的版本化 tag 并改 compose 指向它，例如从 158.0.8127.107 退回 .91：
+> ```bash
+> docker pull ghcr.io/forallcodesouls/cdp-browser-full:158.0.8127.91
+> docker pull ghcr.io/forallcodesouls/cdp-browser-headless:158.0.8127.91
+> # 把 compose 里 BROWSER_IMAGE_FULL / BROWSER_IMAGE_HEADLESS 改为上面的 :158.0.8127.91 tag
+> docker compose up -d --remove-orphans
+> ```
+> 注意 **manager 镜像没有版本化 tag**（CI 只对 full/headless 打版本 tag，manager 只有 `:latest`），所以 manager 回滚只能靠 digest 快照或手工 `docker pull <旧digest>`——这一点比浏览器镜像更依赖本地缓存，回滚 manager 前请确认快照文件与对应镜像层还在。
+>
 > **回滚窗口**：digest 回滚改的是本地 `:latest` 指向；若 `AUTO_PULL_IMAGES=1`（默认），定时自动更新会在下个周期把 `:latest` 重新覆盖成远端最新版，回滚因此只能维持一个检查周期。需要长期停在旧版本时，二选一：设 `AUTO_PULL_IMAGES=0` 关闭自动拉取，或把 compose 里的 `BROWSER_IMAGE_FULL` / `BROWSER_IMAGE_HEADLESS` 直接指向版本化 tag（如 `ghcr.io/forallcodesouls/cdp-browser-full:158.0.8127.91`）——后者不受 `latest` 漂移影响，是更稳的回滚目标。
+>
+> **从 581640e 或更早版本升级时的三个「看似坏了」的正常变化**：① **依赖版本跳变**——旧版本没有 `requirements.lock`、用宽松上界按安装日期取版本，升级后会精确锁到 lock 里的版本（fastapi 0.163 / starlette 0.52 / websockets 15 / uvicorn 0.55）；跨小版本后部分写接口对非法 JSON 从 500 改为 400（预期改善，不是回归）。升级前可 `pip freeze` 留档比对，异常先看 `LOG_LEVEL=DEBUG`。② **浏览器端口默认绑回环**——`BROWSER_PORTS_BIND` 默认从「全网卡」改为 `127.0.0.1`，经面板代理访问无感，但**直连宿主 9222 / VNC 的外部脚本或监控会突然连不上**；确需直连须显式设 `BROWSER_PORTS_BIND=0.0.0.0`（并自行做网络隔离），且**已存在的旧实例要删掉重建**才会采用新绑定（端口映射在创建时确定）。③ **端口 flock 锁**——新版 manager 启动会抢 `DATA_DIR/port_<端口>.lock`；若同一数据卷上已有第二个 manager，新实例会启动即退出，叠加 `restart: unless-stopped` 会反复重启刷日志，但 `docker logs` 里有直白的「端口已被占用，可能是另一个 manager 实例在运行」提示。遇到先查 `docker ps` 是否有遗留/重复的 manager，不要误判为管理器损坏。
 
 等价的手动命令（同样请先确认 `MANAGER_ID` 并核对容器列表）：
 
@@ -535,6 +548,17 @@ docker build -f Dockerfile.manager         -t ghcr.io/forallcodesouls/cdp-browse
 docker compose up -d
 ```
 
+**不用 Docker Compose、直接裸跑 manager**（开发调试 / systemd 服务场景）：依赖按 `requirements.lock` 安装后，启动命令必须显式带 WS 实现参数，与生产镜像的 CMD 保持一致：
+
+```bash
+pip install --require-hashes -r requirements.lock
+uvicorn main:app --host 0.0.0.0 --port 8000 --ws websockets-sansio
+```
+
+- `--ws websockets-sansio` 不能省：websockets≥13 已移除 legacy API，漏掉会导致 `/ws/cast`、`/ws/state`、DevTools 代理整体失效。
+- **端口预占锁**：用 uvicorn CLI 这样启动时 flock 锁会自动生效；若用 gunicorn、自定义 Python 入口或 systemd 里直接 `python -m ...` 启动（非 uvicorn CLI），需在环境变量里显式设 `MANAGER_PORT_LOCK=1`（systemd 中写 `Environment=MANAGER_PORT_LOCK=1`）才会抢锁，否则该防护不生效。
+- **docker.sock 是硬依赖**：裸跑时若所在环境没有可用的 Docker 守护进程（未挂 socket / DOCKER_HOST 不可达），manager 面板能起，但创建实例、镜像列表等 Docker 相关操作会返回 503，不能只靠 `pip install` 就当完整部署用。
+
 ## 修改后自检
 
 改完代码可以先在本地跑一遍静态检查，确认没有低级错误再提交：
@@ -613,6 +637,12 @@ curl -fsS http://127.0.0.1:8000/api/health        # 启动后探针
 | 下拉里用户数据（目录名、远端主机名）被误翻成英文 | i18n 遍历把所有中文串当 key 翻译 | 已加 `data-i18n-raw` 保护运行时数据 + 显式 `data-i18n` 标记静态项，用户数据保持原文 |
 | 老录制在不同分辨率下回放点错位置 | 旧版回放坐标按录制时的绝对像素 | 已改为按视口比例换算；老录制无比例信息时降级为原像素（兼容旧数据） |
 | 多台 manager 同 rev 时面板勾选状态来回跳 | 旧版同 rev 冲突裁决不确定 | 已改为按 host + 内容摘要确定性裁决；`/api/monitor/sids` 的 HTTP 响应新增 `host` 字段供排序，WS payload 契约不变 |
+| 批量执行报 500 / 整个请求失败 | 旧版 `targets` 传入非数组或数组里混入畸形元素时会抛异常 | 已改：`targets` 非数组返回 400「targets 必须是数组」，数组内非法元素逐条标记失败、合法目标照常执行；畸形配置不再拖垮整个批量请求 |
+| 定时任务里一条脏配置导致全部任务不跑 | 旧版单条任务的 `next_run` / `interval_sec` 畸形会让整轮停摆 | 已做归一化：坏数据只影响自身，其它正常任务照常触发 |
+| 断网时界面弹英文「Failed to fetch」 | 浏览器原生网络错误文案直接透出 | 已统一为「网络连接失败，请检查网络后重试」中文提示；业务错误文案不变 |
+| 弱网下偶尔误报「连接超时」 | 401 自动换票在超时重试时继承了已中止的请求信号 | 已修复：重试时重建请求控制器与计时，弱网换票慢不再误报超时 |
+| 多个标签页之间配置 / 监控清单被旧数据覆盖 | 各标签页持有独立内存态，后写入的旧态覆盖新值 | 已加同源 `storage` 事件同步配置 / 监控清单 / 分组 / 主题 / lastView；`apiKey` 敏感项外部变更只提示刷新、不静默替换 |
+| 键盘用户无法关闭弹窗 / 读屏软件读不到提示 | 弹窗无 dialog 语义、提示条无 live region | 全部弹窗支持 `Esc` 关闭（只关最上层、优先于输入框快捷键）并带 dialog 语义（`role="dialog"` / `aria-modal="true"`）与基础焦点管理；提示条加 `aria-live="polite"`、错误级置 `role="alert"` |
 
 查看某个 browser 容器的日志（chrome 报错现在输出到 stdout，直接用 logs 即可）：
 
@@ -655,6 +685,7 @@ docker logs --tail 100 <容器名>
 
 - **启用 `API_KEY`**：未启用时管理面板与所有管理 API 完全无需认证，而 manager 挂载了 `docker.sock`（≈宿主机 root）——任何能打开面板的人都能间接控制宿主机。在 `docker-compose.yml` 中取消 `API_KEY` 注释并设置强密钥。**`API_KEY` 只保护经 manager 代理的路由，不保护宿主机上直接发布的浏览器端口**（9222 / 5900 / 6080）；只开放 8000 给面板即可，浏览器端口无需对外。
 - **收紧 CDP/VNC 暴露面**：浏览器直连端口（CDP 9222、VNC 5900、noVNC 6080）现在默认只绑宿主回环（`BROWSER_PORTS_BIND=127.0.0.1`），面板经 manager 容器内网的代理链路不受影响。把 8000 置于带认证的反向代理之后即可对外提供面板；**不要**为了外部直连 VNC/CDP 就设 `BROWSER_PORTS_BIND=0.0.0.0`——若确有必要，须自行在网络层（防火墙 / 安全组 / VPN）限制来源，这些无鉴权端口一旦公网可达等于完全开放。
+- **注意 manager 的 8000 端口仍默认全网卡绑定**：仓库自带 `docker-compose.yml` 写的是 `8000:8000`（未指定宿主地址，Docker 默认绑 `0.0.0.0`）。浏览器端口虽然收紧到回环，但**真正能操作 `docker.sock`（≈宿主机 root）的 8000 面板端口反而全网可达**。公网部署务必把它改成 `127.0.0.1:8000:8000`（仅本机 + 反代），或在前面加带认证的反向代理；只设 `API_KEY` 而把 8000 裸绑公网仍属明确不支持的用法。
 - **跨主机聚合（SSRF 防护）**：远端 base 地址校验中，环回、链路本地与 `.internal` 主机名**默认拒绝**；私网地址默认放行（内网多 manager 是合法场景），设 `REMOTE_HOSTS_DENY_PRIVATE=1` 可额外拒绝私网段，确有环回需求（本机联调）设 `REMOTE_HOSTS_ALLOW_LOOPBACK=1`。校验对 DNS 解析出的每个 IP 逐一检查，并禁止跨到未授权目标的 3xx 重定向。**请求路径已改 fail-closed**：DNS 解析失败即拒（配置路径仍保留可用性放行），并在连接建立后用 TCP 对端 `peername` 做二次校验，堵住「初始 URL 不校验 + DNS rebinding」的绕过。
 - **全局限流**：默认开启令牌桶限流（`RATE_LIMIT_ENABLED=1`），按来源对通用接口 / 换票 / 批量执行分别限额，超限返回 429 并带 `Retry-After`。默认阈值宽松（600/300/300 次每分钟），不影响正常使用，主要防暴力枚举与长耗时接口被打爆。
 - **凭据不落日志 + 审计降噪**：审计日志写入单点统一掩码各类凭据形态；接入令牌吊销改走请求体 / 请求头（不再进 URL query）；票据化保证 URL 不携带长期 key；401/403 失败审计改为聚合（每 `AUTH_FAIL_FLUSH_EVERY` 次落一条），避免失败风暴打爆审计日志。
@@ -678,4 +709,7 @@ docker logs --tail 100 <容器名>
 - 前端 localStorage 配置项键名与旧版本**完全一致**（M-63 收敛为 `CDMP_CONST` 常量引用，存储键值一个字符未改）：升级后老用户的密钥、语言、分组、监控清单等全部照常可读。
 - 第 3+4/5 批改动说明已并入本文对应章节：后端（M-10/11/29/32/34/35/36/37/40/41/43/44/47/50/52 补充口径、`monitor_core.py` / `deps.py` 拆分、`SWALLOWED_ERRORS` 可观测性），前端（`00-shared.js` 共享层、i18n 全量 63→约 586 条、M-52/53/57 稳定性、转义统一、无障碍与响应式 CSS）。
 - 第 6/7 批（第三轮审计修复）改动说明已并入本文对应章节：后端（浏览器端口默认绑 `127.0.0.1`、`/ws/state` 纳入 WS 上限、SSRF 请求路径 fail-closed + 连接后 peername 二次校验、401/403 审计聚合、全局令牌桶限流 429 + `Retry-After`、定时任务有界并发与超时、batch/exec 60 秒预算与断连取消、端口锁 Windows 友好提示、`deps` 按包归属回退消除双实例歧义、`/api/monitor/sids` 响应新增 `host` 字段）；前端（无 key 时保留有效票据、401 换票成功自动重试且不再误报、i18n 动态下拉 `data-i18n-raw` 防误翻、回放坐标按视口比例换算、同 rev 冲突按 host + 内容摘要确定性裁决、`share.html` 接入 `00-shared.js`、devtools 同屏页 640px 响应式）；CI 与供应链（新增 `frontend-tests` job 跑 10 个 jsdom 套件、full/headless 分别读各自 Dockerfile 的 `CHROME_VERSION` 打版本化 tag、`requirements.lock` 带 570 条 sha256 且 Dockerfile.manager 启用 `--require-hashes`、镜像 digest 人工复核、回滚窗口与 apt 包漂移的已知限制）。以上默认值均保持「零配置可跑」。
-- **另行排期、本批明确不做**（如实记录，避免误认为已完成）：M-60（全 JS 收敛为 IIFE 全局命名空间）、M-61（前端加载顺序改为显式清单）、i18n 运行时拼装串的参数化翻译、640px 响应式布局的真机截图验证（当前仅有 CSS 规则与 jsdom 断言，未做真机多设备截图）。
+- 第四轮审计修复（部署侧）已并入本文对应章节：CI 增量构建判断补上 `requirements.lock` 与 `.dockerignore`（只改这两者也会触发对应镜像重建，避免 lock 更新后 manager 仍跑旧依赖）；明确浏览器镜像**仅支持 amd64/x86_64**、ARM 主机需 QEMU 或兼容方案；另补充五条真实运维口径——从旧版本升级的三个「看似坏了」的正常变化、回滚优先用 GHCR 版本化 tag（digest 快照仅本地缓存完好时可用、manager 无版本化 tag）、compose 默认 `8000:8000` 是全网卡绑定需按需收紧、裸跑完整启动命令与非 uvicorn CLI 下的 `MANAGER_PORT_LOCK=1`、`DT_PRECORE_MAX` 为硬编码常量不可配。
+- 第四轮审计修复（后端健壮性）已并入本文：批量执行接口（`batch/exec`）的 `targets` 必须是数组，传字符串 / 对象 / 数字等非数组统一返回 400「targets 必须是数组」；数组里混入的非法元素不再把整个请求崩成 500，而是逐条给出明确失败结果、合法目标照常执行。定时任务对单条数据的 `next_run` / `interval_sec` 畸形（字符串、空值）做了归一化，一条脏配置只影响它自己，不再让整轮定时任务停摆，其它任务照常触发。
+- 第四轮审计修复（前端稳定性与可访问性）已并入本文：断网 / DNS / 跨域失败时统一显示中文提示「网络连接失败，请检查网络后重试」，不再露出英文「Failed to fetch」（业务错误文案不变）；提示条容器加了 `aria-live="polite"`、错误级提示动态置 `role="alert"`，读屏软件可播报；全部弹窗支持按 `Esc` 关闭并具备 dialog 语义与基础焦点管理，`Esc` 优先于输入框快捷键拦截、且只关最上层弹窗，纯键盘用户可开关任意弹窗；弱网下 401 自动换票在超时重试时重建请求控制器与计时，不继承已中止的信号，不再因换票慢误报超时；同源多标签页之间新增 `storage` 事件同步配置 / 监控清单 / 分组 / 主题 / lastView 等状态，避免旧内存态覆盖新写入，其中 `apiKey` 属敏感项——外部变更只提示刷新、不静默替换。
+- **另行排期、本批明确不做**（如实记录，避免误认为已完成）：M-60（全 JS 收敛为 IIFE 全局命名空间）、M-61（前端加载顺序改为显式清单）、i18n 运行时拼装串的参数化翻译、640px 响应式布局的真机截图验证（当前仅有 CSS 规则与 jsdom 断言，未做真机多设备截图）；以及 **arm64 原生 Chrome for Testing 支持**（官方 arm64 包存在性未验证，本版本不做 `TARGETARCH` 分支，见「镜像精简说明」）。

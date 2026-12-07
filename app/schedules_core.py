@@ -96,11 +96,37 @@ def _schedule_run_tracked(job: dict) -> None:
             _ACTIVE["count"] = max(0, _ACTIVE["count"] - 1)
 
 
+def _job_enabled(job: dict) -> bool:
+    """显式判定启用状态：存量数据可能有 "false"/"0" 这类字符串。"""
+    enabled = job.get("enabled")
+    if isinstance(enabled, str):
+        return enabled.strip().lower() in ("1", "true", "yes", "on")
+    return bool(enabled)
+
+
+def _job_next_run(job: dict) -> float:
+    """把 next_run 归一为数字；畸形值按 0 处理，保持历史缺省到期语义。"""
+    try:
+        return float(job.get("next_run", 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _job_interval(job: dict) -> int:
+    """回写 next_run 时也要容忍单条畸形 interval_sec，不拖垮整轮合并回写。"""
+    try:
+        return max(60, int(job.get("interval_sec") or 3600))
+    except (TypeError, ValueError):
+        return 3600
+
+
 def schedule_tick() -> None:
     now = time.time()
     with SCHEDULE_LOCK:
         jobs = _m().store_load("schedules", [])
-    due = [j for j in jobs if j.get("enabled") and j.get("next_run", 0) <= now]
+    # R4-07：逐条健壮判定，单条坏数据不得让整轮 tick 抛错停摆。
+    due = [j for j in jobs
+           if isinstance(j, dict) and _job_enabled(j) and _job_next_run(j) <= now]
     submitted = []
     for job in due:
         jid = job.get("id")
@@ -125,10 +151,11 @@ def schedule_tick() -> None:
             current = _m().store_load("schedules", [])
             sub_ids = {j.get("id") for j in submitted}
             for j in current:
-                if j.get("id") in sub_ids:
-                    interval = max(60, int(j.get("interval_sec") or 3600))
-                    j["next_run"] = now + interval
-                    j["last_run"] = now
+                # 存量 schedules.json 可能混有非 dict 元素，回写阶段同样要跳过。
+                if not isinstance(j, dict) or j.get("id") not in sub_ids:
+                    continue
+                j["next_run"] = now + _job_interval(j)
+                j["last_run"] = now
             _m().store_save("schedules", current)
 
 

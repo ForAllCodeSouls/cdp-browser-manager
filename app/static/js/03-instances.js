@@ -302,8 +302,12 @@
 
         function toast(msg, type = "") {
             const t = $("toast");
-            t.textContent = msg;
+            // R4-03：断网时上游拼接的文案里可能含 "Failed to fetch" 等英文网络错误，
+            // 在唯一出口统一归一化，避免逐个调用点遗漏；业务错误与中文文案原样保留。
+            t.textContent = CDMP_SHARED.errText(msg);
             t.className = "toast show " + type;
+            // R4-04：error 语气用 alert 让读屏软件立即播报，其它语气回落 status。
+            t.setAttribute("role", type === "error" ? "alert" : "status");
             clearTimeout(t._timer);
             t._timer = setTimeout(() => t.className = "toast", 3200);
         }
