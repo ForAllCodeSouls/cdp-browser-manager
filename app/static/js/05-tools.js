@@ -466,7 +466,10 @@
                     'Python 代码</button>' +
                     '<button class="lk" onclick="openDev()"' +
                     ' title="打开同屏开发者工具：左侧浏览器画面 + 右侧原生 DevTools（F12 同款，支持复制 cURL / Python）">' +
-                    '开发者工具</button>';
+                    '开发者工具</button>' +
+                    '<button class="lk" onclick="openQuiet()"' +
+                    ' title="打开低暴露抓包：只订阅 Network 域，不启用 Runtime / Console，附带暴露度体检">' +
+                    '低暴露抓包</button>';
                 const linksHtml = '<div class="detail-links">' +
                     '<span class="lk-group"><span class="lk-label">CDP 端点</span>' + endpointLinks + '</span>' +
                     '<span class="lk-group"><span class="lk-label">工具</span>' + toolLinks + '</span>' +

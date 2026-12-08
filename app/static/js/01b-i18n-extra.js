@@ -177,6 +177,8 @@ Object.assign(I18N, {
     "已开启：新标签自动切到前台，可能干扰脚本。点击关闭": {en:"On: new tabs come to front and may disturb scripts. Click to disable", ja:"オン：新タブが前面に出てスクリプトに影響する場合があります。クリックで停止"},
     "已恢复上次关闭的标签页": {en:"Restored the last closed tab", ja:"最後に閉じたタブを復元しました"},
     "已打开同屏开发者工具": {en:"Opened side-by-side DevTools", ja:"同画面 DevTools を開きました"},
+    "低暴露抓包": {en:"Low-Exposure Capture", ja:"低露出キャプチャ"},
+    "已打开低暴露抓包": {en:"Opened low-exposure capture", ja:"低露出キャプチャを開きました"},
     "已打开的标签需手动刷新或单独注入": {en:"Already-open tabs need a manual refresh or separate injection", ja:"開いているタブは手動更新または個別注入が必要です"},
     "已接入的远程主机": {en:"Connected remote hosts", ja:"接続済みリモート ホスト"},
     "已撤销注入": {en:"Injection revoked", ja:"注入を取り消しました"},

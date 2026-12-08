@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>低暴露抓包 · 暴露度体检</title>
+<style>
+    :root {
+        --bg: #202124; --bar: #292a2d; --border: #3c4043; --text: #e8eaed;
+        --muted: #9aa0a6; --accent: #8ab4f8; --on: #3c4043;
+        --ok: #81c995; --warn: #fdd663; --danger: #f28b82;
+        --ok-bg: rgba(129,201,149,.12); --warn-bg: rgba(253,214,99,.12);
+        --danger-bg: rgba(242,139,130,.12);
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; }
+    body {
+        background: var(--bg); color: var(--text); font-size: 12px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        display: flex; flex-direction: column; overflow: hidden;
+    }
+    header {
+        display: flex; align-items: center; gap: 8px; flex: 0 0 auto; min-height: 40px;
+        padding: 6px 10px; background: var(--bar); border-bottom: 1px solid var(--border);
+        flex-wrap: wrap;
+    }
+    header .title { font-weight: 500; white-space: nowrap; }
+    header select, header button {
+        background: var(--on); color: var(--text); border: 1px solid var(--border);
+        border-radius: 6px; padding: 4px 8px; font-size: 12px; max-width: 220px;
+    }
+    header button { cursor: pointer; }
+    header button:disabled { opacity: .5; cursor: default; }
+    header .state {
+        font-size: 11px; padding: 2px 9px; border-radius: 999px;
+        background: var(--on); color: var(--muted); white-space: nowrap;
+    }
+    header .state.ok { color: var(--ok); }
+    header .state.err { color: var(--danger); }
+    .notice {
+        flex: 0 0 auto; padding: 6px 10px; background: var(--warn-bg);
+        border-bottom: 1px solid var(--border); color: var(--muted); line-height: 1.5;
+    }
+    .split { display: flex; flex: 1 1 auto; min-height: 0; }
+    .pane { flex: 1 1 50%; min-width: 0; display: flex; flex-direction: column; }
+    .pane + .pane { border-left: 1px solid var(--border); }
+    .pane h2 {
+        margin: 0; padding: 7px 10px; font-size: 12px; font-weight: 500;
+        background: var(--bar); border-bottom: 1px solid var(--border);
+        display: flex; align-items: center; gap: 8px;
+    }
+    .pane h2 .sub { color: var(--muted); font-weight: 400; }
+    .list { flex: 1 1 auto; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+    th, td { padding: 4px 8px; text-align: left; border-bottom: 1px solid var(--border);
+             overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    th { color: var(--muted); font-weight: 400; position: sticky; top: 0; background: var(--bg); }
+    td.u { width: 62%; } td.m { width: 12%; } td.s { width: 10%; } td.t { width: 16%; }
+    tbody tr { cursor: pointer; }
+    tbody tr:hover { background: var(--on); }
+    tbody tr.sel { background: var(--on); }
+    .empty { padding: 18px 10px; color: var(--muted); }
+    pre.detail {
+        margin: 0; padding: 8px 10px; flex: 0 0 auto; max-height: 34%;
+        overflow: auto; border-top: 1px solid var(--border);
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        font-size: 11px; white-space: pre-wrap; word-break: break-all; color: var(--muted);
+    }
+    .cards { flex: 1 1 auto; overflow: auto; padding: 8px 10px; }
+    .card { border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; margin-bottom: 8px; }
+    .card .hd { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+    .card .nm { font-weight: 500; font-family: ui-monospace, monospace; }
+    .card .badge { font-size: 10px; padding: 1px 8px; border-radius: 999px; }
+    .badge.low { background: var(--ok-bg); color: var(--ok); }
+    .badge.medium { background: var(--warn-bg); color: var(--warn); }
+    .badge.high { background: var(--danger-bg); color: var(--danger); }
+    .card .cmds { color: var(--muted); font-family: ui-monospace, monospace; margin-bottom: 6px; }
+    .sig { display: flex; gap: 7px; padding: 3px 0; line-height: 1.5; }
+    .sig .dot { flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%; margin-top: 5px; }
+    .sig.ok .dot { background: var(--ok); }
+    .sig.warn .dot { background: var(--warn); }
+    .sig.info .dot { background: var(--muted); }
+    .sig .txt { color: var(--muted); }
+    .sig .txt b { color: var(--text); font-weight: 500; }
+    .foot { flex: 0 0 auto; padding: 5px 10px; color: var(--muted); border-top: 1px solid var(--border); }
+    @media (max-width: 760px) {
+        .split { flex-direction: column; }
+        .pane + .pane { border-left: 0; border-top: 1px solid var(--border); }
+        .pane { flex: 1 1 50%; }
+    }
+</style>
+</head>
+<body>
+<header>
+    <span class="title">低暴露抓包 · 暴露度体检</span>
+    <select id="instSel" aria-label="选择实例"><option value="">选择实例…</option></select>
+    <select id="tabSel" aria-label="选择标签"><option value="">选择标签…</option></select>
+    <button id="btnConn" type="button">连接抓包</button>
+    <button id="btnStop" type="button" disabled>断开</button>
+    <button id="btnCheck" type="button">运行体检</button>
+    <span class="state" id="state" role="status" aria-live="polite">未连接</span>
+</header>
+<div class="notice">
+    本模式只订阅 Network 域，不启用 Runtime / Console，用于低暴露地查看请求与响应。
+    体检结论是<strong>基于 CDP 域配置的静态推断</strong>，不是「页面没有检测到你」的证明；
+    无头渲染、IP 信誉、行为时序、TLS 指纹不在检测范围内。
+</div>
+<div class="split">
+    <section class="pane">
+        <h2>网络请求 <span class="sub" id="reqCount">0 条</span></h2>
+        <div class="list">
+            <table>
+                <thead><tr><th class="u">URL</th><th class="m">方法</th><th class="s">状态</th><th class="t">类型</th></tr></thead>
+                <tbody id="reqBody"></tbody>
+            </table>
+            <div class="empty" id="reqEmpty">选择实例与标签后点「连接抓包」。</div>
+        </div>
+        <pre class="detail" id="detail" aria-live="polite">点一行可查看该请求的响应体。</pre>
+    </section>
+    <section class="pane">
+        <h2>暴露度体检 <span class="sub">按 DevTools 模式对比</span></h2>
+        <div class="cards" id="cards"><div class="empty">点「运行体检」查看各模式的风险推断。</div></div>
+    </section>
+</div>
+<div class="foot" id="foot">原有 DevTools 模式保持不变；本页为新增的并列模式。</div>
+
+<script src="/static/js/00-shared.js"></script>
+<script>
+(function () {
+    "use strict";
+    const $ = (id) => document.getElementById(id);
+    const QS = new URLSearchParams(location.search);
+    const SHARED = window.CDMP_SHARED;
+    let apiKey = QS.get("key") || "";
+    try { if (!apiKey) apiKey = localStorage.getItem(window.CDMP_CONST.STORAGE.apiKey) || ""; } catch (e) {}
+    let uiTicket = { v: QS.get("ticket") || "", exp: QS.get("ticket") ? Date.now() + 60000 : 0, ttl: 60 };
+
+    function keyQuery(url) { return SHARED.keyQuery(url, apiKey, uiTicket); }
+    function authHeaders() { return SHARED.authHeaders(apiKey); }
+    function esc(s) { return SHARED.esc(s == null ? "" : String(s)); }
+    function setState(text, cls) {
+        $("state").textContent = text;
+        $("state").className = "state" + (cls ? " " + cls : "");
+    }
+    async function refreshTicket() {
+        if (!apiKey) return;
+        try {
+            const res = await fetch("/api/ticket", { method: "POST", headers: authHeaders() });
+            if (res.ok) {
+                const d = await res.json();
+                if (d.ticket) uiTicket = { v: d.ticket, exp: Date.now() + (parseInt(d.ttl, 10) || 60) * 1000, ttl: 60 };
+            }
+        } catch (e) {}
+    }
+    // 与面板一致的请求封装：票据/密钥/401 换票重试/断网文案都走共享层。
+    async function api(url, options, timeoutMs) {
+        return SHARED.requestJson(url, options, timeoutMs, {
+            apiKey: apiKey, keyQuery: keyQuery,
+            on401: async function () {
+                if (!apiKey) return false;
+                await refreshTicket();
+                return SHARED.ticketValid(uiTicket);
+            }
+        });
+    }
+
+    let rows = [];           // {requestId, url, method, status, type, hasResponse}
+    let ws = null;
+    let cmdId = 100;
+    const pending = {};      // id -> resolve
+
+    function renderRows() {
+        const body = $("reqBody");
+        body.innerHTML = rows.map(function (r, i) {
+            return '<tr data-i="' + i + '" class="' + (r.sel ? "sel" : "") + '">' +
+                '<td class="u" title="' + esc(r.url) + '">' + esc(r.url) + "</td>" +
+                "<td>" + esc(r.method) + "</td>" +
+                "<td>" + esc(r.status) + "</td>" +
+                "<td>" + esc(r.type) + "</td></tr>";
+        }).join("");
+        $("reqEmpty").style.display = rows.length ? "none" : "block";
+        $("reqCount").textContent = rows.length + " 条";
+        Array.prototype.forEach.call(body.querySelectorAll("tr"), function (tr) {
+            tr.addEventListener("click", function () { selectRow(parseInt(tr.getAttribute("data-i"), 10)); });
+        });
+    }
+    function selectRow(i) {
+        const r = rows[i];
+        if (!r) return;
+        rows.forEach(function (x) { x.sel = false; });
+        r.sel = true;
+        renderRows();
+        if (!r.requestId || !r.hasResponse) {
+            $("detail").textContent = "该请求尚无响应体（可能仍在进行、被重定向，或为图片等无可读 body 的资源）。";
+            return;
+        }
+        $("detail").textContent = "正在读取响应体…";
+        sendCmd("Network.getResponseBody", { requestId: r.requestId }).then(function (msg) {
+            const res = msg && msg.result || {};
+            const body = res.body || "";
+            $("detail").textContent = res.base64Encoded ? "[base64] " + body.slice(0, 4000) : body.slice(0, 20000) || "(空响应体)";
+        }).catch(function (e) {
+            $("detail").textContent = "读取失败：" + SHARED.errText(e);
+        });
+    }
+    function sendCmd(method, params) {
+        return new Promise(function (resolve, reject) {
+            if (!ws || ws.readyState !== WebSocket.OPEN) { reject(new Error("未连接")); return; }
+            const id = ++cmdId;
+            pending[id] = { resolve: resolve, reject: reject };
+            ws.send(JSON.stringify({ type: "cmd", id: id, method: method, params: params || {} }));
+            setTimeout(function () {
+                if (pending[id]) { delete pending[id]; reject(new Error("请求超时")); }
+            }, 10000);
+        });
+    }
+    function onEvent(method, params) {
+        if (method === "Network.requestWillBeSent") {
+            const req = params.request || {};
+            rows.push({ requestId: params.requestId, url: req.url || "", method: req.method || "",
+                        status: "…", type: params.type || "", hasResponse: false, sel: false });
+        } else if (method === "Network.responseReceived") {
+            const r = rows.find(function (x) { return x.requestId === params.requestId; });
+            if (r) { r.status = String((params.response || {}).status || ""); r.type = params.type || r.type; r.hasResponse = true; }
+        } else if (method === "Network.loadingFailed") {
+            const r = rows.find(function (x) { return x.requestId === params.requestId; });
+            if (r) r.status = "失败";
+        } else { return; }
+        if (rows.length > 1000) rows = rows.slice(-1000);
+        renderRows();
+    }
+    function connect() {
+        const sid = $("instSel").value, tid = $("tabSel").value;
+        if (!sid || !tid) { setState("请先选实例与标签", "err"); return; }
+        disconnect();
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        const url = proto + "//" + location.host + "/ws/inspect/" + encodeURIComponent(sid) +
+            "/" + encodeURIComponent(tid) + "?domain=network-quiet";
+        try { ws = new WebSocket(keyQuery(url)); } catch (e) { setState("连接失败", "err"); return; }
+        setState("连接中…");
+        ws.onopen = function () { setState("抓包中 · 低暴露", "ok"); $("btnConn").disabled = true; $("btnStop").disabled = false; };
+        ws.onmessage = function (ev) {
+            let m;
+            try { m = JSON.parse(ev.data); } catch (e) { return; }
+            if (m.type === "event") onEvent(m.method, m.params || {});
+            else if (m.type === "result" && m.msg && pending[m.msg.id]) {
+                const p = pending[m.msg.id]; delete pending[m.msg.id];
+                if (m.msg.error) p.reject(new Error(JSON.stringify(m.msg.error))); else p.resolve(m.msg);
+            }
+        };
+        ws.onerror = function () { setState("连接出错", "err"); };
+        ws.onclose = function () { setState("已断开"); $("btnConn").disabled = false; $("btnStop").disabled = true; };
+    }
+    function disconnect() {
+        if (ws) { try { ws.close(); } catch (e) {} ws = null; }
+        Object.keys(pending).forEach(function (k) { delete pending[k]; });
+    }
+
+    async function loadInstances() {
+        const d = await api("/api/list", {}, 10000);
+        const all = d.instances || {};
+        const arr = Array.isArray(all) ? all : Object.keys(all).map(function (k) {
+            return Object.assign({ sid: k }, all[k] || {});
+        });
+        $("instSel").innerHTML = '<option value="">选择实例…</option>' + arr.map(function (i) {
+            return '<option value="' + esc(i.sid) + '">' + esc(String(i.sid).slice(0, 8)) +
+                " · " + esc(i.browser_mode || i.status || "") + "</option>";
+        }).join("");
+        return arr;
+    }
+    async function loadTabs(sid) {
+        $("tabSel").innerHTML = '<option value="">读取中…</option>';
+        if (!sid) { $("tabSel").innerHTML = '<option value="">选择标签…</option>'; return; }
+        try {
+            const d = await api("/api/instance/" + encodeURIComponent(sid) + "/targets", {}, 10000);
+            const t = d.targets || [];
+            $("tabSel").innerHTML = '<option value="">选择标签…</option>' + t.map(function (x) {
+                return '<option value="' + esc(x.id) + '">' + esc(x.title || x.url || x.id).slice(0, 60) + "</option>";
+            }).join("");
+        } catch (e) {
+            $("tabSel").innerHTML = '<option value="">读取失败</option>';
+            $("detail").textContent = SHARED.errText(e);
+        }
+    }
+    function renderCards(data) {
+        const modes = (data && data.modes) || [];
+        $("cards").innerHTML = modes.map(function (m) {
+            const sigs = (m.signals || []).map(function (s) {
+                return '<div class="sig ' + esc(s.status) + '"><span class="dot"></span>' +
+                    '<span class="txt"><b>' + esc(s.name) + "</b> · " + esc(s.detail) + "</span></div>";
+            }).join("");
+            return '<div class="card"><div class="hd"><span class="nm">' + esc(m.domain) + "</span>" +
+                '<span class="badge ' + esc(m.risk) + '">' + esc(m.risk) + "</span></div>" +
+                '<div class="cmds">' + esc((m.commands || []).join(", ")) + "</div>" + sigs + "</div>";
+        }).join("") + '<div class="foot" style="border:0;padding:6px 0">' + esc(data && data.note || "") + "</div>";
+    }
+    async function runCheck() {
+        $("cards").innerHTML = '<div class="empty">正在体检…</div>';
+        try {
+            renderCards(await api("/api/devtools/exposure", {}, 10000));
+        } catch (e) {
+            $("cards").innerHTML = '<div class="empty">体检失败：' + esc(SHARED.errText(e)) + "</div>";
+        }
+    }
+
+    $("btnConn").addEventListener("click", connect);
+    $("btnStop").addEventListener("click", disconnect);
+    $("btnCheck").addEventListener("click", runCheck);
+    $("instSel").addEventListener("change", function () { loadTabs(this.value); });
+
+    async function init() {
+        await refreshTicket();
+        try { await loadInstances(); } catch (e) { $("detail").textContent = "读取实例失败：" + SHARED.errText(e); }
+        if (QS.get("sid")) {
+            $("instSel").value = QS.get("sid");
+            await loadTabs(QS.get("sid"));
+            if (QS.get("tid")) $("tabSel").value = QS.get("tid");
+        }
+        runCheck();
+    }
+    // 暴露给 jsdom 测试：不依赖真实 WebSocket 即可验证纯逻辑。
+    window.__QUIET__ = {
+        renderRows: renderRows, onEvent: onEvent, renderCards: renderCards,
+        getRows: function () { return rows; }, setRows: function (r) { rows = r; },
+        setState: setState
+    };
+    init();
+})();
+</script>
+</body>
+</html>

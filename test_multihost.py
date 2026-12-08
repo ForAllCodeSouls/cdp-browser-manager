@@ -1539,7 +1539,15 @@ class PanelEcoAndShareTests(unittest.TestCase):
     def test_audit_fixes_cast_auth_remote_key_and_lifecycle(self):
         # 1) /cast 页面与首页/分享页一样免鉴权打开：路由注释、鉴权白名单必须一致。
         #    数据层（/api/list、/api/instance/*/cmd、/ws/cast）仍各自鉴权。
-        self.assertIn('if path in ("/", "/api/health", "/share", "/cast", "/devtools"):', self.main_src)
+        #    逐项核对白名单内容，不写死整行字面量，避免后续新增路由再次误伤。
+        wl_lines = [l for l in self.main_src.splitlines()
+                    if "if path in (" in l and '"/api/health"' in l]
+        self.assertTrue(wl_lines, "未找到 auth_exempt 的页面白名单行")
+        wl = wl_lines[0]
+        for p in ("/", "/api/health", "/share", "/cast", "/devtools"):
+            self.assertIn('"%s"' % p, wl, p + " 必须保持免鉴权")
+        # 新增的低暴露抓包页同样免鉴权；页面本身不含凭据，数据层各自鉴权。
+        self.assertIn('"/quiet"', wl)
 
         # 2) 后台 CDP 监控线程整轮 try/except：Docker 偶发异常不能让线程永久死亡。
         i = self.main_src.index("def cdp_monitor_loop():")

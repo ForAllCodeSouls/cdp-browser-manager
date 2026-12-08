@@ -790,7 +790,7 @@ def auth_exempt(path: str, method: str) -> bool:
     """
     # /cast 与 /share 一样是纯页面壳：页面本身不含数据，实例列表 / CDP 命令 /
     # 抓屏 WS 各自按 API_KEY 或分享令牌鉴权，所以页面本身免鉴权打开。
-    if path in ("/", "/api/health", "/share", "/cast", "/devtools"):
+    if path in ("/", "/api/health", "/share", "/cast", "/devtools", "/quiet"):
         return True
     if path == "/api/share/view" and method == "GET":
         return True  # 观看端没有 API_KEY，由分享令牌 + 有效期单独鉴权
@@ -3104,6 +3104,98 @@ async def devtools_page(request: Request):
     return templates.TemplateResponse(request, "devtools.html", {})
 
 
+@app.get("/quiet", response_class=HTMLResponse)
+async def quiet_page(request: Request):
+    """低暴露抓包 + 暴露度体检页（新增模式，原有 DevTools 完全不变）。
+
+    页面本身免鉴权（同 /devtools）：实例列表 / WS / 体检 API 各自按凭据鉴权。
+    """
+    return templates.TemplateResponse(request, "quiet.html", {})
+
+
+# 已知会触发页面侧序列化副作用的「高风险」域：Runtime / Log / Console / Debugger。
+_EXPOSURE_HIGH_PREFIXES = ("Runtime.enable", "Log.enable", "Console.", "Debugger.enable",
+                          "DOMDebugger.enable")
+
+
+def exposure_risk(commands: list) -> str:
+    """按启用的 CDP 域推断暴露风险（纯函数，便于测试）。
+
+    - 含 Runtime.enable / Log.enable / Debugger.enable 等 → high（V8 inspector
+      会序列化 console 参数，触发页面里挂载的 getter）。
+    - 只含 Network.* 且非空 → low（纯网络事件，页面 JS 无标准 API 可感知订阅者）。
+    - 其它组合 → medium。
+    """
+    cmds = [str(c) for c in (commands or [])]
+    if any(c.startswith(_EXPOSURE_HIGH_PREFIXES) for c in cmds):
+        return "high"
+    if cmds and all(c.startswith("Network.") for c in cmds):
+        return "low"
+    return "medium"
+
+
+def exposure_signals(commands: list) -> list:
+    """把启用的域展开成用户可读的检测项，并诚实标注哪些只能靠配置推断。"""
+    cmds = [str(c) for c in (commands or [])]
+    out = []
+    for c in cmds:
+        if c.startswith(_EXPOSURE_HIGH_PREFIXES):
+            out.append({
+                "name": c, "status": "warn",
+                "detail": "该域会让 V8 inspector 序列化 console 参数或注入调试能力，"
+                          "页面可通过 getter / binding / 时序观测到 CDP 附加",
+            })
+        elif c.startswith("Network."):
+            out.append({
+                "name": c, "status": "ok",
+                "detail": "纯网络事件通道，页面 JS 没有标准 API 可查询订阅者",
+            })
+        else:
+            out.append({
+                "name": c, "status": "info",
+                "detail": "事件型域，是否产生页面可观测副作用取决于目标页实现",
+            })
+    out.append({
+        "name": "页面侧探针", "status": "info",
+        "detail": "后端无法代跑页面侧探针；本结论只基于 CDP 域配置推断。"
+                  "经典 Error.stack getter 探针在 Chrome 138+ 已失效，"
+                  "但其它 inspector 预览副作用仍有报告",
+    })
+    return out
+
+
+@app.get("/api/devtools/exposure")
+async def api_devtools_exposure(request: Request):
+    """暴露度体检：返回各 DevTools 模式会启用哪些域、以及风险推断。
+
+    只读、不连浏览器、不启用任何域。返回的是 INSPECT_DOMAINS 的静态推断，
+    **不是「页面没有检测到你」的证明**——这一点在 signals 里明确告知用户。
+    可选 ?domain= 只返回指定模式；未指定则返回全部模式，便于对比。
+    """
+    wanted = (request.query_params.get("domain") or "").strip().lower()
+    if wanted and wanted not in INSPECT_DOMAINS:
+        raise HTTPException(status_code=400, detail="未知的 DevTools 模式")
+    domains = [wanted] if wanted else list(INSPECT_DOMAINS.keys())
+    modes = []
+    for key in domains:
+        cmds = list(INSPECT_DOMAINS[key])
+        modes.append({
+            "domain": key,
+            "commands": cmds,
+            "runtime_enabled": any(c.startswith("Runtime.enable") for c in cmds),
+            "network_enabled": any(c.startswith("Network.enable") for c in cmds),
+            "console_probe": "n/a",
+            "risk": exposure_risk(cmds),
+            "signals": exposure_signals(cmds),
+        })
+    return {
+        "modes": modes,
+        "checked_at": time.time(),
+        "note": "基于 CDP 域配置的静态推断，非页面侧实时探测；"
+                "无头渲染、IP 信誉、行为时序、TLS 指纹不在本体检范围内",
+    }
+
+
 @app.get("/api/health")
 async def api_health():
     """存活探针：面板在线且 Docker 守护进程可达。"""
@@ -4770,6 +4862,12 @@ INSPECT_DOMAINS = {
     "network": ["Network.enable", "Runtime.enable"],
     "console": ["Runtime.enable", "Log.enable"],
     "performance": ["Performance.enable"],
+    # 低暴露抓包模式：只启用 Network 域，不启用 Runtime / Log / Console。
+    # Runtime.enable 会让 V8 inspector 为每次 console.* 调用序列化参数、
+    # 触发页面里挂的 getter（经典 CDP 检测探针）；纯 Network 域无此副作用，
+    # 页面 JS 也没有标准 API 可以查询「谁订阅了 Network 域」。
+    # 这是新增项，原有四项保持一字不动。
+    "network-quiet": ["Network.enable"],
     # all：九面板共用的全功能域，启用后前端按 method 自行分发事件。
     # 只启用事件型域；Emulation/Tracing/Storage 等命令型域按需直接调用即可。
     "all": [
@@ -4855,7 +4953,7 @@ async def ws_inspect(websocket: WebSocket, sid: str, tid: str):
                 if domain == "all":
                     # 全功能模式：前端按 method 分发给九个面板，后端不再过滤。
                     keep = True
-                elif domain == "network" and method.startswith("Network."):
+                elif domain in ("network", "network-quiet") and method.startswith("Network."):
                     keep = True
                 elif domain == "console" and (
                     method in ("Runtime.consoleAPICalled", "Runtime.exceptionThrown",

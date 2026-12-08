@@ -88,6 +88,26 @@
 
         function closeDev() { switchSideView("log"); }
 
+        // 新增并列模式入口：低暴露抓包 / 暴露度体检页 /quiet。
+        // 与 openDev 相同的实例选择、票据/密钥回填，只换目标路径；
+        // 不调用 devResolveTid、不改 devSid/devTid，对原有 openDev 与 D 键零副作用。
+        async function openQuiet() {
+            const sel = instances[selectedSid];
+            if (!sel || sel.status !== CDMP_CONST.STATUS_RUNNING) { toast("请先选中一个运行中的实例"); return; }
+            const base = instancePanelBase(sel) || location.origin;
+            let url = base + "/quiet?sid=" + encodeURIComponent(sel.sid);
+            const tid = castPreferredTid || (castState && castState.sid === sel.sid ? castState.tid : "");
+            if (tid) url += "&tid=" + encodeURIComponent(tid);
+            if (apiKey) {
+                const local = base === location.origin;
+                url += "&" + (local && ticketValid() ? "ticket=" + encodeURIComponent(uiTicket.v)
+                                                     : "key=" + encodeURIComponent(apiKey));
+            }
+            const w = window.open(url, "_blank", "noopener");
+            if (!w) toast("弹窗被拦截，请允许本站点打开新窗口");
+            else toast("已打开低暴露抓包", "ok");
+        }
+
         // 原生 DevTools：复用同源代理的 inspector.html + CDP WS。
         // 本机路径 /<port>/devtools/...；远端主机路径 /remote/<host>/<port>/devtools/...。
         // 远端静态前端由通用远端 HTTP 代理转发，WS 由 remote_ws_proxy 注入远端密钥。
