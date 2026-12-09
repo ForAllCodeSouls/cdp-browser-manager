@@ -27,6 +27,22 @@
 
 三种方式的 CDP 端口都是容器内 9222，外部客户端的连接方式完全一致。版本号分别在 `Dockerfile.browser` 和 `Dockerfile.browser-headless` 顶部的 `CHROME_VERSION` 中锁定：需要单独升级某个内核就只改对应文件；想保持一致就两处一起改。CI 会分别构建推送，互不影响。
 
+### 启动器：chrome 直接启动 / pydoll 启动（可选）
+
+三种内核各有两种「谁来把浏览器拉起来」的方式，新建弹窗里可选、逐实例生效：
+
+| 启动器 | 说明 |
+|---|---|
+| `chrome`（默认） | `start.sh` 直接启动 chrome 二进制，与之前版本的行为完全一致 |
+| `pydoll` | 容器内用 [pydoll](https://pydoll.tech/docs/zh/) 这个 Python CDP 库启动**同一个** chrome 二进制 |
+
+两种启动器的 CDP 端口、启动参数、协议完全一致，外部程序的连接方式一点不变——换的只是「谁启动进程」。`pydoll` 的差别集中在启动阶段：它不加 `--enable-automation`，就绪探测只发浏览器级 `Browser.getVersion`，不会为了探活而启用 `Runtime` 域。代价是两份 browser 镜像要多装一套 Python 运行时（各增加约 40–60 MB），所以做成可选开关，默认仍是 `chrome`；没有这个选项需求的部署可以完全不管它。
+
+- 接口参数：`browser_launcher`，取值 `chrome` / `pydoll`，不传即 `chrome`；容器 label `cdp.browser.launcher` 记录选择，manager 重启后按它还原，实例徽章上会多一个 `pydoll` 标记。
+- 兜底：镜像里没有 `python3`、或没装 `pydoll-python` 时，`start.sh` 打一条 `WARN` 后回退为直接启动，实例不会因为这个可选开关起不来。
+- 排障：pydoll 会把 chrome 的 stdout 丢到 `/dev/null`、stderr 收进自己的 debug 日志，默认看不到。要看原始输出就给容器加环境变量 `PYDOLL_VERBOSE=1`（`docker run -e PYDOLL_VERBOSE=1 ...`），或把该实例改回 `chrome` 启动器。
+- 版本：Dockerfile 里的 `PYDOLL_VERSION` 与 CI（`.github/workflows/docker-build.yml`）用的 `pydoll-python` 严格一致，升级时两处一起改。
+
 > **为什么容器里多了一层 socat 转发**：Chrome 136+ 起把 DevTools 强制绑在 `127.0.0.1`，`--remote-debugging-address=0.0.0.0` 在 148+ 已被完全忽略。若让 Chrome 直接监听 9222，manager 从容器外网桥 IP 访问会超时（表现为「CDP 未响应 / 画面无法连接 / targets 502」）。因此 `start.sh` 让 Chrome 只监听容器内 9223，再由 socat 把 `0.0.0.0:9222` 透明转发到 `127.0.0.1:9223`，对 manager 和外部客户端仍是 9222，完全无感。两份 browser 镜像都内置了 socat。
 
 > **为什么浏览器容器要和 manager 同网**：`docker compose` 会为项目自动创建专属 bridge 网络，而 manager 通过 Docker API 创建的浏览器容器默认落在 `bridge`。两个不同 bridge 网络被 Docker 的隔离规则阻断，manager 按容器 IP 访问 CDP 会**超时**（不是拒绝连接），同样表现为 targets 502 / 抓屏不可用。现在创建实例时会把浏览器容器加入 manager 所在网络；manager 启动后还会自动把**历史遗留实例**补进该网络（每 30 秒检查一次，幂等），因此只需更新 manager 一次，旧实例也会自愈，不必删了重建。诊断接口 `/api/instance/{sid}/diag` 会返回 `manager_network` 与 `container_networks` 便于核对。
@@ -264,6 +280,11 @@ curl -X POST http://你的IP:8000/instance/new \
 curl -X POST http://你的IP:8000/instance/new \
   -H 'Content-Type: application/json' \
   -d '{"browser_mode":"headless-new"}'
+
+# 用 pydoll 启动器起一个新无头实例（镜像需支持 pydoll；其余参数与上面完全一致）
+curl -X POST http://你的IP:8000/instance/new \
+  -H 'Content-Type: application/json' \
+  -d '{"browser_mode":"headless-new","browser_launcher":"pydoll"}'
 
 # 列出所有持久目录
 curl http://你的IP:8000/api/profiles

@@ -312,6 +312,14 @@
                 </select>
                 <div class="hint">三种方式的 CDP 端口与协议完全一致，外部程序连接方式不变。两种无头都会自动隐藏 HeadlessChrome 身份；都不提供 VNC。</div>
             </div>
+            <div class="row">
+                <label for="createLauncher">浏览器启动器</label>
+                <select id="createLauncher">
+                    <option value="chrome">Chrome 直接启动 — 默认，与之前完全一致</option>
+                    <option value="pydoll">pydoll 启动 — 用容器内 pydoll 拉起同一个 Chrome</option>
+                </select>
+                <div class="hint">只决定谁把浏览器拉起来：CDP 端口、启动参数、协议完全一致，外部程序连接方式不变。pydoll 需要镜像内已装 python3 + pydoll，缺失时自动回退为直接启动。</div>
+            </div>
             <div class="row" id="modeRow">
                 <label for="createMode">持久目录来源</label>
                 <select id="createMode" onchange="onModeChange()">

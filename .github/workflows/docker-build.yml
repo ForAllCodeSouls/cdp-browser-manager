@@ -16,7 +16,8 @@ jobs:
   # 关键：按文件变更决定要不要重打镜像。
   # 过去每次 push（哪怕只改 README）都会重打 full/headless，manifest digest 随之变化，
   # 面板后台检测到「本地 != 远端」就亮红点——其实浏览器内容根本没变，属于假更新。
-  # 现在浏览器镜像只依赖各自的 Dockerfile 和 start.sh，其它改动一律跳过，digest 保持稳定。
+  # 现在浏览器镜像只依赖各自的 Dockerfile、start.sh 与 pydoll_start.py，
+  # 其它改动一律跳过，digest 保持稳定。
   changes:
     name: 检测镜像输入是否变更
     runs-on: ubuntu-latest
@@ -60,8 +61,8 @@ jobs:
           # 避免改无头 Dockerfile 误触发 full 重建（第一次实战正是靠这个区分）。
           # 只改 README / test_* 等文件三项全 false 的行为保持不变。
           echo "$CHANGED" | grep -qE '^(Dockerfile\.manager|requirements\.txt|requirements\.lock|app/|\.dockerignore$)' && m=true || true
-          echo "$CHANGED" | grep -qE '^(Dockerfile\.browser$|start\.sh$|\.dockerignore$)' && f=true || true
-          echo "$CHANGED" | grep -qE '^(Dockerfile\.browser-headless$|start\.sh$|\.dockerignore$)' && h=true || true
+          echo "$CHANGED" | grep -qE '^(Dockerfile\.browser$|start\.sh$|pydoll_start\.py$|\.dockerignore$)' && f=true || true
+          echo "$CHANGED" | grep -qE '^(Dockerfile\.browser-headless$|start\.sh$|pydoll_start\.py$|\.dockerignore$)' && h=true || true
           echo "manager=$m" >> "$GITHUB_OUTPUT"
           echo "full=$f" >> "$GITHUB_OUTPUT"
           echo "headless=$h" >> "$GITHUB_OUTPUT"
@@ -294,6 +295,69 @@ jobs:
         if: always()
         run: docker rm -f cdp-ci-${{ matrix.mode }} || true
 
+  # 启动器冒烟：真实跑一遍 BROWSER_LAUNCHER=pydoll（镜像内 python3 + pydoll）。
+  # 只验证「pydoll 能把同一个 chrome 拉起来、CDP 可连、没有静默回退成 chrome」，
+  # 不重复跑全量库测试。缺了这个 job，启动器只能在有 Docker 的机器上靠人工验。
+  pydoll-launcher-smoke:
+    name: pydoll 启动器冒烟
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      # Action pin：docker/login-action v3 @ c94ce9fb468520275223c153574b00df6fe4bcc9
+      - name: Login GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull browser image
+        run: docker pull ghcr.io/forallcodesouls/cdp-browser-full:latest
+
+      - name: Start with pydoll launcher
+        run: |
+          docker run -d --name cdp-ci-pydoll \
+            --shm-size=512m \
+            -e BROWSER_MODE=full \
+            -e BROWSER_LAUNCHER=pydoll \
+            -p 127.0.0.1:9222:9222 \
+            ghcr.io/forallcodesouls/cdp-browser-full:latest
+
+      - name: Assert launcher really used (no silent fallback)
+        run: |
+          for i in $(seq 1 60); do
+            docker logs cdp-ci-pydoll 2>&1 | grep -q "pydoll launcher: browser up" && break
+            sleep 1
+          done
+          docker logs cdp-ci-pydoll
+          if docker logs cdp-ci-pydoll 2>&1 | grep -q "回退为 chrome 直接启动"; then
+            echo "FATAL: pydoll 不可用，已静默回退成 chrome 直接启动" >&2
+            exit 1
+          fi
+          docker logs cdp-ci-pydoll 2>&1 | grep -q "launcher=pydoll" \
+            || { echo "FATAL: 启动日志里 launcher 不是 pydoll" >&2; exit 1; }
+          docker logs cdp-ci-pydoll 2>&1 | grep -q "pydoll launcher: browser up" \
+            || { echo "FATAL: pydoll 未成功拉起浏览器" >&2; exit 1; }
+
+      - name: Wait for CDP behind socat
+        run: |
+          for i in $(seq 1 90); do
+            if curl -fsS --noproxy '*' http://127.0.0.1:9222/json/version >/dev/null; then
+              echo "cdp ready (pydoll launcher)"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs cdp-ci-pydoll
+          exit 1
+
+      - name: Cleanup
+        if: always()
+        run: docker rm -f cdp-ci-pydoll || true
+
   # 纯源码测试：不依赖镜像构建，也不启动任何浏览器容器。
   # 用 mock 远端 manager 验证多主机聚合代理与 API_KEY 鉴权。
   multihost-tests:
@@ -326,6 +390,10 @@ jobs:
 
       - name: Run multihost / auth tests
         run: python test_multihost.py
+
+      # 启动器契约（默认 chrome 不变 / pydoll 参数剔除 / 缺依赖回退 / 镜像与 CI 版本一致）。
+      - name: Run browser launcher contract tests
+        run: python test_browser_launcher.py
 
   # R3-02：前端 jsdom 自检纳入 CI（此前 10 套件 280 项零门禁）。
   # 纯源码测试：不依赖镜像、不启动浏览器容器，任何 push 都跑。

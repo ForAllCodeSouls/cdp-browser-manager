@@ -249,6 +249,7 @@
             const config = {
                 profile_mode: $("createMode") ? $("createMode").value : "new",
                 browser_mode: $("createBrowser") ? $("createBrowser").value : "full",
+                browser_launcher: $("createLauncher") ? $("createLauncher").value : "chrome",
                 quality: settings.quality, snapRate: settings.snapRate,
                 captureMode: settings.captureMode, proxy: $("createProxy") ? $("createProxy").value : "",
             };
@@ -265,6 +266,7 @@
                 const c = t.config || {};
                 if ($("createMode") && c.profile_mode) $("createMode").value = c.profile_mode;
                 if ($("createBrowser") && c.browser_mode) $("createBrowser").value = c.browser_mode;
+                if ($("createLauncher") && c.browser_launcher) $("createLauncher").value = c.browser_launcher;
                 if ($("createProxy") && c.proxy != null) $("createProxy").value = c.proxy;
                 if (c.quality) setQuality(c.quality);
                 if (c.snapRate) setSnapRate(c.snapRate);

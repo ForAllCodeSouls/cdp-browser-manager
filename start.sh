@@ -8,6 +8,9 @@
 # 用户目录两种模式（由 manager 通过 PROFILE_DIR 环境变量指定）：
 #   临时模式：PROFILE_DIR=/tmp/cdp-profile        —— 容器删除即清理
 #   持久模式：PROFILE_DIR=/cdp-profile（挂载卷）  —— 容器删除后数据保留
+# 浏览器启动器由 BROWSER_LAUNCHER 决定（默认 chrome，行为与历史版本完全一致）：
+#   chrome : 本脚本直接启动 chrome 二进制
+#   pydoll : 用容器内 pydoll（Python CDP 库）启动同一个 chrome，参数/端口/协议不变
 # 不使用 set -e：某个后台服务失败时不应导致浏览器永不启动。
 
 BROWSER_MODE="${BROWSER_MODE:-full}"
@@ -21,9 +24,31 @@ else
     CHROME_BIN=/usr/bin/chrome
 fi
 
+# 启动器选择：只决定「谁把 chrome 拉起来」，CDP 端口/参数/协议完全一致。
+# pydoll 是纯优化选项，缺 python3 或没装 pydoll 时回退为直接启动并打日志，
+# 不让一个可选开关把实例彻底起不来。
+BROWSER_LAUNCHER="${BROWSER_LAUNCHER:-chrome}"
+case "$BROWSER_LAUNCHER" in
+    pydoll) ;;
+    *) BROWSER_LAUNCHER=chrome ;;
+esac
+PYDOLL_SCRIPT=/app/pydoll_start.py
+if [ "$BROWSER_LAUNCHER" = "pydoll" ]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "WARN: BROWSER_LAUNCHER=pydoll 但镜像内没有 python3，回退为 chrome 直接启动" >&2
+        BROWSER_LAUNCHER=chrome
+    elif [ ! -f "$PYDOLL_SCRIPT" ]; then
+        echo "WARN: 找不到 $PYDOLL_SCRIPT，回退为 chrome 直接启动" >&2
+        BROWSER_LAUNCHER=chrome
+    elif ! python3 -c "import pydoll.browser.chromium" >/dev/null 2>&1; then
+        echo "WARN: python3 无法 import pydoll（镜像未装 pydoll-python），回退为 chrome 直接启动" >&2
+        BROWSER_LAUNCHER=chrome
+    fi
+fi
+
 # 启动自检：直接打到 stdout，让 manager 的实例日志/全局日志能看到。
 # 之前 chrome 报错被重定向进文件，崩溃时只剩 exit 127 无从排查。
-echo "=== browser start: mode=$BROWSER_MODE bin=$CHROME_BIN ==="
+echo "=== browser start: mode=$BROWSER_MODE bin=$CHROME_BIN launcher=$BROWSER_LAUNCHER ==="
 # headless-new 依赖完整 Chrome；headless 镜像只装了 chrome-headless-shell，
 # 若不在此处明确报错，manager 只能看到 exit 127 并无限重启。
 if [ "$BROWSER_MODE" = "headless-new" ] && [ ! -e "$CHROME_BIN" ]; then
@@ -57,6 +82,7 @@ mkdir -p "$PROFILE_DIR"
 cleanup() {
     pkill -f "/opt/chrome-linux64/chrome" 2>/dev/null || true
     pkill -f "/opt/chrome-headless-shell-linux64/chrome-headless-shell" 2>/dev/null || true
+    pkill -f "pydoll_start.py" 2>/dev/null || true
     pkill -f "socat" 2>/dev/null || true
     pkill -f "x11vnc" 2>/dev/null || true
     pkill -f "websockify" 2>/dev/null || true
@@ -168,7 +194,25 @@ fi
 # 关键：不要把 chrome 输出重定向到文件。之前写进 /tmp/chromium.log 导致
 # docker logs / 全局日志看不到任何报错，崩溃时只显示 exit 127 却查不到原因。
 # 直接输出到 stdout/stderr，让 manager 的实例日志接口能拿到真实错误。
-"$CHROME_BIN" "${CHROME_ARGS[@]}" about:blank &
+if [ "$BROWSER_LAUNCHER" = "pydoll" ]; then
+    # pydoll 自己注入 --remote-debugging-port（见 PYDOLL_PORT），清单里必须剔除旧值。
+    # 参数清单走文件而不是环境变量：引号/空格/等号在参数里很常见，文件按行传最稳。
+    : > /tmp/pydoll_chrome_args.txt
+    for _arg in "${CHROME_ARGS[@]}"; do
+        case "$_arg" in
+            --remote-debugging-port=*) continue ;;
+        esac
+        printf '%s\n' "$_arg" >> /tmp/pydoll_chrome_args.txt
+    done
+    # 用真实路径启动：cleanup() 里的 pkill 模式匹配的是 /opt/... 全路径。
+    PYDOLL_BIN="$(readlink -f "$CHROME_BIN" 2>/dev/null || echo "$CHROME_BIN")"
+    export PYDOLL_BIN
+    export PYDOLL_PORT="$CDP_LISTEN_PORT"
+    echo "pydoll launch: bin=$PYDOLL_BIN port=$PYDOLL_PORT args=$(wc -l < /tmp/pydoll_chrome_args.txt)"
+    python3 "$PYDOLL_SCRIPT" &
+else
+    "$CHROME_BIN" "${CHROME_ARGS[@]}" about:blank &
+fi
 
 # 5) CDP 端口转发：0.0.0.0:9222 -> 127.0.0.1:9223。
 # 等 Chrome 起一会儿再连，socat 会在上游未就绪时自动重试，不会因短暂失败退出。

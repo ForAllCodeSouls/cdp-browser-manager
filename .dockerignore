@@ -1,6 +1,6 @@
 # .dockerignore（M-14/D02）：对三个 Dockerfile 的构建上下文统一收口。
 # 目标：密钥/运行时数据绝不进镜像层；减小 context 体积；排除本地开发垃圾。
-# 注意：三个镜像只 COPY requirements*.txt、app/、start.sh——其余一概可排除。
+# 注意：三个镜像只 COPY requirements*.txt、app/、start.sh、pydoll_start.py——其余一概可排除。
 
 # ===== 密钥与运行时数据：绝不进镜像层 =====
 # 本地裸跑过 manager 后这些文件会落在 app/data/（含远端 API_KEY、接入令牌、审计日志）

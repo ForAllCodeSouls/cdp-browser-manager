@@ -228,6 +228,8 @@
                 if (!profileName) { toast("没有可复用的目录，请先新建持久目录", "error"); return; }
             }
             const browserMode = $("createBrowser").value;
+            // 启动器只影响容器内谁拉起 chrome；老索引页可能没有这个下拉，兜底 chrome。
+            const browserLauncher = $("createLauncher") ? $("createLauncher").value : "chrome";
             const createHost = $("createHost") ? $("createHost").value : CDMP_CONST.HOST_LOCAL;
             setBusy(true);
             const btn = $("btnConfirmCreate");
@@ -266,6 +268,7 @@
                             profile_mode: profileMode,
                             profile_name: profileName,
                             browser_mode: browserMode,
+                            browser_launcher: browserLauncher,
                             // VNC 刷新档全局统一，服务端用持久化的档位创建，不再随请求传。
                             host: createHost,
                             proxy: ($("createProxy") ? $("createProxy").value.trim() : ""),
@@ -436,9 +439,16 @@
         }
 
         function kernelBadge(i) {
-            if (i.browser_mode === "headless") return '<span class="badge headless">老无头</span>';
-            if (i.browser_mode === "headless-new") return '<span class="badge headless">新无头</span>';
-            return '<span class="badge full">完整内核</span>';
+            let html;
+            if (i.browser_mode === "headless") html = '<span class="badge headless">老无头</span>';
+            else if (i.browser_mode === "headless-new") html = '<span class="badge headless">新无头</span>';
+            else html = '<span class="badge full">完整内核</span>';
+            // 只有非默认启动器才多挂一个徽章：多数实例仍是 chrome 直接启动，不占视觉。
+            if (i.browser_launcher === "pydoll") {
+                html += '<span class="badge pydoll" title="容器内由 pydoll 启动浏览器：' +
+                    '端口/参数/协议与直接启动完全一致">pydoll</span>';
+            }
+            return html;
         }
 
         function setBusy(v) {

@@ -60,8 +60,25 @@ RUN apt update \
 
 WORKDIR /app
 
+# 可选启动器（BROWSER_LAUNCHER=pydoll）：用 pydoll 这个 Python CDP 库启动同一个 chrome。
+# 默认启动器仍是上面的 chrome 直接启动，这一段只多加一个可选能力（约 60 MB）。
+# 版本与 .github/workflows/docker-build.yml 里 CI 用的 pydoll-python 严格一致；
+# 依赖全是预编译 wheel（aiohttp / pydantic / websockets / aiofiles），无需编译工具链。
+# 装完立刻 import 一次做构建期自检：装坏了在这里就红，不会带到运行期。
+ARG PYDOLL_VERSION=3.0.1
+RUN apt update \
+ && apt install -y --no-install-recommends python3 python3-pip \
+ && pip3 install --no-cache-dir --retries 3 --timeout 30 --break-system-packages \
+      "pydoll-python==${PYDOLL_VERSION}" \
+ && python3 -c "import pydoll.browser.chromium" \
+ && apt purge -y python3-pip \
+ && apt autoremove -y \
+ && apt clean \
+ && rm -rf /var/lib/apt/lists/* /root/.cache /usr/share/doc/* /usr/share/man/*
+
 COPY start.sh /app/start.sh
-RUN sed -i 's/\r$//' /app/start.sh && chmod +x /app/start.sh
+COPY pydoll_start.py /app/pydoll_start.py
+RUN sed -i 's/\r$//' /app/start.sh /app/pydoll_start.py && chmod +x /app/start.sh /app/pydoll_start.py
 
 EXPOSE 9222 5900 6080
 

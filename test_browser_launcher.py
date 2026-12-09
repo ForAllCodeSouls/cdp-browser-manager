@@ -1,0 +1,470 @@
+"""启动器（chrome / pydoll）契约测试。
+
+`BROWSER_LAUNCHER` 只决定容器内「谁把 chrome 二进制拉起来」：CDP 端口、启动参数、
+协议完全一致。本测试盯住三件事——默认行为一字不变、pydoll 选项真的接通、缺依赖不炸。
+
+覆盖五层：
+  1. 后端：默认值、归一化、环境变量/label 透传、restore 还原、/instance/new 校验与远端转发
+  2. start.sh：默认分支不变、pydoll 分支剔除端口参数（真跑一遍生成逻辑）、缺依赖回退
+  3. pydoll_start.py：参数清单过滤/补初始页、不加 --enable-automation、先关连接再等信号、看门狗
+  4. Dockerfile：两份 browser 镜像都装 python3 + pydoll 并 COPY 启动器，版本与 CI 一致
+  5. 前端：新建弹窗下拉、提交字段、模板读写、徽章、i18n 词条
+
+运行：python -m unittest test_browser_launcher -v
+"""
+
+import asyncio
+import importlib
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent
+DATA_TMP = tempfile.mkdtemp(prefix="cdp-launcher-test-")
+os.environ["DATA_DIR"] = DATA_TMP
+os.environ.pop("API_KEY", None)
+sys.path.insert(0, str(ROOT / "app"))
+sys.path.insert(0, str(ROOT))
+
+try:
+    from fastapi.testclient import TestClient
+except ImportError:  # pragma: no cover
+    TestClient = None
+
+
+def _import_main():
+    with mock.patch("docker.from_env", return_value=mock.MagicMock()), \
+            mock.patch("threading.Thread.start", lambda self: None):
+        import main as appmain
+        importlib.reload(appmain)
+    return appmain
+
+
+APPMain = _import_main()
+
+
+def _read(*parts):
+    return (ROOT.joinpath(*parts)).read_text(encoding="utf-8")
+
+
+# --------------------------------------------------------------- 后端：常量与归一化
+class LauncherConstantTests(unittest.TestCase):
+    def test_valid_launchers(self):
+        self.assertEqual(APPMain.VALID_BROWSER_LAUNCHERS, ("chrome", "pydoll"))
+        self.assertEqual(APPMain.DEFAULT_BROWSER_LAUNCHER, "chrome")
+
+    def test_normalize(self):
+        norm = APPMain.normalize_browser_launcher
+        self.assertEqual(norm("pydoll"), "pydoll")
+        self.assertEqual(norm(" PYDOLL "), "pydoll")
+        self.assertEqual(norm(""), "chrome")
+        self.assertEqual(norm(None), "chrome")
+        self.assertEqual(norm("selenium"), "chrome")
+        self.assertEqual(norm(123), "chrome")
+
+    def test_label_name(self):
+        self.assertEqual(APPMain.BROWSER_LAUNCHER_LABEL, "cdp.browser.launcher")
+
+
+# --------------------------------------------------------------- 后端：创建实例透传
+class StartInstanceLauncherTests(unittest.TestCase):
+    def _capture(self, **kwargs):
+        captured = {}
+
+        def fake_run(image, **kw):
+            captured["image"] = image
+            captured["env"] = kw.get("environment")
+            captured["labels"] = kw.get("labels")
+            c = mock.MagicMock()
+            c.id = "cid-launcher"
+            c.name = "cdpb-launcher"
+            c.status = "created"
+            return c
+
+        with mock.patch.object(APPMain, "ensure_image_available"), \
+                mock.patch.object(APPMain, "collect_used_ports",
+                                  return_value={"debug": set(), "vnc": set(), "novnc": set()}), \
+                mock.patch.object(APPMain, "manager_network", return_value=""), \
+                mock.patch.object(APPMain.client.containers, "run", side_effect=fake_run):
+            info = APPMain.start_browser_instance("sid-launcher-test", **kwargs)
+        APPMain.INSTANCES.pop("sid-launcher-test", None)
+        return captured, info
+
+    def test_default_is_chrome_everywhere(self):
+        captured, info = self._capture(browser_mode="headless")
+        self.assertEqual(captured["env"]["BROWSER_LAUNCHER"], "chrome")
+        self.assertEqual(captured["labels"][APPMain.BROWSER_LAUNCHER_LABEL], "chrome")
+        self.assertEqual(info["browser_launcher"], "chrome")
+
+    def test_pydoll_passed_through(self):
+        captured, info = self._capture(browser_mode="headless", browser_launcher="pydoll")
+        self.assertEqual(captured["env"]["BROWSER_LAUNCHER"], "pydoll")
+        self.assertEqual(captured["labels"][APPMain.BROWSER_LAUNCHER_LABEL], "pydoll")
+        self.assertEqual(info["browser_launcher"], "pydoll")
+
+    def test_invalid_launcher_falls_back(self):
+        captured, info = self._capture(browser_mode="headless", browser_launcher="nonsense")
+        self.assertEqual(captured["env"]["BROWSER_LAUNCHER"], "chrome")
+        self.assertEqual(info["browser_launcher"], "chrome")
+
+    def test_existing_env_and_labels_untouched(self):
+        """加启动器不能动内核、目录、VNC 档位这些既有字段。"""
+        captured, _ = self._capture(
+            profile_mode="ephemeral", browser_mode="full", vnc_refresh="fast",
+            proxy="http://1.2.3.4:8080", browser_launcher="pydoll",
+        )
+        env = captured["env"]
+        self.assertEqual(env["BROWSER_MODE"], "full")
+        self.assertEqual(env["PROFILE_DIR"], "/tmp/cdp-profile")
+        self.assertEqual(env["BROWSER_PROXY"], "http://1.2.3.4:8080")
+        self.assertEqual(env["VNC_WAIT"], "10")
+        self.assertEqual(captured["labels"][APPMain.BROWSER_MODE_LABEL], "full")
+        self.assertEqual(captured["labels"][APPMain.VNC_REFRESH_LABEL], "fast")
+
+
+# --------------------------------------------------------------- 后端：重启还原
+class RestoreLauncherTests(unittest.TestCase):
+    def _restore_with(self, labels):
+        c = mock.MagicMock()
+        c.labels = labels
+        c.id = "cid-restore"
+        c.name = "cdpb-restore"
+        c.status = "running"
+        c.attrs = {"NetworkSettings": {"Ports": {}}}
+        ports = {"debug_port": 9222, "vnc_port": 5900, "novnc_port": 6080}
+        with mock.patch.object(APPMain.client.containers, "list", return_value=[c]), \
+                mock.patch.object(APPMain, "parse_ports", return_value=ports), \
+                mock.patch.object(APPMain, "container_created_at", return_value=1.0), \
+                mock.patch.object(APPMain, "get_global_vnc_refresh", return_value="standard"):
+            APPMain.restore_instances()
+        item = APPMain.INSTANCES.pop("sid-restore", None)
+        return item
+
+    def test_restores_pydoll_from_label(self):
+        item = self._restore_with({
+            "cdp.sid": "sid-restore",
+            APPMain.BROWSER_MODE_LABEL: "full",
+            APPMain.BROWSER_LAUNCHER_LABEL: "pydoll",
+        })
+        self.assertEqual(item["browser_launcher"], "pydoll")
+
+    def test_old_container_without_label_defaults_to_chrome(self):
+        item = self._restore_with({"cdp.sid": "sid-restore", APPMain.BROWSER_MODE_LABEL: "full"})
+        self.assertEqual(item["browser_launcher"], "chrome")
+
+
+# --------------------------------------------------------------- 后端：/instance/new
+@unittest.skipUnless(TestClient is not None, "需要安装 fastapi / httpx")
+class NewInstanceApiTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(APPMain.app)
+
+    def test_rejects_unknown_launcher(self):
+        r = self.client.post("/instance/new", json={"browser_launcher": "selenium"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("browser_launcher", r.text)
+
+    def _post_and_capture(self, payload):
+        captured = {}
+
+        def fake_start(*args, **kwargs):
+            captured["args"] = args
+            return {"sid": "sid-api", "debug_port": 9222, "browser_mode": "headless",
+                    "browser_launcher": "pydoll", "cdp_ready": False}
+
+        with mock.patch.object(APPMain, "start_browser_instance", side_effect=fake_start):
+            r = self.client.post("/instance/new", json=payload)
+        return r, captured
+
+    def test_default_launcher_is_chrome(self):
+        r, captured = self._post_and_capture({"browser_mode": "headless"})
+        self.assertEqual(r.status_code, 200, r.text)
+        # 位置参数顺序：(sid, profile_mode, profile_name, browser_mode, vnc_refresh, proxy, launcher)
+        self.assertEqual(captured["args"][6], "chrome")
+
+    def test_pydoll_launcher_passed_positionally(self):
+        r, captured = self._post_and_capture(
+            {"browser_mode": "headless", "browser_launcher": "pydoll"}
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(captured["args"][6], "pydoll")
+
+    def test_remote_forwards_launcher(self):
+        sent = {}
+
+        def fake_remote(host, path, method="GET", payload=None, timeout=30.0):
+            sent["payload"] = payload
+            return 200, b'{"sid": "remote-sid"}', "application/json"
+
+        host = {"id": "h1", "name": "H1", "base": "http://10.0.0.9:8000", "key": ""}
+        with mock.patch.object(APPMain, "get_remote", return_value=host), \
+                mock.patch.object(APPMain, "remote_request", side_effect=fake_remote), \
+                mock.patch.object(APPMain, "remote_view", return_value={"sid": "remote-sid"}):
+            r = self.client.post(
+                "/instance/new", json={"host": "h1", "browser_launcher": "pydoll"}
+            )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(sent["payload"]["browser_launcher"], "pydoll")
+
+
+# --------------------------------------------------------------- start.sh
+class StartScriptLauncherTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.src = _read("start.sh")
+
+    def test_default_launcher_is_chrome(self):
+        self.assertIn('BROWSER_LAUNCHER="${BROWSER_LAUNCHER:-chrome}"', self.src)
+
+    def test_chrome_branch_kept_verbatim(self):
+        """默认分支必须还是原来那一行：参数数组 + about:blank，一个字都不改。"""
+        self.assertIn('"$CHROME_BIN" "${CHROME_ARGS[@]}" about:blank &', self.src)
+
+    def test_pydoll_branch_wiring(self):
+        self.assertIn('/tmp/pydoll_chrome_args.txt', self.src)
+        self.assertIn('PYDOLL_SCRIPT=/app/pydoll_start.py', self.src)
+        self.assertIn('export PYDOLL_PORT="$CDP_LISTEN_PORT"', self.src)
+        self.assertIn('python3 "$PYDOLL_SCRIPT" &', self.src)
+
+    def test_missing_deps_fall_back_to_chrome(self):
+        # 三条回退分支：无 python3 / 无启动器脚本 / 装不上 pydoll，都要告警并回退
+        self.assertEqual(self.src.count("回退为 chrome 直接启动"), 3)
+        self.assertEqual(self.src.count("echo \"WARN:"), 3)
+        self.assertIn("command -v python3", self.src)
+        self.assertIn("import pydoll.browser.chromium", self.src)
+
+    def test_cleanup_kills_launcher(self):
+        self.assertIn('pkill -f "pydoll_start.py"', self.src)
+
+    def test_socat_forward_and_wait_kept(self):
+        self.assertIn('socat TCP-LISTEN:"$CDP_PUBLIC_PORT"', self.src)
+        self.assertIn("wait -n", self.src)
+
+    @unittest.skipUnless(shutil.which("bash"), "需要 bash 才能实测参数清单生成")
+    def test_arg_file_excludes_debug_port(self):
+        """把 start.sh 里真实的 CHROME_ARGS 定义和写文件循环原样跑一遍。"""
+        src = self.src
+        arr_start = src.index("CHROME_ARGS=(")
+        arr_end = src.index("\n)\n", arr_start) + 3
+        gen_start = src.index(": > /tmp/pydoll_chrome_args.txt")
+        gen_end = src.index("done", gen_start) + len("done")
+
+        out = Path(tempfile.mkdtemp(prefix="cdp-args-")) / "args.txt"
+        block = src[arr_start:arr_end]
+        gen = src[gen_start:gen_end].replace("/tmp/pydoll_chrome_args.txt", out.as_posix())
+        script = (
+            "#!/bin/bash\n"
+            "set -e\n"
+            "CDP_LISTEN_PORT=9223\n"
+            "PROFILE_DIR=/cdp-profile\n"
+            + block + "\n" + gen + "\n"
+        )
+        subprocess.run(["bash", "-c", script], check=True, capture_output=True, text=True)
+        lines = [ln for ln in out.read_text(encoding="utf-8").splitlines() if ln]
+
+        self.assertFalse([ln for ln in lines if ln.startswith("--remote-debugging-port=")],
+                         "pydoll 会自己注入调试端口，清单里不能再留一份")
+        self.assertIn("--user-data-dir=/cdp-profile", lines)
+        self.assertIn("--remote-allow-origins=*", lines, "单引号应被 bash 剥掉")
+        self.assertIn("--disable-blink-features=AutomationControlled", lines)
+        self.assertGreaterEqual(len(lines), 15)
+
+
+# --------------------------------------------------------------- pydoll_start.py
+class LauncherProcessTests(unittest.TestCase):
+    """pydoll_start.py 的可执行逻辑（不启动真实浏览器）。"""
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="cdp-pydoll-"))
+
+    def _load(self, args_path, port=9223):
+        os.environ["PYDOLL_ARGS_FILE"] = str(args_path)
+        os.environ["PYDOLL_PORT"] = str(port)
+        os.environ["PYDOLL_PROBE_INTERVAL"] = "0.1"
+        os.environ["PYDOLL_PROBE_MAX_MISS"] = "2"
+        os.environ["PYDOLL_PROBE_TIMEOUT"] = "1"
+        self.assertNotIn("pydoll", sys.modules, "测试环境不应安装 pydoll，否则测不到懒加载")
+        if "pydoll_start" in sys.modules:
+            return importlib.reload(sys.modules["pydoll_start"])
+        import pydoll_start
+        return pydoll_start
+
+    def test_import_works_without_pydoll_installed(self):
+        """pydoll 必须在 run() 内才 import，否则容器里换启动器会先炸在导入阶段。"""
+        mod = self._load(self.tmpdir / "missing.txt")
+        self.assertTrue(callable(mod.read_args))
+        src = _read("pydoll_start.py")
+        self.assertIn("    from pydoll.browser.chromium import Chrome", src)
+        self.assertNotIn("\nfrom pydoll", src)
+
+    def test_read_args_filters_and_appends_blank(self):
+        f = self.tmpdir / "args.txt"
+        f.write_text(
+            "--user-data-dir=/cdp-profile\n"
+            "--remote-debugging-port=9223\n"
+            "--no-sandbox\n"
+            "--no-first-run\n"
+            "--no-default-browser-check\n"
+            "\n"
+            "--disable-gpu\n",
+            encoding="utf-8",
+        )
+        mod = self._load(f)
+        args = mod.read_args()
+        self.assertNotIn("--remote-debugging-port=9223", args)
+        # pydoll 会自己补这两个；留着会被它的 add_argument 判成致命错误（实测踩过）
+        self.assertNotIn("--no-first-run", args)
+        self.assertNotIn("--no-default-browser-check", args)
+        self.assertEqual(args[-1], "about:blank", "没有起始页会打开 newtab，与直接启动不一致")
+        self.assertIn("--user-data-dir=/cdp-profile", args)
+        self.assertNotIn("", args)
+        # 多次调用不得重复追加 about:blank
+        self.assertEqual(mod.read_args().count("about:blank"), 1)
+
+    def test_read_args_missing_file_is_safe(self):
+        mod = self._load(self.tmpdir / "nope.txt")
+        self.assertEqual(mod.read_args(), ["about:blank"])
+
+    def test_no_automation_or_runtime_flags(self):
+        """注释里提到这些参数没关系，但**可执行代码**里不许出现。"""
+        import ast
+
+        tree = ast.parse(_read("pydoll_start.py"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)):
+                body = node.body
+                if body and isinstance(body[0], ast.Expr) and \
+                        isinstance(getattr(body[0], "value", None), ast.Constant) and \
+                        isinstance(body[0].value.value, str):
+                    body.pop(0)  # 去掉 docstring，只留可执行代码
+        code = ast.unparse(tree)
+        for bad in ("--enable-automation", "--remote-debugging-pipe", "Runtime.enable",
+                    "Runtime.evaluate"):
+            self.assertNotIn(bad, code, bad + " 会重新引入自动化特征")
+        # 参数来源 start.sh 里也不能有
+        self.assertNotIn("--enable-automation", _read("start.sh"))
+
+    def test_closes_connection_before_waiting(self):
+        """先 close() 让出页面端点，再等信号；反过来 manager 的 DevTools 会连不上。"""
+        src = _read("pydoll_start.py")
+        self.assertLess(src.index("await browser.close()"),
+                        src.index("await stop.wait()"))
+
+    def test_watchdog_marks_dead_after_repeated_failures(self):
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                body = b'{"Browser": "Chrome/158"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), H)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            mod = self._load(self.tmpdir / "missing.txt", port=port)
+            self.assertTrue(asyncio.run(mod._probe_once()), "端点活着时应探测成功")
+            srv.shutdown()
+            self.assertFalse(asyncio.run(mod._probe_once()), "端点停了应探测失败")
+
+            async def scenario():
+                stop, dead = asyncio.Event(), asyncio.Event()
+                await asyncio.wait_for(mod.watch_endpoint(stop, dead), timeout=10)
+                return dead.is_set(), stop.is_set()
+
+            dead, stop = asyncio.run(scenario())
+            self.assertTrue(dead, "连续失败必须标记 dead，让容器重建")
+            self.assertTrue(stop, "标记 dead 的同时要放行主流程退出")
+        finally:
+            srv.server_close()
+
+
+# --------------------------------------------------------------- 镜像
+class DockerfileLauncherTests(unittest.TestCase):
+    FILES = ("Dockerfile.browser", "Dockerfile.browser-headless")
+
+    def test_both_images_install_pydoll(self):
+        for name in self.FILES:
+            src = _read(name)
+            self.assertIn("ARG PYDOLL_VERSION=3.0.1", src, name)
+            self.assertIn("python3 python3-pip", src, name)
+            self.assertIn('"pydoll-python==${PYDOLL_VERSION}"', src, name)
+            self.assertIn('python3 -c "import pydoll.browser.chromium"', src, name)
+
+    def test_both_images_copy_launcher(self):
+        for name in self.FILES:
+            src = _read(name)
+            self.assertIn("COPY pydoll_start.py /app/pydoll_start.py", src, name)
+            self.assertIn("chmod +x /app/start.sh /app/pydoll_start.py", src, name)
+            self.assertTrue(src.rstrip().endswith('CMD ["/app/start.sh"]'), name)
+
+    def test_version_matches_ci_pin(self):
+        """镜像里装的 pydoll 与 CI 用的必须同版本，否则「CI 绿、容器红」。"""
+        ci = _read(".github", "workflows", "docker-build.yml")
+        self.assertIn("pydoll-python==3.0.1", ci)
+        for name in self.FILES:
+            self.assertIn("ARG PYDOLL_VERSION=3.0.1", _read(name), name)
+
+    def test_ci_rebuild_filter_watches_launcher(self):
+        """只改 pydoll_start.py 时也必须重打两份浏览器镜像，否则 GHCR 上是旧脚本。"""
+        ci = _read(".github", "workflows", "docker-build.yml")
+        self.assertEqual(ci.count(r"pydoll_start\.py$"), 2)
+
+    def test_ci_smoke_and_contract_jobs(self):
+        """镜像里的 pydoll 路径只能在容器里验：CI 必须有冒烟 job，本测试也要进门禁。"""
+        ci = _read(".github", "workflows", "docker-build.yml")
+        self.assertIn("pydoll-launcher-smoke:", ci)
+        self.assertIn("-e BROWSER_LAUNCHER=pydoll", ci)
+        self.assertIn("回退为 chrome 直接启动", ci)
+        self.assertIn("python test_browser_launcher.py", ci)
+
+
+# --------------------------------------------------------------- 前端
+class FrontendLauncherTests(unittest.TestCase):
+    def test_create_modal_has_launcher_select(self):
+        html = _read("app", "templates", "index.html")
+        self.assertIn('for="createLauncher"', html)
+        self.assertIn('<select id="createLauncher">', html)
+        self.assertIn('<option value="chrome">', html)
+        self.assertIn('<option value="pydoll">', html)
+        # 内核下拉必须保持原样
+        self.assertIn('<select id="createBrowser">', html)
+        self.assertIn('<option value="headless-new">', html)
+
+    def test_create_payload_sends_launcher(self):
+        js = _read("app", "static", "js", "03-instances.js")
+        self.assertIn('const browserLauncher = $("createLauncher")', js)
+        self.assertIn("browser_launcher: browserLauncher,", js)
+
+    def test_template_saves_and_restores_launcher(self):
+        js = _read("app", "static", "js", "06-boot.js")
+        self.assertIn('browser_launcher: $("createLauncher")', js)
+        self.assertIn('$("createLauncher").value = c.browser_launcher', js)
+
+    def test_pydoll_badge_only_for_pydoll(self):
+        js = _read("app", "static", "js", "03-instances.js")
+        self.assertIn('i.browser_launcher === "pydoll"', js)
+        self.assertIn('class="badge pydoll"', js)
+        css = _read("app", "static", "panel.css")
+        self.assertIn(".badge.pydoll", css)
+
+    def test_i18n_entries(self):
+        js = _read("app", "static", "js", "01b-i18n-extra.js")
+        self.assertIn('"浏览器启动器": {', js)
+        self.assertIn('"Chrome 直接启动 — 默认，与之前完全一致": {', js)
+        self.assertIn('"pydoll 启动 — 用容器内 pydoll 拉起同一个 Chrome": {', js)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

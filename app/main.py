@@ -1080,6 +1080,21 @@ BROWSER_IMAGE_HEADLESS = os.environ.get(
 VALID_BROWSER_MODES = ("full", "headless", "headless-new")
 HEADLESS_MODES = ("headless", "headless-new")
 
+# 浏览器启动器：只决定「谁把 chrome 二进制拉起来」，CDP 端口/参数/协议完全一致，
+# 外部程序的连接方式一点不变。
+#   chrome : start.sh 直接启动 chrome（默认，与历史版本行为完全一致）
+#   pydoll : 容器内用 pydoll 这个 Python CDP 库启动同一个 chrome
+#            —— 需要镜像内装 python3 + pydoll-python；镜像缺失时 start.sh 会回退 chrome。
+VALID_BROWSER_LAUNCHERS = ("chrome", "pydoll")
+DEFAULT_BROWSER_LAUNCHER = "chrome"
+
+
+def normalize_browser_launcher(name) -> str:
+    """非法/空值统一落到默认启动器，保证老数据、老前端照常工作。"""
+    key = str(name or "").strip().lower()
+    return key if key in VALID_BROWSER_LAUNCHERS else DEFAULT_BROWSER_LAUNCHER
+
+
 # VNC 刷新档：只控制完整内核里 x11vnc 的采集节流（-wait 轮询 / -defer 合并延迟），
 # 前端 noVNC 的 quality/compression 只影响清晰度与带宽，改不了帧率。
 # 档位是**全局**的：面板一次切换对所有实例生效，且持久化到 DATA_DIR，重启不丢。
@@ -1420,6 +1435,7 @@ CONTAINER_LABEL = "cdp.browser.manager"
 PROFILE_LABEL = "cdp.profile"
 PROFILE_OWNER_LABEL = "cdp.profile.owner"
 BROWSER_MODE_LABEL = "cdp.browser.mode"
+BROWSER_LAUNCHER_LABEL = "cdp.browser.launcher"
 MANAGER_ID = os.environ.get("MANAGER_ID", "default")
 # M-38：profile 导出/导入用的临时容器打专属 label，manager 启动时按 TTL 清残留。
 TEMP_PROFILE_LABEL = "cdp.manager.temp-profile"
@@ -1875,6 +1891,8 @@ def restore_instances():
         mode = c.labels.get(BROWSER_MODE_LABEL, "full")
         if mode not in VALID_BROWSER_MODES:
             mode = "full"
+        # 老容器没有这个 label，按默认启动器还原，视图字段始终有值。
+        launcher = normalize_browser_launcher(c.labels.get(BROWSER_LAUNCHER_LABEL, ""))
         ports = parse_ports(c)
         # 两种无头模式都没有 VNC/noVNC 端口，只要求 CDP 端口存在
         if ports.get("debug_port") is None:
@@ -1891,6 +1909,7 @@ def restore_instances():
             "status": c.status,
             "created_at": container_created_at(c),
             "browser_mode": mode,
+            "browser_launcher": launcher,
             "profile_mode": c.labels.get("cdp.profile.mode", "ephemeral"),
             "profile_name": c.labels.get("cdp.profile.name", ""),
             "vnc_refresh": normalize_vnc_refresh(c.labels.get(VNC_REFRESH_LABEL, "")),
@@ -2129,8 +2148,11 @@ def start_browser_instance(
     browser_mode: str = "full",
     vnc_refresh: str = "",
     proxy: str = "",
+    browser_launcher: str = DEFAULT_BROWSER_LAUNCHER,
 ) -> dict:
     persistent = profile_mode == "persistent"
+    # 启动器只影响容器内「谁拉起 chrome」，端口/参数/协议不变；非法值落回 chrome。
+    launcher = normalize_browser_launcher(browser_launcher)
     # 每实例独立代理：只放行常见 scheme，禁止注入空白/换行/引号。
     proxy = str(proxy or "").strip()
     if proxy and not re.match(r"^(http|https|socks5|socks4)://[^\s'\"]+$", proxy):
@@ -2170,12 +2192,15 @@ def start_browser_instance(
             CONTAINER_LABEL: MANAGER_ID,
             "cdp.sid": sid,
             BROWSER_MODE_LABEL: browser_mode,
+            BROWSER_LAUNCHER_LABEL: launcher,
             "cdp.browser.image": image,
             "cdp.profile.mode": profile_mode,
             "cdp.profile.name": profile_name if persistent else "",
             VNC_REFRESH_LABEL: vnc_key,
         }
         environment = {"BROWSER_MODE": browser_mode}
+        # 显式下发启动器：老镜像的 start.sh 不认识这个变量，忽略即可，行为不变。
+        environment["BROWSER_LAUNCHER"] = launcher
         if proxy:
             environment["BROWSER_PROXY"] = proxy
         if browser_mode == "full":
@@ -2248,6 +2273,7 @@ def start_browser_instance(
             "status": container.status,
             "cdp_ready": False,  # 必须在锁内随实例一起初始化，避免与监控线程竞态
             "browser_mode": browser_mode,
+            "browser_launcher": launcher,
             "profile_mode": profile_mode,
             "profile_name": profile_name if persistent else "",
             "vnc_refresh": vnc_key,
@@ -2255,8 +2281,8 @@ def start_browser_instance(
         INSTANCES[sid] = info
 
     log.info(
-        "创建实例 %s：内核=%s 镜像=%s CDP=%s VNC=%s",
-        sid[:8], browser_mode, image, debug_port, vnc_port,
+        "创建实例 %s：内核=%s 启动器=%s 镜像=%s CDP=%s VNC=%s",
+        sid[:8], browser_mode, launcher, image, debug_port, vnc_port,
     )
     # 不再同步空等 CDP 就绪（最长 20 秒会让前端「创建中」显得卡住）。
     # 容器已创建即立即返回，cdp_ready 由后台 cdp_monitor_loop 每 8 秒刷新，
@@ -3345,6 +3371,7 @@ async def new_instance(request: Request):
     mode = "ephemeral"
     name = ""
     browser_mode = "full"
+    browser_launcher = DEFAULT_BROWSER_LAUNCHER
     host_id = "local"
     # 全局档位：新建弹窗已不再让用户选 VNC 刷新，统一用面板当前保存的档位。
     # 仍接受 payload 里的 vnc_refresh（兼容旧前端 / 远端转发）。
@@ -3355,12 +3382,15 @@ async def new_instance(request: Request):
             mode = payload.get("profile_mode", mode)
             name = str(payload.get("profile_name", "") or "")
             browser_mode = payload.get("browser_mode", browser_mode)
+            # 启动器：不传 = chrome（老前端/老脚本行为不变）。
+            browser_launcher = payload.get("browser_launcher", browser_launcher)
             host_id = str(payload.get("host") or "local")
             if payload.get("vnc_refresh"):
                 vnc_refresh = normalize_vnc_refresh(payload["vnc_refresh"])
     except Exception:
         pass
     vnc_refresh = normalize_vnc_refresh(vnc_refresh)
+    browser_launcher = str(browser_launcher or "").strip().lower() or DEFAULT_BROWSER_LAUNCHER
     proxy = str(payload.get("proxy") or "").strip()
 
     # 远端主机：由本机代理转发创建，密钥只在本机使用。
@@ -3371,6 +3401,7 @@ async def new_instance(request: Request):
         forwarded = {
             "profile_mode": mode, "profile_name": name,
             "browser_mode": browser_mode, "vnc_refresh": vnc_refresh,
+            "browser_launcher": browser_launcher,
             "proxy": proxy,
         }
         import urllib.error
@@ -3402,6 +3433,11 @@ async def new_instance(request: Request):
             status_code=400,
             detail="browser_mode 只能是 " + " / ".join(VALID_BROWSER_MODES),
         )
+    if browser_launcher not in VALID_BROWSER_LAUNCHERS:
+        raise HTTPException(
+            status_code=400,
+            detail="browser_launcher 只能是 " + " / ".join(VALID_BROWSER_LAUNCHERS),
+        )
     if mode == "persistent" and not PROFILE_NAME_RE.fullmatch(name):
         raise HTTPException(
             status_code=400,
@@ -3410,9 +3446,10 @@ async def new_instance(request: Request):
     try:
         sid = str(uuid.uuid4())
         data = await run_in_threadpool(
-            start_browser_instance, sid, mode, name, browser_mode, vnc_refresh, proxy
+            start_browser_instance, sid, mode, name, browser_mode, vnc_refresh, proxy,
+            browser_launcher,
         )
-        audit("instance.create", sid, detail=f"{mode}/{browser_mode}")
+        audit("instance.create", sid, detail=f"{mode}/{browser_mode}/{browser_launcher}")
         return JSONResponse(to_view(data, request))
     except ProfileInUseError as e:
         raise HTTPException(status_code=409, detail=str(e))
