@@ -247,6 +247,129 @@ class StartScriptLauncherTests(unittest.TestCase):
         self.assertIn('socat TCP-LISTEN:"$CDP_PUBLIC_PORT"', self.src)
         self.assertIn("wait -n", self.src)
 
+    @unittest.skipUnless(shutil.which("bash"), "需要 bash 才能真跑 start.sh 启动器分支")
+    def test_full_launcher_branch_with_mocks(self):
+        """真跑从脚本开头到启动浏览器为止的完整分支，mock 掉外部命令。
+
+        只做源码断言证明不了「选 pydoll 后真的调了 python3、参数文件真的写对了、
+        缺依赖真的回退了」。这里把 start.sh 截到 socat 之前，注入假的
+        python3 / chrome / socat / ldd / pkill，观察每一步的实际行为。
+        """
+        import subprocess
+
+        tmp = Path(tempfile.mkdtemp(prefix="cdp-launch-harness-"))
+        bindir = tmp / "bin"
+        appdir = tmp / "app"
+        bindir.mkdir()
+        appdir.mkdir()
+
+        # mock python3：-c（依赖自检）可单独配成失败；正常调用记录环境
+        (bindir / "python3").write_text(
+            "#!/bin/bash\n"
+            "case \"$1\" in\n"
+            "  -c) if [ \"$PYDOLL_MOCK_IMPORT_FAIL\" = \"1\" ]; then exit 1; fi; exit 0 ;;  \n"
+            "esac\n"
+            "{\n"
+            "  echo \"BIN=$PYDOLL_BIN\"\n"
+            "  echo \"PORT=$PYDOLL_PORT\"\n"
+            "  echo \"CALL=$*\"\n"
+            "} > \"$PYDOLL_MOCK_REC\"\n",
+            encoding="utf-8",
+        )
+        for name, body in (
+            ("socat", "exit 0\n"),
+            ("ldd", "exit 0\n"),
+        ):
+            f = bindir / name
+            f.write_text("#!/bin/bash\n" + body, encoding="utf-8")
+            f.chmod(0o755)
+        (bindir / "python3").chmod(0o755)
+
+        fake_chrome = tmp / "fake-chrome"
+        fake_chrome.write_text("#!/bin/bash\necho \"CHROME-LAUNCHED $*\"\n", encoding="utf-8")
+        fake_chrome.chmod(0o755)
+
+        launcher = appdir / "pydoll_start.py"
+        launcher.write_text("# mock launcher\n", encoding="utf-8")
+
+        src = self.src.replace("\r\n", "\n")
+        end = src.index("# 5) CDP 端口转发")
+        code = src[:end]
+        code = code.replace(
+            "CHROME_BIN=/usr/bin/chrome-headless-shell",
+            'CHROME_BIN="%s"' % fake_chrome.as_posix(),
+        )
+        code = code.replace(
+            "PYDOLL_SCRIPT=/app/pydoll_start.py",
+            'PYDOLL_SCRIPT="%s"' % launcher.as_posix(),
+        )
+        # cleanup 里的 pkill 绝不能真跑（会误杀宿主机进程）
+        code = code.replace("pkill -f", "mock_pkill -f")
+        code = "mock_pkill() { :; }\n" + code
+        harness = tmp / "harness.sh"
+        harness.write_text("#!/bin/bash\n" + code, encoding="utf-8")
+
+        env_base = dict(os.environ)
+        env_base["PATH"] = bindir.as_posix() + os.pathsep + env_base.get("PATH", "")
+        env_base.update({
+            "BROWSER_MODE": "headless",
+            "PROFILE_DIR": str(tmp / "profile"),
+            "PYDOLL_MOCK_REC": str(tmp / "called.txt"),
+        })
+
+        def run(extra=None, remove_launcher=False):
+            rec = tmp / "called.txt"
+            if rec.exists():
+                rec.unlink()
+            env = dict(env_base)
+            env.update(extra or {})
+            if remove_launcher:
+                launcher.rename(launcher.with_suffix(".py.bak"))
+            try:
+                p = subprocess.run(
+                    ["bash", harness.as_posix()], env=env,
+                    capture_output=True, text=True, timeout=30,
+                )
+            finally:
+                if remove_launcher and launcher.with_suffix(".py.bak").exists():
+                    launcher.with_suffix(".py.bak").rename(launcher)
+            return p.stdout + p.stderr, (rec.read_text() if rec.exists() else "")
+
+        # 1) pydoll 正常路径
+        out, rec = run({"BROWSER_LAUNCHER": "pydoll", "PYDOLL_MOCK_IMPORT_FAIL": "0"})
+        self.assertIn("launcher=pydoll", out)
+        self.assertIn("pydoll launch:", out)
+        self.assertNotIn("CHROME-LAUNCHED", out, "pydoll 路径不应再直接启动 chrome")
+        self.assertIn("PORT=9223", rec)
+        self.assertIn(launcher.as_posix(), rec)
+        args_file = Path("/tmp/pydoll_chrome_args.txt")
+        if not args_file.exists():
+            args_file = Path(tempfile.gettempdir()) / "pydoll_chrome_args.txt"
+        lines = args_file.read_text(encoding="utf-8").splitlines()
+        self.assertFalse([x for x in lines if x.startswith("--remote-debugging-port=")])
+        self.assertIn("--user-data-dir=" + str(tmp / "profile"), lines)
+
+        # 2) 缺启动器脚本 → 回退
+        out, rec = run({"BROWSER_LAUNCHER": "pydoll"}, remove_launcher=True)
+        self.assertIn("回退为 chrome 直接启动", out)
+        self.assertIn("launcher=chrome", out)
+        self.assertIn("CHROME-LAUNCHED", out)
+        self.assertEqual(rec, "", "回退后不应调用 python3")
+
+        # 3) import pydoll 失败 → 回退
+        out, rec = run({"BROWSER_LAUNCHER": "pydoll", "PYDOLL_MOCK_IMPORT_FAIL": "1"})
+        self.assertIn("无法 import pydoll", out)
+        self.assertIn("launcher=chrome", out)
+        self.assertIn("CHROME-LAUNCHED", out)
+        self.assertEqual(rec, "")
+
+        # 4) 不设启动器 → 默认 chrome，原样带全部参数与 about:blank
+        out, rec = run()
+        self.assertIn("launcher=chrome", out)
+        self.assertIn("--remote-debugging-port=9223", out)
+        self.assertIn("about:blank", out)
+        self.assertEqual(rec, "")
+
     @unittest.skipUnless(shutil.which("bash"), "需要 bash 才能实测参数清单生成")
     def test_arg_file_excludes_debug_port(self):
         """把 start.sh 里真实的 CHROME_ARGS 定义和写文件循环原样跑一遍。"""
@@ -401,6 +524,20 @@ class DockerfileLauncherTests(unittest.TestCase):
             self.assertIn("python3 python3-pip", src, name)
             self.assertIn('"pydoll-python==${PYDOLL_VERSION}"', src, name)
             self.assertIn('python3 -c "import pydoll.browser.chromium"', src, name)
+
+    def test_import_check_survives_autoremove(self):
+        """purge pip + autoremove 可能误删依赖；必须在那之后再 import 一次。
+
+        否则镜像会「构建成功、运行时 ImportError」——这个坑只有真在容器里
+        跑才发现，所以把顺序钉死在构建期自检里。
+        """
+        for name in self.FILES:
+            src = _read(name)
+            purge = src.index("apt purge -y python3-pip")
+            auto = src.index("apt autoremove -y", purge)
+            check = src.index('python3 -c "import pydoll.browser.chromium"', auto)
+            self.assertLess(purge, auto, name)
+            self.assertLess(auto, check, name)
 
     def test_both_images_copy_launcher(self):
         for name in self.FILES:
