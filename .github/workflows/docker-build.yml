@@ -329,7 +329,14 @@ jobs:
       - name: Assert launcher really used (no silent fallback)
         run: |
           for i in $(seq 1 60); do
-            docker logs cdp-ci-pydoll 2>&1 | grep -q "pydoll launcher: browser up" && break
+            LOGS=$(docker logs cdp-ci-pydoll 2>&1)
+            # 一旦静默回退就立刻失败，不要等满 60 秒才报错。
+            if echo "$LOGS" | grep -q "回退为 chrome 直接启动"; then
+              echo "$LOGS"
+              echo "FATAL: pydoll 不可用，已回退成 chrome 直接启动" >&2
+              exit 1
+            fi
+            echo "$LOGS" | grep -q "pydoll launcher: browser up" && break
             sleep 1
           done
           docker logs cdp-ci-pydoll

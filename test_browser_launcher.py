@@ -566,6 +566,70 @@ class DockerfileLauncherTests(unittest.TestCase):
         self.assertIn("回退为 chrome 直接启动", ci)
         self.assertIn("python test_browser_launcher.py", ci)
 
+    @unittest.skipUnless(shutil.which("bash"), "需要 bash 才能跑 CI 断言脚本")
+    def test_ci_assert_script_catches_fallback_and_missing_startup(self):
+        """把 CI 冒烟 job 的断言脚本原样抽出来，用 mock docker logs 跑三种场景。
+
+        这是「测测试」：冒烟 job 本身写错了，CI 就成了假绿灯。
+        sleep 被换成 no-op，失败路径也能秒级反馈（真脚本里已把回退检测提前到循环内）。
+        """
+        import subprocess
+
+        ci = _read(".github", "workflows", "docker-build.yml")
+        start = ci.index("      - name: Assert launcher really used (no silent fallback)")
+        end = ci.index("      - name: Wait for CDP behind socat", start)
+        block = ci[start:end]
+        lines = []
+        for line in block.splitlines():
+            if line.startswith("        ") and not line.strip().startswith(("- name:", "run: |")):
+                lines.append(line[8:])
+        # 真脚本失败时要等 60×1s；测试里把等待换成空操作、轮数从 60 降到 3。
+        # 只动等待，不动断言逻辑。Windows Git Bash 每轮 echo|grep 管道开销大，
+        # 60 轮能跑过 30s，与脚本正确性无关。
+        script = "\n".join(lines).replace("sleep 1", ":").replace("seq 1 60", "seq 1 3")
+
+        tmp = Path(tempfile.mkdtemp(prefix="cdp-ci-assert-"))
+        bindir = tmp / "bin"
+        bindir.mkdir()
+        logfile = tmp / "docker.log"
+
+        cases = (
+            (
+                "正常：pydoll 真起来了",
+                "=== browser start: mode=full bin=/usr/bin/chrome launcher=pydoll ===\n"
+                "pydoll launcher: browser up on 127.0.0.1:9223 tab=ABC\n",
+                0,
+            ),
+            (
+                "回退：缺依赖降级到 chrome",
+                "=== browser start: mode=full bin=/usr/bin/chrome launcher=chrome ===\n"
+                "WARN: python3 无法 import pydoll（镜像未装 pydoll-python），回退为 chrome 直接启动\n",
+                1,
+            ),
+            (
+                "卡住：launcher 对但没起来",
+                "=== browser start: mode=full bin=/usr/bin/chrome launcher=pydoll ===\n"
+                "pydoll launch: bin=/opt/chrome-linux64/chrome port=9223 args=20\n",
+                1,
+            ),
+        )
+        for name, log, expect in cases:
+            logfile.write_text(log, encoding="utf-8")
+            (bindir / "docker").write_text(
+                '#!/bin/bash\nif [ "$1" = "logs" ]; then cat "%s"; fi\nexit 0\n'
+                % logfile.as_posix(),
+                encoding="utf-8",
+            )
+            (bindir / "docker").chmod(0o755)
+            env = dict(os.environ)
+            env["PATH"] = bindir.as_posix() + os.pathsep + env.get("PATH", "")
+            p = subprocess.run(
+                ["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30,
+            )
+            got = 0 if p.returncode == 0 else 1
+            self.assertEqual(got, expect, "%s：期望退出 %d，实际 %d\n%s" %
+                             (name, expect, got, p.stdout + p.stderr))
+
 
 # --------------------------------------------------------------- 前端
 class FrontendLauncherTests(unittest.TestCase):
