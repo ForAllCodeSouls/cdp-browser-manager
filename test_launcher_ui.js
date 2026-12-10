@@ -49,7 +49,7 @@ function makeDom() {
 }
 
 /** 真跑一次新建实例提交，返回拦截到的 /instance/new 请求体。 */
-async function submitNew(launcher, mode) {
+async function submitNew(launcher, mode, stealth) {
   const w = makeDom();
   const seen = [];
   w.api = async (url, options) => {
@@ -70,6 +70,7 @@ async function submitNew(launcher, mode) {
     $("createBrowser").value = ${JSON.stringify(mode || "headless")};
     $("createLauncher").value = ${JSON.stringify(launcher)};
   `);
+  if (stealth) w.document.getElementById("createStealth").checked = true;
   await w.confirmCreate();
   const post = seen.find(x => x.url.indexOf("/instance/new") >= 0);
   const errors = w.__jsErrors.slice();
@@ -158,6 +159,128 @@ async function submitNew(launcher, mode) {
     ok(forChrome.indexOf("badge pydoll") < 0, "chrome 实例不加徽章");
     ok(forOld.indexOf("badge pydoll") < 0, "老实例（无字段）不加徽章");
     ok(forPydoll.indexOf("badge headless") >= 0, "内核徽章仍在");
+    w.close();
+  }
+
+  console.log("[6] 伪装复选框：勾了才提交，且只对 pydoll 生效");
+  {
+    const on = await submitNew("pydoll", "headless", true);
+    eq(on.errors.length, 0, "勾选提交全程无 JS 异常");
+    eq(on.body && on.body.browser_stealth, true, "pydoll + 勾选 → browser_stealth=true");
+
+    const off = await submitNew("pydoll", "headless", false);
+    eq(off.body && off.body.browser_stealth, false, "pydoll + 未勾选 → browser_stealth=false");
+
+    // chrome 下复选框是禁用的，就算有人用脚本把 checked 改成 true 也不该发出去：
+    // 后端会 400 挡「chrome + 伪装」，前端必须先自洽。
+    const chrome = await submitNew("chrome", "full", true);
+    eq(chrome.body && chrome.body.browser_stealth, false, "chrome + 勾选 → 强制 false");
+    eq(chrome.body && chrome.body.browser_launcher, "chrome", "启动器字段不受影响");
+  }
+
+  console.log("[7] 复选框只在 pydoll 下可用");
+  {
+    const w = makeDom();
+    const sel = w.document.getElementById("createLauncher");
+    const box = w.document.getElementById("createStealth");
+    ok(!!box, "#createStealth 存在");
+    eq(box && box.type, "checkbox", "是复选框");
+
+    sel.value = "chrome";
+    w.syncStealthRow();
+    eq(box.disabled, true, "chrome 下禁用");
+
+    sel.value = "pydoll";
+    w.syncStealthRow();
+    eq(box.disabled, false, "pydoll 下可用");
+
+    // 切回 chrome 只禁用、不清空：再切回来勾选还在
+    box.checked = true;
+    sel.value = "chrome";
+    w.syncStealthRow();
+    eq(box.checked, true, "禁用时不清空已勾选状态");
+    w.close();
+  }
+
+  console.log("[8] 记住上次选过的状态（localStorage）");
+  {
+    const w = makeDom();
+    const box = w.document.getElementById("createStealth");
+    const key = w.CDMP_CONST.STORAGE.launcherStealth;
+    eq(w.localStorage.getItem(key), null, "初始没有记录");
+
+    box.checked = true;
+    box.dispatchEvent(new w.Event("change"));
+    eq(w.localStorage.getItem(key), "1", "勾选后写入 localStorage=1");
+
+    // 关掉再打开：应从 localStorage 回填
+    w.closeCreate();
+    box.checked = false;
+    w.openCreate();
+    eq(box.checked, true, "重新打开弹窗回填上次勾选");
+
+    box.checked = false;
+    box.dispatchEvent(new w.Event("change"));
+    eq(w.localStorage.getItem(key), "0", "取消勾选写入 0");
+    w.closeCreate();
+    box.checked = true;
+    w.openCreate();
+    eq(box.checked, false, "上次取消过就保持不勾选");
+    eq(w.__jsErrors.length, 0, "记忆链路无 JS 异常");
+    w.close();
+  }
+
+  console.log("[9] 模板保存/回填伪装");
+  {
+    const w = makeDom();
+    let saved = null;
+    let applied = null;
+    w.api = async (url, options) => {
+      if (url.indexOf("/api/templates") >= 0 && options && options.method === "POST") {
+        saved = JSON.parse(options.body);
+        return { ok: true };
+      }
+      if (url.indexOf("/api/templates") >= 0) {
+        return { templates: [{ id: "t1", name: "伪装模板", config: applied }] };
+      }
+      return {};
+    };
+    w.loadTpls = () => {};
+    w.eval(`
+      apiKey = ""; authRequired = false;
+      $("tplName").value = "伪装模板";
+      $("createMode").value = "ephemeral";
+      $("createLauncher").value = "pydoll";
+    `);
+    w.document.getElementById("createStealth").checked = true;
+    w.saveCurrentAsTemplate();
+    await new Promise(r => setTimeout(r, 30));
+    eq(saved && saved.config.browser_stealth, true, "config 里写入 browser_stealth=true");
+
+    applied = saved.config;
+    // 先把当前勾选和 localStorage 都改成「不勾」，验证确实是模板把它改回来的
+    w.document.getElementById("createStealth").checked = false;
+    w.document.getElementById("createStealth").dispatchEvent(new w.Event("change"));
+    await w.applyTpl("t1");
+    await new Promise(r => setTimeout(r, 30));
+    eq(w.document.getElementById("createStealth").checked, true,
+      "应用模板后勾选被模板值覆盖（不会被 localStorage 回填盖掉）");
+    eq(w.__jsErrors.length, 0, "模板伪装链路无 JS 异常");
+    w.close();
+  }
+
+  console.log("[10] 伪装徽章只挂在 pydoll + 伪装实例上");
+  {
+    const w = makeDom();
+    const both = w.kernelBadge({ browser_mode: "headless", browser_launcher: "pydoll",
+                                 browser_stealth: true });
+    const pydollOnly = w.kernelBadge({ browser_mode: "headless", browser_launcher: "pydoll",
+                                       browser_stealth: false });
+    const old = w.kernelBadge({ browser_mode: "headless" });
+    ok(both.indexOf("badge stealth") >= 0, "pydoll + 伪装 → 多一枚伪装徽章");
+    ok(pydollOnly.indexOf("badge stealth") < 0, "只开 pydoll 不加伪装徽章");
+    ok(old.indexOf("badge stealth") < 0, "老实例（无字段）不加伪装徽章");
+    ok(both.indexOf("badge pydoll") >= 0, "pydoll 徽章仍在");
     w.close();
   }
 

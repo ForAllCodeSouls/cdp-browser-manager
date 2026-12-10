@@ -27,6 +27,10 @@ start.sh 默认直接启动 chrome 二进制。这个脚本是**可选**的第�
 - pydoll 内部用 ws://localhost / http://localhost 连 CDP，而调试端口只绑 IPv4；
   在 localhost 优先解析到 ::1 的系统上会握手失败。启动前装 force_localhost_ipv4()
   兼容层，只对 localhost 过滤 IPv6（见函数说明），Linux 容器里行为不变。
+- ``browser_preferences`` 是先读已有 <user-data-dir>/Default/Preferences 再
+  ``dict.update()``——**顶层浅合并**，我们给的每个顶层 key 会整体替换旧值。
+  所以伪装偏好只碰 intl / webrtc / enable_do_not_track 这种叶子型顶层键，
+  绝不写 ``profile``（详见 apply_stealth 的说明）。
 
 与 start.sh 直接启动的等价性
 ---------------------------
@@ -34,6 +38,11 @@ start.sh 默认直接启动 chrome 二进制。这个脚本是**可选**的第�
 换成 pydoll 后 python 成了父进程，光等 SIGTERM 会让「容器活着但浏览器已死」的实例
 一直显示运行中。所以这里额外定时探测 CDP 端点，连续失败即主动退出，把「浏览器挂了
 就重建容器」的语义补回来。
+
+伪装开关（PYDOLL_STEALTH=1）
+--------------------------
+面板新建实例时勾「pydoll 伪装」才会打开，默认关闭、默认行为一字不变。
+只做**启动参数层**的三件事（WebRTC 防泄漏 / DNT / 语言偏好），理由见 apply_stealth。
 """
 
 import asyncio
@@ -46,6 +55,24 @@ BIN = os.environ.get("PYDOLL_BIN", "/usr/bin/chrome")
 PORT = int(os.environ.get("PYDOLL_PORT", "9223"))
 START_TIMEOUT = int(os.environ.get("PYDOLL_START_TIMEOUT", "20"))
 VERBOSE = os.environ.get("PYDOLL_VERBOSE", "").strip().lower() not in ("", "0", "false", "no")
+# 伪装开关：面板「pydoll 伪装」复选框 → manager 环境变量 BROWSER_STEALTH=1
+# → start.sh 转成 PYDOLL_STEALTH=1。默认关闭。
+STEALTH = os.environ.get("PYDOLL_STEALTH", "").strip().lower() not in ("", "0", "false", "no")
+# 语言偏好：容器里的 Chrome 默认 en-US，而镜像只留了 en-US / zh-CN 两套语言包，
+# 与面板的 zh-CN 界面、中文用户身份对齐。可用环境变量覆盖，不写死。
+STEALTH_LANGUAGES = os.environ.get("PYDOLL_STEALTH_LANGUAGES", "zh-CN,zh").strip() or "zh-CN,zh"
+
+# WebRTC 防泄漏：禁用「非代理 UDP」，让 ICE 候选只能走代理，避免站点用 STUN
+# 反查出宿主真实 IP。这是 pydoll 官方 stealth 文档给出的唯一启动级参数。
+WEBRTC_POLICY = "disable_non_proxied_udp"
+
+# 伪装偏好（写进 <user-data-dir>/Default/Preferences）。
+# 只用叶子型顶层键：见文件顶部关于「顶层浅合并」的说明。
+STEALTH_PREFERENCES = {
+    "enable_do_not_track": True,
+    "webrtc": {"ip_handling_policy": WEBRTC_POLICY},
+}
+
 
 # 存活探测：每 PROBE_INTERVAL 秒打一次 /json/version，连续 PROBE_MAX_MISS 次失败即退出。
 PROBE_INTERVAL = float(os.environ.get("PYDOLL_PROBE_INTERVAL", "10"))
@@ -105,6 +132,65 @@ def read_args() -> list:
     if DEFAULT_URL not in args:
         args.append(DEFAULT_URL)
     return args
+
+
+def apply_stealth(opts) -> list:
+    """把「启动参数层」的伪装项作用到 ChromiumOptions 上，返回实际生效的清单。
+
+    为什么只做这三项
+    ----------------
+    pydoll 官方 stealth 文档把伪装分三层，而本项目的用法是「pydoll 只负责把浏览器
+    拉起来，随后立刻 close() 把页面端点让给 manager / 外部客户端」：
+      - 架构层（真实 Chrome、navigator.webdriver 天然 false、不加 --enable-automation、
+        不启 Runtime 域）：选了 pydoll 就自动成立，没有开关可开；
+      - 身份层（apply_fingerprint 逐页面注入 UA / WebGL / Canvas）与行为层
+        （humanize 拟人点击、过 Cloudflare）：都要求 pydoll 一直持有页面连接，
+        与上面「启动后立刻 close()」冲突，本进程做不了；身份伪装由 manager 的
+        CDP 守护（app/stealth.py）逐页面覆盖，两者互补；
+      - 启动参数层（本函数）：进程一起来就生效、与谁连接无关，是唯一能真正常驻的一层。
+
+    刻意不做「时区一致化」
+    --------------------
+    Chrome 的 JS 时区由进程的 TZ 决定，而 TZ 只在镜像里存在 /usr/share/zoneinfo
+    时才有意义；本镜像基于 debian:bookworm-slim 且没显式装 tzdata，无法确认那一坨
+    到底在不在（缺了会静默回落 UTC，等于假装改了）。不做没验证过的承诺：
+    要真做，先确认/显式安装 tzdata，再用 CDP 读一次
+    Intl.DateTimeFormat().resolvedOptions().timeZone 验完再加。
+
+    实测过的两条边界（pydoll 3.0.1，写盘点是 start() → _setup_user_dir）
+    -------------------------------------------------------------------
+    - 合并是**顶层浅合并**：既有 Preferences 里未被我们点名的键（如 ``profile``、
+      任意自定义键）原样保留；被点名的顶层键整块替换——所以 ``intl.charset_default``
+      这类同块兄弟键会被一起冲掉（无实际影响，Chrome 会自己补默认值）。
+    - ``async with`` 退出时会拿 Preferences.backup 还原；本脚本不用上下文管理器，
+      偏好对整段运行期有效。
+
+    返回清单只用于打日志与测试断言；任何一项失败都只告警不中断启动，
+    因为伪装是「加分项」，不该把一个实例搞得起不来。
+    """
+    applied = []
+
+    try:
+        opts.webrtc_leak_protection = True
+        applied.append(WEBRTC_POLICY)
+    except Exception as exc:  # noqa: BLE001
+        print(f"pydoll stealth: WebRTC 防泄漏设置失败: {exc}", file=sys.stderr, flush=True)
+
+    try:
+        opts.browser_preferences = dict(STEALTH_PREFERENCES)
+        applied.append("prefs=" + ",".join(sorted(STEALTH_PREFERENCES)))
+    except Exception as exc:  # noqa: BLE001
+        print(f"pydoll stealth: 偏好设置失败: {exc}", file=sys.stderr, flush=True)
+
+    try:
+        # 放在 preferences 之后：setter 是顶层浅合并，先后顺序会影响 intl 这块，
+        # 这里让语言走 _set_pref_path（只动 intl.accept_languages 一个叶子）。
+        opts.set_accept_languages(STEALTH_LANGUAGES)
+        applied.append("intl.accept_languages=" + STEALTH_LANGUAGES)
+    except Exception as exc:  # noqa: BLE001
+        print(f"pydoll stealth: 语言偏好设置失败: {exc}", file=sys.stderr, flush=True)
+
+    return applied
 
 
 async def _probe_once() -> bool:
@@ -210,11 +296,21 @@ async def run() -> int:
             # 重复参数不致命（add_argument 会抛 ArgumentAlreadyExistsInOptions），跳过。
             continue
 
+    # 伪装项在这里设好：参数要进启动命令行，偏好要赶在 pydoll 写
+    # <user-data-dir>/Default/Preferences 之前落到 options 上——那一步在 start()
+    # 里、拉起浏览器进程之前（Chromium.start → _setup_user_dir），故此处早于它。
+    stealth_applied = apply_stealth(opts) if STEALTH else []
+
     print(
         f"=== pydoll launcher: bin={BIN} port={PORT} "
         f"args={len(args)}(+pydoll 默认 2) timeout={START_TIMEOUT}s ===",
         flush=True,
     )
+    if STEALTH:
+        print(
+            "pydoll stealth: on -> " + (", ".join(stealth_applied) or "（无项生效，见上方告警）"),
+            flush=True,
+        )
 
     browser = Chrome(options=opts, connection_port=PORT)
     tab = await browser.start()

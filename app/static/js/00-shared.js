@@ -34,6 +34,8 @@ window.CDMP_CONST = Object.freeze({
         sidebarHidden: "cdpManagerSidebarHidden",
         lastView: "cdpManagerLastView",
         qualitySuggested: "cdpManagerQualitySuggested",
+        // 新建弹窗里「pydoll 伪装」复选框上次的勾选状态（"1"/"0"）。
+        launcherStealth: "cdpManagerLauncherStealth",
     }),
 });
 

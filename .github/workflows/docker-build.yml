@@ -402,6 +402,17 @@ jobs:
       - name: Run browser launcher contract tests
         run: python test_browser_launcher.py
 
+      # 伪装开关的真库验证：必须真装 pydoll 才能证明「设了就真的进了命令行/Preferences」。
+      # 版本与 Dockerfile.browser 的 ARG PYDOLL_VERSION 对齐（契约测试会校验两者一致）；
+      # 装不上就让测试自己 skip（test_pydoll_stealth.py 带 skipUnless），
+      # 不让 PyPI 抖动把 CI 变成假红。
+      - name: Install pydoll for stealth tests
+        continue-on-error: true
+        run: python -m pip install --no-cache-dir --retries 3 --timeout 30 "pydoll-python==3.0.1"
+
+      - name: Run pydoll stealth tests
+        run: python test_pydoll_stealth.py
+
   # R3-02：前端 jsdom 自检纳入 CI（此前 10 套件 280 项零门禁）。
   # 纯源码测试：不依赖镜像、不启动浏览器容器，任何 push 都跑。
   frontend-tests:

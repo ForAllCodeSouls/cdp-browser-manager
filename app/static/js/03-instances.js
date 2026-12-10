@@ -149,6 +149,32 @@
             } catch (e) {}
         }
 
+        // ---- pydoll 伪装开关 ----
+        // 只在 pydoll 启动器下可用：伪装是 pydoll 启动参数层的能力（WebRTC 防泄漏 +
+        // DNT/语言偏好），chrome 直接启动路径不认这个开关，所以选 chrome 时禁用。
+        // 勾选状态记在 localStorage：这是「上次选过的状态」，与本次创建是否成功无关。
+        const STEALTH_KEY = CDMP_CONST.STORAGE.launcherStealth;
+        function readStealthPref() {
+            try { return localStorage.getItem(STEALTH_KEY) === "1"; } catch (e) { return false; }
+        }
+        function writeStealthPref(on) {
+            try { localStorage.setItem(STEALTH_KEY, on ? "1" : "0"); } catch (e) {}
+        }
+        function syncStealthRow() {
+            const sel = $("createLauncher"), box = $("createStealth"), label = $("stealthLabel");
+            if (!sel || !box) return;
+            const usable = sel.value === "pydoll";
+            box.disabled = !usable;
+            // 切回 chrome 只禁用、不清空勾选：用户可能只是先切去看看默认项，
+            // 再切回 pydoll 时上次的选择应该还在。
+            if (label) label.classList.toggle("disabled", !usable);
+        }
+        function onLauncherChange() { syncStealthRow(); }
+        function onStealthChange() {
+            const box = $("createStealth");
+            if (box) writeStealthPref(box.checked);
+        }
+
         // ---- 新建实例弹窗 ----
         // 从哪个分组点 +，就只能建哪类实例：temp=临时目录；persist=持久目录（新建或复用）。
         function openCreate(group) {
@@ -173,6 +199,10 @@
                 $("createFoot").textContent = "临时实例停止后数据自动清理，不会留下持久目录。";
             }
             onModeChange();
+            // 每次打开都回填上次勾选的状态，并按当前启动器决定是否可用。
+            const stealthBox = $("createStealth");
+            if (stealthBox) stealthBox.checked = readStealthPref();
+            syncStealthRow();
             $("createMask").classList.add("open");
         }
         function closeCreate() { $("createMask").classList.remove("open"); }
@@ -230,6 +260,10 @@
             const browserMode = $("createBrowser").value;
             // 启动器只影响容器内谁拉起 chrome；老索引页可能没有这个下拉，兜底 chrome。
             const browserLauncher = $("createLauncher") ? $("createLauncher").value : "chrome";
+            // 伪装只对 pydoll 生效：后端会 400 挡掉「chrome + 伪装」，这里先算好，
+            // 老索引页没有复选框时自然落到 false。
+            const wantStealth = browserLauncher === "pydoll" &&
+                !!($("createStealth") && $("createStealth").checked);
             const createHost = $("createHost") ? $("createHost").value : CDMP_CONST.HOST_LOCAL;
             setBusy(true);
             const btn = $("btnConfirmCreate");
@@ -269,6 +303,7 @@
                             profile_name: profileName,
                             browser_mode: browserMode,
                             browser_launcher: browserLauncher,
+                            browser_stealth: wantStealth,
                             // VNC 刷新档全局统一，服务端用持久化的档位创建，不再随请求传。
                             host: createHost,
                             proxy: ($("createProxy") ? $("createProxy").value.trim() : ""),
@@ -447,6 +482,11 @@
             if (i.browser_launcher === "pydoll") {
                 html += '<span class="badge pydoll" title="容器内由 pydoll 启动浏览器：' +
                     '端口/参数/协议与直接启动完全一致">pydoll</span>';
+            }
+            // 伪装徽章只挂在 pydoll 实例上（后端已保证 chrome + 伪装不可能同时成立）。
+            if (i.browser_stealth) {
+                html += '<span class="badge stealth" title="pydoll 启动层伪装：WebRTC 防泄漏 + ' +
+                    'DNT 请求头 + zh-CN 语言偏好">伪装</span>';
             }
             return html;
         }

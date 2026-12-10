@@ -46,9 +46,22 @@ if [ "$BROWSER_LAUNCHER" = "pydoll" ]; then
     fi
 fi
 
+# 伪装开关（BROWSER_STEALTH=1）：只有 pydoll 启动器认这个开关。
+# 它作用在「启动参数层」——WebRTC 防泄漏参数 + DNT/语言偏好，由 pydoll_start.py 落地。
+# chrome 直接启动路径不认它，保证历史行为一字不变；给了却没配 pydoll 时明确告警并忽略。
+BROWSER_STEALTH="${BROWSER_STEALTH:-0}"
+case "$BROWSER_STEALTH" in
+    1|true|TRUE|yes|on) BROWSER_STEALTH=1 ;;
+    *) BROWSER_STEALTH=0 ;;
+esac
+if [ "$BROWSER_STEALTH" = "1" ] && [ "$BROWSER_LAUNCHER" != "pydoll" ]; then
+    echo "WARN: BROWSER_STEALTH=1 只对 pydoll 启动器生效，当前 launcher=$BROWSER_LAUNCHER，已忽略伪装开关" >&2
+    BROWSER_STEALTH=0
+fi
+
 # 启动自检：直接打到 stdout，让 manager 的实例日志/全局日志能看到。
 # 之前 chrome 报错被重定向进文件，崩溃时只剩 exit 127 无从排查。
-echo "=== browser start: mode=$BROWSER_MODE bin=$CHROME_BIN launcher=$BROWSER_LAUNCHER ==="
+echo "=== browser start: mode=$BROWSER_MODE bin=$CHROME_BIN launcher=$BROWSER_LAUNCHER stealth=$BROWSER_STEALTH ==="
 # headless-new 依赖完整 Chrome；headless 镜像只装了 chrome-headless-shell，
 # 若不在此处明确报错，manager 只能看到 exit 127 并无限重启。
 if [ "$BROWSER_MODE" = "headless-new" ] && [ ! -e "$CHROME_BIN" ]; then
@@ -209,6 +222,11 @@ if [ "$BROWSER_LAUNCHER" = "pydoll" ]; then
     export PYDOLL_BIN
     export PYDOLL_PORT="$CDP_LISTEN_PORT"
     echo "pydoll launch: bin=$PYDOLL_BIN port=$PYDOLL_PORT args=$(wc -l < /tmp/pydoll_chrome_args.txt)"
+    if [ "$BROWSER_STEALTH" = "1" ]; then
+        # 交给 pydoll_start.py 在启动参数层落地（WebRTC 策略 + DNT/语言偏好）。
+        export PYDOLL_STEALTH=1
+        echo "pydoll stealth: webrtc=disable_non_proxied_udp languages=${PYDOLL_STEALTH_LANGUAGES:-zh-CN,zh}"
+    fi
     python3 "$PYDOLL_SCRIPT" &
 else
     "$CHROME_BIN" "${CHROME_ARGS[@]}" about:blank &

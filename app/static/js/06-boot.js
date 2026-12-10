@@ -250,6 +250,7 @@
                 profile_mode: $("createMode") ? $("createMode").value : "new",
                 browser_mode: $("createBrowser") ? $("createBrowser").value : "full",
                 browser_launcher: $("createLauncher") ? $("createLauncher").value : "chrome",
+                browser_stealth: !!($("createStealth") && $("createStealth").checked),
                 quality: settings.quality, snapRate: settings.snapRate,
                 captureMode: settings.captureMode, proxy: $("createProxy") ? $("createProxy").value : "",
             };
@@ -271,7 +272,13 @@
                 if (c.quality) setQuality(c.quality);
                 if (c.snapRate) setSnapRate(c.snapRate);
                 if (c.captureMode) setCaptureMode(c.captureMode);
-                closeTpl(); openCreate(); toast("模板已应用到新建弹窗", "ok");
+                closeTpl(); openCreate();
+                // 伪装勾选必须放在 openCreate() 之后：那里会用 localStorage 回填
+                // 「上次的选择」，先写会被它盖掉。模板里没这一项时保持回填结果。
+                if ($("createStealth") && c.browser_stealth != null) {
+                    $("createStealth").checked = !!c.browser_stealth;
+                }
+                toast("模板已应用到新建弹窗", "ok");
             });
         }
         function deleteTpl(id) {

@@ -301,6 +301,8 @@ Object.assign(I18N, {
     "浏览器启动器": {en:"Browser launcher", ja:"ブラウザ ランチャー"},
     "Chrome 直接启动 — 默认，与之前完全一致": {en:"Launch Chrome directly — default, exactly as before", ja:"Chrome を直接起動 — 既定、従来と完全に同じ"},
     "pydoll 启动 — 用容器内 pydoll 拉起同一个 Chrome": {en:"Launch via pydoll — start the same Chrome with pydoll inside the container", ja:"pydoll で起動 — コンテナ内の pydoll で同じ Chrome を起動"},
+    "pydoll 伪装（WebRTC 防泄漏 + 隐私偏好 + 语言）": {en:"pydoll stealth (WebRTC leak protection + privacy prefs + language)", ja:"pydoll ステルス（WebRTC 漏洩対策 + プライバシー設定 + 言語）"},
+    "伪装": {en:"Stealth", ja:"ステルス"},
     "浏览器已无标签页，已自动新建空白页以保持画面连接": {en:"No tabs left; a blank tab was created to keep the view connected", ja:"タブがなくなったため、接続維持のため空白タブを作成しました"},
     "浏览器版本、UA、WS 地址等 CDP 信息": {en:"CDP info: browser version, UA, WS address", ja:"ブラウザバージョン、UA、WS アドレスなどの CDP 情報"},
     "浏览器版本与浏览器级 webSocketDebuggerUrl，脚本连接入口": {en:"Browser version and browser-level webSocketDebuggerUrl, the script entry point", ja:"ブラウザバージョンとブラウザ単位の webSocketDebuggerUrl（スクリプト入口）"},

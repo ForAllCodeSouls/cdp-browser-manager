@@ -39,12 +39,42 @@
 两种启动器的 CDP 端口、启动参数、协议完全一致，外部程序的连接方式一点不变——换的只是「谁启动进程」。`pydoll` 的差别集中在启动阶段：它不加 `--enable-automation`，就绪探测只发浏览器级 `Browser.getVersion`，不会为了探活而启用 `Runtime` 域。代价是两份 browser 镜像要多装一套 Python 运行时（各增加约 40–60 MB），所以做成可选开关，默认仍是 `chrome`；没有这个选项需求的部署可以完全不管它。
 
 - 接口参数：`browser_launcher`，取值 `chrome` / `pydoll`，不传即 `chrome`；容器 label `cdp.browser.launcher` 记录选择，manager 重启后按它还原，实例徽章上会多一个 `pydoll` 标记。
+
+#### pydoll 伪装（新建弹窗复选框，只对 `pydoll` 启动器生效）
+
+官方 [stealth 文档](https://pydoll.tech/docs/zh/stealth/) 把伪装分三层，本项目只落地**启动参数层**，原因说清楚免得误解：
+
+| 层 | 内容 | 本项目 |
+|---|---|---|
+| 架构层 | 真实 Chrome、`navigator.webdriver` 天然 `false`、不加 `--enable-automation`、启动期不启 `Runtime` 域 | 选 `pydoll` 就自动成立，无需开关 |
+| 启动参数层 | 命令行参数 + `Preferences` | **勾选复选框后开启**（见下） |
+| 身份层 / 行为层 | `apply_fingerprint()` 逐页面注入 UA/WebGL/Canvas、`humanize` 拟人点击、过 Cloudflare | **用不了**：那两项都要求 pydoll 一直持有页面连接，而本项目启动成功后必须 `close()` 把页面端点让给 manager / 外部客户端。身份伪装由 manager 的 CDP 守护（`app/stealth.py`）逐页面覆盖，两者互补不冲突 |
+
+勾选后实际做三件事（都可在启动日志与 `chrome://version` 里核对）：
+
+1. **WebRTC 防泄漏**：`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`，ICE 候选只能走代理，站点无法用 STUN 反查宿主真实 IP。
+2. **隐私偏好**：`enable_do_not_track=true`（发 `DNT: 1`）+ `webrtc.ip_handling_policy` 落进 `Default/Preferences`。
+3. **语言一致化**：`intl.accept_languages=zh-CN,zh`，`navigator.language` / `navigator.languages` 与中文身份对齐（容器里 Chrome 默认是 `en-US`）。可用环境变量 `PYDOLL_STEALTH_LANGUAGES` 换。
+
+- 接口参数：`browser_stealth`（布尔，不传即关），容器 label `cdp.browser.stealth` 记 `1`/`0`；**`chrome` 启动器 + `browser_stealth=true` 会返回 400**——宁可报错，也不做「界面显示已伪装、实际什么都没做」的静默降级。
+- 勾选状态记在浏览器 `localStorage`（`cdpManagerLauncherStealth`），下次打开新建弹窗沿用上次选择；选 `chrome` 时复选框禁用但不清空勾选，切回 `pydoll` 时选择还在。
+- **时区一致化没做**：Chrome 的 JS 时区由进程 `TZ` 决定，而 `TZ` 只在镜像里有 `/usr/share/zoneinfo` 时才有效。本镜像基于 `debian:bookworm-slim` 且没显式装 `tzdata`，无法确认它到底在不在——缺了会静默回落 UTC，等于假装改了。要真做，先确认/显式安装 `tzdata`，再用 CDP 读一次 `Intl.DateTimeFormat().resolvedOptions().timeZone` 验完再加。
+- 偏好的写入边界（坑）：pydoll 落盘是 `preferences.update(...)`，**顶层浅合并**——我们给的每个顶层 key 会整块替换既有值。所以 `STEALTH_PREFERENCES` 只写 `intl` / `webrtc` / `enable_do_not_track` 这种叶子型键，**绝不写 `profile`**（否则持久目录里的密码管理、内容设置会整块丢失）。副作用只有 `intl` 块里的兄弟键（如 `charset_default`）被冲掉，Chrome 会自己补默认值。
+- 排障：启动日志里会有一行 `pydoll stealth: on -> disable_non_proxied_udp, prefs=enable_do_not_track,webrtc, intl.accept_languages=zh-CN,zh`；`start.sh` 的自检行也带 `stealth=0/1`。
+
 - 兜底：镜像里没有 `python3`、或没装 `pydoll-python` 时，`start.sh` 打一条 `WARN` 后回退为直接启动，实例不会因为这个可选开关起不来。
 - 排障：pydoll 会把 chrome 的 stdout 丢到 `/dev/null`、stderr 收进自己的 debug 日志，默认看不到。要看原始输出就给容器加环境变量 `PYDOLL_VERBOSE=1`（`docker run -e PYDOLL_VERBOSE=1 ...`），或把该实例改回 `chrome` 启动器。
 - 版本：Dockerfile 里的 `PYDOLL_VERSION` 与 CI（`.github/workflows/docker-build.yml`）用的 `pydoll-python` 严格一致，升级时两处一起改。
 - IPv6 兼容：pydoll 内部用 `localhost` 连 CDP，而调试端口只绑 IPv4；在 `localhost` 优先解析到 `::1` 的系统上会握手失败。启动器装了 `force_localhost_ipv4()` 兼容层，只对 `localhost` 过滤 IPv6（Linux 容器里 `localhost` 本就走 IPv4，行为不变）。
 - 验证：
-  - 启动器契约（`test_browser_launcher.py`，含兼容层单测）已纳入 CI。
+  - 启动器契约（`test_browser_launcher.py`，含兼容层与伪装开关单测）已纳入 CI。
+  - 伪装开关的真库验证（`test_pydoll_stealth.py`，已纳入 CI）：拿真的 `ChromiumOptions` 走一遍，证明「设了就真的变成那条命令行参数 / 真的写进 `Preferences`」，并钉死「不会把持久目录的 `profile` 块整块抹掉」这条边界。CI 里单独装 `pydoll-python==3.0.1`，装不上则自动 skip，不让 PyPI 抖动变假红。
+  - 伪装的前后对照 e2e（`probe_stealth_e2e.py`）：用同一台机器、同一个 Chrome、同一份参数，唯一差别是有没有 `PYDOLL_STEALTH=1`，两次真启动后比对真实进程命令行、`navigator.language`、`navigator.doNotTrack`。本机实测：命令行只在开启组出现 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`，`doNotTrack` 由 `None` 变 `1`，关闭组完全不变。
+    ```bash
+    DOWNSTREAM_TEST_PY=./.venv_pydollcheck/Scripts/python.exe \
+    DOWNSTREAM_TEST_CHROME=./_slim_probe/chrome-win64/chrome.exe \
+    python probe_stealth_e2e.py
+    ```
   - 下游兼容性 e2e（`test_pydoll_downstream.py`）真机验证「pydoll 启动的浏览器能否配合身份伪装 / DevTools / 低暴露抓包」，需装了 pydoll 的 Python 与可执行 Chrome，缺依赖自动跳过。本机可这样跑：
     ```bash
     DOWNSTREAM_TEST_PY=./.venv_pydollcheck/Scripts/python.exe \

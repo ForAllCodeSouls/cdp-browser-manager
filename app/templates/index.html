@@ -314,11 +314,18 @@
             </div>
             <div class="row">
                 <label for="createLauncher">浏览器启动器</label>
-                <select id="createLauncher">
+                <select id="createLauncher" onchange="onLauncherChange()">
                     <option value="chrome">Chrome 直接启动 — 默认，与之前完全一致</option>
                     <option value="pydoll">pydoll 启动 — 用容器内 pydoll 拉起同一个 Chrome</option>
                 </select>
                 <div class="hint">只决定谁把浏览器拉起来：CDP 端口、启动参数、协议完全一致，外部程序连接方式不变。pydoll 需要镜像内已装 python3 + pydoll，缺失时自动回退为直接启动。</div>
+            </div>
+            <div class="row">
+                <label class="sw-check" for="createStealth" id="stealthLabel">
+                    <input type="checkbox" id="createStealth" onchange="onStealthChange()">
+                    <span>pydoll 伪装（WebRTC 防泄漏 + 隐私偏好 + 语言）</span>
+                </label>
+                <div class="hint" id="stealthHint">勾选后由 pydoll 在启动层开启：WebRTC 禁用非代理 UDP（防真实 IP 泄漏）、发 DNT 请求头、语言偏好设为 zh-CN，仅对 pydoll 启动器生效。选择会被记住，下次打开沿用。与面板的 UA/WebGL 身份伪装互补，不冲突。</div>
             </div>
             <div class="row" id="modeRow">
                 <label for="createMode">持久目录来源</label>
