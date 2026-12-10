@@ -42,6 +42,15 @@
 - 兜底：镜像里没有 `python3`、或没装 `pydoll-python` 时，`start.sh` 打一条 `WARN` 后回退为直接启动，实例不会因为这个可选开关起不来。
 - 排障：pydoll 会把 chrome 的 stdout 丢到 `/dev/null`、stderr 收进自己的 debug 日志，默认看不到。要看原始输出就给容器加环境变量 `PYDOLL_VERBOSE=1`（`docker run -e PYDOLL_VERBOSE=1 ...`），或把该实例改回 `chrome` 启动器。
 - 版本：Dockerfile 里的 `PYDOLL_VERSION` 与 CI（`.github/workflows/docker-build.yml`）用的 `pydoll-python` 严格一致，升级时两处一起改。
+- IPv6 兼容：pydoll 内部用 `localhost` 连 CDP，而调试端口只绑 IPv4；在 `localhost` 优先解析到 `::1` 的系统上会握手失败。启动器装了 `force_localhost_ipv4()` 兼容层，只对 `localhost` 过滤 IPv6（Linux 容器里 `localhost` 本就走 IPv4，行为不变）。
+- 验证：
+  - 启动器契约（`test_browser_launcher.py`，含兼容层单测）已纳入 CI。
+  - 下游兼容性 e2e（`test_pydoll_downstream.py`）真机验证「pydoll 启动的浏览器能否配合身份伪装 / DevTools / 低暴露抓包」，需装了 pydoll 的 Python 与可执行 Chrome，缺依赖自动跳过。本机可这样跑：
+    ```bash
+    DOWNSTREAM_TEST_PY=./.venv_pydollcheck/Scripts/python.exe \
+    DOWNSTREAM_TEST_CHROME=./_slim_probe/chrome-win64/chrome.exe \
+    python test_pydoll_downstream.py
+    ```
 
 > **为什么容器里多了一层 socat 转发**：Chrome 136+ 起把 DevTools 强制绑在 `127.0.0.1`，`--remote-debugging-address=0.0.0.0` 在 148+ 已被完全忽略。若让 Chrome 直接监听 9222，manager 从容器外网桥 IP 访问会超时（表现为「CDP 未响应 / 画面无法连接 / targets 502」）。因此 `start.sh` 让 Chrome 只监听容器内 9223，再由 socat 把 `0.0.0.0:9222` 透明转发到 `127.0.0.1:9223`，对 manager 和外部客户端仍是 9222，完全无感。两份 browser 镜像都内置了 socat。
 

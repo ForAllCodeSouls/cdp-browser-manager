@@ -24,6 +24,9 @@ start.sh 默认直接启动 chrome 二进制。这个脚本是**可选**的第�
   （Chrome 的 /devtools/page/<id> 端点同一时刻只接受一个客户端）。
 - Chrome 的 stdout 被重定向到 DEVNULL、stderr 进 pydoll 的 debug 日志，默认看不到；
   排障时把 PYDOLL_VERBOSE=1 打开即可看到原始 stderr。
+- pydoll 内部用 ws://localhost / http://localhost 连 CDP，而调试端口只绑 IPv4；
+  在 localhost 优先解析到 ::1 的系统上会握手失败。启动前装 force_localhost_ipv4()
+  兼容层，只对 localhost 过滤 IPv6（见函数说明），Linux 容器里行为不变。
 
 与 start.sh 直接启动的等价性
 ---------------------------
@@ -150,7 +153,49 @@ def _install_signal_handlers(stop_evt: asyncio.Event) -> None:
             pass
 
 
+def force_localhost_ipv4() -> None:
+    """让 pydoll 对 localhost 的解析稳定落在 IPv4（幂等、进程内生效）。
+
+    为什么需要
+    ----------
+    pydoll 内部把 CDP 端点写死成 localhost：
+      - utils/general.py::get_browser_ws_address() 请求 http://localhost:{port}/json/version
+      - connection_handler.py 页面连接用 ws://localhost:{port}/devtools/page/...
+      - /json/version 返回的 webSocketDebuggerUrl 也带 localhost（跟随请求 Host）
+    而 Chrome 136+ 的 --remote-debugging-port 强制只绑 127.0.0.1（IPv4）。
+    在 localhost 优先解析到 ::1 的系统上（部分 Windows、IPv6 优先的 Linux），
+    pydoll 连 ::1 会被拒（WinError 1225 / ConnectionRefused），报 FailedToStartBrowser，
+    明明浏览器 IPv4 端点好好的却启动失败 —— 实测本机 Windows 就踩到。
+
+    做法
+    ----
+    给 socket.getaddrinfo 装一层薄过滤：仅当查询主机是 localhost 时丢掉 AF_INET6
+    结果。Chrome 调试端口本就只监听 IPv4，因此任何平台这样做都正确；Linux 容器里
+    localhost 本就解析到 127.0.0.1，行为完全不变（生产无感）。
+      - 幂等：重复调用不会叠加过滤层。
+      - 兜底：若某主机只有 IPv6 记录（极端情况）则保留原结果，不把唯一可用地址过滤掉。
+    """
+    import socket
+
+    current = socket.getaddrinfo
+    if getattr(current, "_pydoll_ipv4_only", False):
+        return
+
+    def _ipv4_localhost(host, port, *args, **kwargs):
+        infos = current(host, port, *args, **kwargs)
+        if isinstance(host, str) and host.lower() == "localhost":
+            ipv4 = [item for item in infos if item[0] != socket.AF_INET6]
+            if ipv4:
+                return ipv4
+        return infos
+
+    _ipv4_localhost._pydoll_ipv4_only = True
+    socket.getaddrinfo = _ipv4_localhost
+
+
 async def run() -> int:
+    # 必须在 pydoll 建立任何 CDP 连接之前装好兼容层。
+    force_localhost_ipv4()
     from pydoll.browser.chromium import Chrome
     from pydoll.browser.options import ChromiumOptions
 

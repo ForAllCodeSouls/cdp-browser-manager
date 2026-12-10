@@ -6,7 +6,8 @@
 覆盖五层：
   1. 后端：默认值、归一化、环境变量/label 透传、restore 还原、/instance/new 校验与远端转发
   2. start.sh：默认分支不变、pydoll 分支剔除端口参数（真跑一遍生成逻辑）、缺依赖回退
-  3. pydoll_start.py：参数清单过滤/补初始页、不加 --enable-automation、先关连接再等信号、看门狗
+  3. pydoll_start.py：参数清单过滤/补初始页、不加 --enable-automation、先关连接再等信号、
+     看门狗、localhost→IPv4 兼容层（防 ::1 解析导致 pydoll 握手失败）
   4. Dockerfile：两份 browser 镜像都装 python3 + pydoll 并 COPY 启动器，版本与 CI 一致
   5. 前端：新建弹窗下拉、提交字段、模板读写、徽章、i18n 词条
 
@@ -479,6 +480,50 @@ class LauncherProcessTests(unittest.TestCase):
         src = _read("pydoll_start.py")
         self.assertLess(src.index("await browser.close()"),
                         src.index("await stop.wait()"))
+
+    def test_localhost_ipv4_filter_applied_before_pydoll_import(self):
+        """兼容层必须在 pydoll 建立 CDP 连接前装好（源码顺序断言）。"""
+        src = _read("pydoll_start.py")
+        self.assertLess(src.index("force_localhost_ipv4()\n"),
+                        src.index("from pydoll.browser.chromium import Chrome"))
+
+    def test_force_localhost_ipv4_filters_only_localhost_v6(self):
+        """localhost 去掉 IPv6、其他主机不动、纯 IPv6 主机兜底、重复调用幂等。"""
+        import socket
+
+        mod = self._load(self.tmpdir / "missing.txt")
+        orig = socket.getaddrinfo
+        try:
+            def fake(host, port, *a, **kw):
+                if host == "localhost":
+                    return [
+                        (socket.AF_INET6, 1, 6, "", ("::1", port, 0, 0)),
+                        (socket.AF_INET, 1, 6, "", ("127.0.0.1", port)),
+                    ]
+                if host == "v6only":
+                    return [(socket.AF_INET6, 1, 6, "", ("::1", port, 0, 0))]
+                return [(socket.AF_INET, 1, 6, "", ("93.184.216.34", port))]
+
+            socket.getaddrinfo = fake
+            mod.force_localhost_ipv4()
+
+            r = socket.getaddrinfo("localhost", 9223)
+            self.assertEqual(len(r), 1)
+            self.assertEqual(r[0][0], socket.AF_INET, "localhost 必须只剩 IPv4")
+            self.assertEqual(r[0][4][0], "127.0.0.1")
+
+            r2 = socket.getaddrinfo("example.com", 80)
+            self.assertEqual(r2[0][0], socket.AF_INET, "其他主机不受影响")
+
+            r3 = socket.getaddrinfo("v6only", 443)
+            self.assertEqual(r3[0][0], socket.AF_INET6, "只有 IPv6 时应兜底保留")
+
+            # 幂等：重复安装不叠加，也不改变结果
+            mod.force_localhost_ipv4()
+            mod.force_localhost_ipv4()
+            self.assertEqual(len(socket.getaddrinfo("localhost", 9223)), 1)
+        finally:
+            socket.getaddrinfo = orig
 
     def test_watchdog_marks_dead_after_repeated_failures(self):
         class H(BaseHTTPRequestHandler):
