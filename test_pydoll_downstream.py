@@ -21,20 +21,25 @@
   - 该 Python 能 import 项目里的 app.stealth
 
 配置（环境变量，均有合理默认值）：
-  DOWNSTREAM_TEST_PY     带 pydoll 的 python（默认当前解释器）
-  DOWNSTREAM_TEST_CHROME chrome 可执行文件（默认自动探测常见位置）
-  DOWNSTREAM_TEST_PORT   CDP 端口（默认 9333，换端口可避开 TIME_WAIT）
+  DOWNSTREAM_TEST_PY       带 pydoll 的 python（默认当前解释器）
+  DOWNSTREAM_TEST_CHROME   chrome 可执行文件（默认自动探测常见位置）
+  DOWNSTREAM_TEST_PORT     CDP 端口（默认 9333，换端口可避开 TIME_WAIT）
+  DOWNSTREAM_TEST_ARGS_FILE 现成的参数清单（每行一个参数）。指定后直接用它，
+                           验证 start.sh 真实产出的完整参数集而非内置简化清单。
 
-示例：
+示例（简化参数）：
   DOWNSTREAM_TEST_PY=./.venv_pydollcheck/Scripts/python.exe \\
   DOWNSTREAM_TEST_CHROME=./_slim_probe/chrome-win64/chrome.exe \\
+  python test_pydoll_downstream.py
+
+示例（生产真实参数集，从 start.sh 的 CHROME_ARGS 原样导出成文件）：
+  DOWNSTREAM_TEST_ARGS_FILE=/path/to/real_chrome_args.txt \\
   python test_pydoll_downstream.py
 """
 
 import http.server
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -221,12 +226,28 @@ def start_launcher(chrome: Path):
     args_file = tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", suffix=".txt", delete=False
     )
-    args_file.write(
-        f"--remote-debugging-port={PORT}\n"
-        "--no-first-run\n"
-        "--no-default-browser-check\n"
-        "--disable-blink-features=AutomationControlled\n"
-    )
+    source = os.environ.get("DOWNSTREAM_TEST_ARGS_FILE", "")
+    if source:
+        # 用 start.sh 真实产出的参数清单（生产路径），把端口换成测试端口。
+        # pydoll_start.py 的 read_args() 会剔除 --remote-debugging-port=，
+        # 端口实际由 PYDOLL_PORT 决定，这里替换只为清单语义一致。
+        raw = Path(source).read_text(encoding="utf-8")
+        lines = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if line.startswith("--remote-debugging-port="):
+                line = f"--remote-debugging-port={PORT}"
+            if line:
+                lines.append(line)
+        args_file.write("\n".join(lines) + "\n")
+        print(f"[INFO] 使用真实参数清单 {source}: {len(lines)} 项", flush=True)
+    else:
+        args_file.write(
+            f"--remote-debugging-port={PORT}\n"
+            "--no-first-run\n"
+            "--no-default-browser-check\n"
+            "--disable-blink-features=AutomationControlled\n"
+        )
     args_file.close()
 
     env = os.environ.copy()
