@@ -398,6 +398,14 @@ jobs:
       - name: Run multihost / auth tests
         run: python test_multihost.py
 
+      # 第 1 批 P0 止血的真实执行路径回归（M-01 定时任务 / M-02 分享令牌 /
+      # M-03 票据提权）。此前这些用例只存在于本地，CI 不跑：修好了没有门禁，
+      # 以后谁改回去也不会红。这里补上门禁（M-30 想闭合的正是这条）。
+      - name: Run P0 fix regression tests
+        run: |
+          python test_backend_p0_fixes.py
+          python test_backend_batch2.py
+
       # 启动器契约（默认 chrome 不变 / pydoll 参数剔除 / 缺依赖回退 / 镜像与 CI 版本一致）。
       - name: Run browser launcher contract tests
         run: python test_browser_launcher.py

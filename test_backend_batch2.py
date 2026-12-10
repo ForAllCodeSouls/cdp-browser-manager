@@ -342,3 +342,9 @@ class WsPumpCleanupTests(_PatchedMainTest):
                 end = len(src)
             block = src[start:end]
             self.assertIn("ws_pump_cleanup", block, route)
+
+
+if __name__ == "__main__":
+    # 此前缺这一段：直接 `python test_backend_batch2.py` 会零输出、退出码 0，
+    # 批量跑测试时极易被当成「跑过了」。与其它套件统一用 unittest.main()。
+    unittest.main()
