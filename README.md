@@ -51,6 +51,8 @@
     DOWNSTREAM_TEST_CHROME=./_slim_probe/chrome-win64/chrome.exe \
     python test_pydoll_downstream.py
     ```
+    加 `DOWNSTREAM_TEST_ARGS_FILE=<含 --headless=new 的参数清单>` 可复现生产完整参数集与 headless-new 内核。
+  - 无头身份覆盖（`probe_headless_stealth.py`）：CI 只在 full 模式验「身份天然干净」，headless 内核的原生 UA 是 `HeadlessChrome`，其「可被 StealthGuard 盖掉」此前无人验证。本脚本在 headless-new 下对同一页面做前后对照（`HeadlessChrome` → `Chrome`），实测通过，补上这块缺口。
 
 > **为什么容器里多了一层 socat 转发**：Chrome 136+ 起把 DevTools 强制绑在 `127.0.0.1`，`--remote-debugging-address=0.0.0.0` 在 148+ 已被完全忽略。若让 Chrome 直接监听 9222，manager 从容器外网桥 IP 访问会超时（表现为「CDP 未响应 / 画面无法连接 / targets 502」）。因此 `start.sh` 让 Chrome 只监听容器内 9223，再由 socat 把 `0.0.0.0:9222` 透明转发到 `127.0.0.1:9223`，对 manager 和外部客户端仍是 9222，完全无感。两份 browser 镜像都内置了 socat。
 
