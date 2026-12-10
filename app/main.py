@@ -1098,8 +1098,8 @@ def normalize_browser_launcher(name) -> str:
 def parse_browser_stealth(value) -> bool:
     """把请求里的 browser_stealth 解析成布尔（兼容 true / "1" / "on" / "yes"）。
 
-    只做解析，不判断启动器是否支持——「给了却不适用」由 /instance/new 明确 400，
-    避免出现「界面显示已伪装、实际什么都没做」的假象。
+    两种启动器都支持伪装：chrome 直接启动由 start.sh 加 WebRTC 参数并用
+    chrome_stealth.py 写偏好，pydoll 由 pydoll_start.py 设 options，效果一致。
     """
     if isinstance(value, bool):
         return value
@@ -1447,7 +1447,7 @@ PROFILE_LABEL = "cdp.profile"
 PROFILE_OWNER_LABEL = "cdp.profile.owner"
 BROWSER_MODE_LABEL = "cdp.browser.mode"
 BROWSER_LAUNCHER_LABEL = "cdp.browser.launcher"
-# 伪装开关（仅 pydoll 启动器支持）：label 记成 "1"/"0"，老容器没有这个 label 即视作关闭。
+# 伪装开关（两种启动器都支持）：label 记成 "1"/"0"，老容器没有这个 label 即视作关闭。
 BROWSER_STEALTH_LABEL = "cdp.browser.stealth"
 MANAGER_ID = os.environ.get("MANAGER_ID", "default")
 # M-38：profile 导出/导入用的临时容器打专属 label，manager 启动时按 TTL 清残留。
@@ -1906,9 +1906,8 @@ def restore_instances():
             mode = "full"
         # 老容器没有这个 label，按默认启动器还原，视图字段始终有值。
         launcher = normalize_browser_launcher(c.labels.get(BROWSER_LAUNCHER_LABEL, ""))
-        # 伪装同理：老容器没有 label 即关闭；且只可能挂在 pydoll 启动器上。
-        stealth = (c.labels.get(BROWSER_STEALTH_LABEL, "") == "1"
-                   and launcher == "pydoll")
+        # 伪装同理：老容器没有这个 label 即关闭；两种启动器都可能开着。
+        stealth = c.labels.get(BROWSER_STEALTH_LABEL, "") == "1"
         ports = parse_ports(c)
         # 两种无头模式都没有 VNC/noVNC 端口，只要求 CDP 端口存在
         if ports.get("debug_port") is None:
@@ -2171,8 +2170,8 @@ def start_browser_instance(
     persistent = profile_mode == "persistent"
     # 启动器只影响容器内「谁拉起 chrome」，端口/参数/协议不变；非法值落回 chrome。
     launcher = normalize_browser_launcher(browser_launcher)
-    # 伪装是 pydoll 启动参数层的能力：非 pydoll 启动器一律压成 False（start.sh 也不认）。
-    stealth = bool(browser_stealth) and launcher == "pydoll"
+    # 伪装落在启动参数层，两种启动器都支持（start.sh 按 launcher 选落地方式）。
+    stealth = bool(browser_stealth)
     # 每实例独立代理：只放行常见 scheme，禁止注入空白/换行/引号。
     proxy = str(proxy or "").strip()
     if proxy and not re.match(r"^(http|https|socks5|socks4)://[^\s'\"]+$", proxy):
@@ -3465,13 +3464,6 @@ async def new_instance(request: Request):
         raise HTTPException(
             status_code=400,
             detail="browser_launcher 只能是 " + " / ".join(VALID_BROWSER_LAUNCHERS),
-        )
-    # 伪装只在 pydoll 启动参数层实现：明确 400 好过默默关掉（否则界面显示已伪装、
-    # 实际什么都没做，是最坏的一种“成功”）。
-    if browser_stealth and browser_launcher != "pydoll":
-        raise HTTPException(
-            status_code=400,
-            detail="browser_stealth 只对 pydoll 启动器生效，请先把浏览器启动器切到 pydoll",
         )
     if mode == "persistent" and not PROFILE_NAME_RE.fullmatch(name):
         raise HTTPException(

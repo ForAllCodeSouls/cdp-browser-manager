@@ -68,7 +68,10 @@ RUN apt update \
 
 COPY start.sh /app/start.sh
 COPY pydoll_start.py /app/pydoll_start.py
-RUN sed -i 's/\r$//' /app/start.sh /app/pydoll_start.py && chmod +x /app/start.sh /app/pydoll_start.py
+# chrome 直接启动路径的伪装偏好写入器（BROWSER_STEALTH=1 时由 start.sh 调用）。
+COPY chrome_stealth.py /app/chrome_stealth.py
+RUN sed -i 's/\r$//' /app/start.sh /app/pydoll_start.py /app/chrome_stealth.py \
+ && chmod +x /app/start.sh /app/pydoll_start.py /app/chrome_stealth.py
 
 # 无头内核只有 CDP，不暴露 VNC/noVNC 端口
 EXPOSE 9222

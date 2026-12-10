@@ -46,18 +46,15 @@ if [ "$BROWSER_LAUNCHER" = "pydoll" ]; then
     fi
 fi
 
-# 伪装开关（BROWSER_STEALTH=1）：只有 pydoll 启动器认这个开关。
-# 它作用在「启动参数层」——WebRTC 防泄漏参数 + DNT/语言偏好，由 pydoll_start.py 落地。
-# chrome 直接启动路径不认它，保证历史行为一字不变；给了却没配 pydoll 时明确告警并忽略。
+# 伪装开关（BROWSER_STEALTH=1）：两种启动器都生效，落在「启动参数层」。
+#   pydoll    : pydoll_start.py 设 options（WebRTC 参数 + pydoll 自己写 Preferences）
+#   chrome    : 本脚本加 WebRTC 参数，并用 chrome_stealth.py 写 Preferences
+# 两者效果一致：WebRTC 防泄漏 + DNT + zh-CN 语言偏好。默认关闭，历史行为不变。
 BROWSER_STEALTH="${BROWSER_STEALTH:-0}"
 case "$BROWSER_STEALTH" in
     1|true|TRUE|yes|on) BROWSER_STEALTH=1 ;;
     *) BROWSER_STEALTH=0 ;;
 esac
-if [ "$BROWSER_STEALTH" = "1" ] && [ "$BROWSER_LAUNCHER" != "pydoll" ]; then
-    echo "WARN: BROWSER_STEALTH=1 只对 pydoll 启动器生效，当前 launcher=$BROWSER_LAUNCHER，已忽略伪装开关" >&2
-    BROWSER_STEALTH=0
-fi
 
 # 启动自检：直接打到 stdout，让 manager 的实例日志/全局日志能看到。
 # 之前 chrome 报错被重定向进文件，崩溃时只剩 exit 127 无从排查。
@@ -145,6 +142,13 @@ CHROME_ARGS=(
     --window-size=1920,1080
 )
 
+# 伪装开关：WebRTC 防泄漏是纯启动参数，两种启动器都加（pydoll 那边也会设同名
+# options，幂等；start.sh 写参数文件的循环会剔除调试端口，不影响这条）。
+if [ "$BROWSER_STEALTH" = "1" ]; then
+    CHROME_ARGS+=(--force-webrtc-ip-handling-policy=disable_non_proxied_udp)
+    echo "browser stealth: webrtc=disable_non_proxied_udp"
+fi
+
 # 每实例独立代理：manager 创建实例时传入 BROWSER_PROXY=http://host:port 或 socks5://...
 # 只对合法 scheme 放行，避免把任意参数注入 Chrome 命令行。
 case "$BROWSER_PROXY" in
@@ -223,12 +227,24 @@ if [ "$BROWSER_LAUNCHER" = "pydoll" ]; then
     export PYDOLL_PORT="$CDP_LISTEN_PORT"
     echo "pydoll launch: bin=$PYDOLL_BIN port=$PYDOLL_PORT args=$(wc -l < /tmp/pydoll_chrome_args.txt)"
     if [ "$BROWSER_STEALTH" = "1" ]; then
-        # 交给 pydoll_start.py 在启动参数层落地（WebRTC 策略 + DNT/语言偏好）。
+        # 偏好由 pydoll 自己的 browser_preferences 写；这里只把开关/语言传下去。
         export PYDOLL_STEALTH=1
-        echo "pydoll stealth: webrtc=disable_non_proxied_udp languages=${PYDOLL_STEALTH_LANGUAGES:-zh-CN,zh}"
+        export PYDOLL_STEALTH_LANGUAGES="${BROWSER_STEALTH_LANGUAGES:-${PYDOLL_STEALTH_LANGUAGES:-zh-CN,zh}}"
+        echo "pydoll stealth: webrtc=disable_non_proxied_udp languages=$PYDOLL_STEALTH_LANGUAGES"
     fi
     python3 "$PYDOLL_SCRIPT" &
 else
+    if [ "$BROWSER_STEALTH" = "1" ]; then
+        # chrome 直接启动没有 pydoll 的 browser_preferences 那一层，用独立脚本在
+        # 拉起 Chrome 之前把偏好写进 Default/Preferences（深合并，不碰其它设置）。
+        STEALTH_SCRIPT="${STEALTH_SCRIPT:-/app/chrome_stealth.py}"
+        if command -v python3 >/dev/null 2>&1 && [ -f "$STEALTH_SCRIPT" ]; then
+            python3 "$STEALTH_SCRIPT" "$PROFILE_DIR" \
+                || echo "WARN: 伪装偏好写入失败，浏览器仍按其它参数启动" >&2
+        else
+            echo "WARN: 无 python3 或缺少 $STEALTH_SCRIPT，伪装偏好未写入（WebRTC 参数仍生效）" >&2
+        fi
+    fi
     "$CHROME_BIN" "${CHROME_ARGS[@]}" about:blank &
 fi
 

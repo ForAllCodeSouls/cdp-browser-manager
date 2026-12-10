@@ -162,7 +162,7 @@ async function submitNew(launcher, mode, stealth) {
     w.close();
   }
 
-  console.log("[6] 伪装复选框：勾了才提交，且只对 pydoll 生效");
+  console.log("[6] 伪装复选框：勾了才提交，两种启动器都生效");
   {
     const on = await submitNew("pydoll", "headless", true);
     eq(on.errors.length, 0, "勾选提交全程无 JS 异常");
@@ -171,34 +171,35 @@ async function submitNew(launcher, mode, stealth) {
     const off = await submitNew("pydoll", "headless", false);
     eq(off.body && off.body.browser_stealth, false, "pydoll + 未勾选 → browser_stealth=false");
 
-    // chrome 下复选框是禁用的，就算有人用脚本把 checked 改成 true 也不该发出去：
-    // 后端会 400 挡「chrome + 伪装」，前端必须先自洽。
+    // chrome 直接启动同样支持伪装：勾了就发 true，不能被启动器过滤掉
     const chrome = await submitNew("chrome", "full", true);
-    eq(chrome.body && chrome.body.browser_stealth, false, "chrome + 勾选 → 强制 false");
+    eq(chrome.errors.length, 0, "chrome 勾选提交无 JS 异常");
+    eq(chrome.body && chrome.body.browser_stealth, true, "chrome + 勾选 → browser_stealth=true");
     eq(chrome.body && chrome.body.browser_launcher, "chrome", "启动器字段不受影响");
+
+    const chromeOff = await submitNew("chrome", "full", false);
+    eq(chromeOff.body && chromeOff.body.browser_stealth, false, "chrome + 未勾选 → false");
   }
 
-  console.log("[7] 复选框只在 pydoll 下可用");
+  console.log("[7] 复选框与启动器解耦（不再按 launcher 禁用）");
   {
     const w = makeDom();
-    const sel = w.document.getElementById("createLauncher");
     const box = w.document.getElementById("createStealth");
     ok(!!box, "#createStealth 存在");
     eq(box && box.type, "checkbox", "是复选框");
+    eq(box.disabled, false, "默认可用（chrome 也是默认启动器）");
 
-    sel.value = "chrome";
-    w.syncStealthRow();
-    eq(box.disabled, true, "chrome 下禁用");
-
-    sel.value = "pydoll";
-    w.syncStealthRow();
-    eq(box.disabled, false, "pydoll 下可用");
-
-    // 切回 chrome 只禁用、不清空：再切回来勾选还在
+    // 切换启动器不应影响勾选状态与可用性
+    const sel = w.document.getElementById("createLauncher");
     box.checked = true;
     sel.value = "chrome";
-    w.syncStealthRow();
-    eq(box.checked, true, "禁用时不清空已勾选状态");
+    sel.dispatchEvent(new w.Event("change"));
+    eq(box.disabled, false, "切到 chrome 仍可用");
+    eq(box.checked, true, "切启动器不清空勾选");
+    sel.value = "pydoll";
+    sel.dispatchEvent(new w.Event("change"));
+    eq(box.checked, true, "切回 pydoll 勾选还在");
+    eq(w.__jsErrors.length, 0, "切换链路无 JS 异常");
     w.close();
   }
 
@@ -269,18 +270,21 @@ async function submitNew(launcher, mode, stealth) {
     w.close();
   }
 
-  console.log("[10] 伪装徽章只挂在 pydoll + 伪装实例上");
+  console.log("[10] 伪装徽章只看 browser_stealth，与启动器无关");
   {
     const w = makeDom();
-    const both = w.kernelBadge({ browser_mode: "headless", browser_launcher: "pydoll",
-                                 browser_stealth: true });
+    const pydollStealth = w.kernelBadge({ browser_mode: "headless", browser_launcher: "pydoll",
+                                          browser_stealth: true });
+    const chromeStealth = w.kernelBadge({ browser_mode: "full", browser_launcher: "chrome",
+                                          browser_stealth: true });
     const pydollOnly = w.kernelBadge({ browser_mode: "headless", browser_launcher: "pydoll",
                                        browser_stealth: false });
     const old = w.kernelBadge({ browser_mode: "headless" });
-    ok(both.indexOf("badge stealth") >= 0, "pydoll + 伪装 → 多一枚伪装徽章");
+    ok(pydollStealth.indexOf("badge stealth") >= 0, "pydoll + 伪装 → 多一枚伪装徽章");
+    ok(chromeStealth.indexOf("badge stealth") >= 0, "chrome 直接启动 + 伪装也挂伪装徽章");
     ok(pydollOnly.indexOf("badge stealth") < 0, "只开 pydoll 不加伪装徽章");
     ok(old.indexOf("badge stealth") < 0, "老实例（无字段）不加伪装徽章");
-    ok(both.indexOf("badge pydoll") >= 0, "pydoll 徽章仍在");
+    ok(pydollStealth.indexOf("badge pydoll") >= 0, "pydoll 徽章仍在");
     w.close();
   }
 

@@ -55,12 +55,17 @@ BIN = os.environ.get("PYDOLL_BIN", "/usr/bin/chrome")
 PORT = int(os.environ.get("PYDOLL_PORT", "9223"))
 START_TIMEOUT = int(os.environ.get("PYDOLL_START_TIMEOUT", "20"))
 VERBOSE = os.environ.get("PYDOLL_VERBOSE", "").strip().lower() not in ("", "0", "false", "no")
-# 伪装开关：面板「pydoll 伪装」复选框 → manager 环境变量 BROWSER_STEALTH=1
-# → start.sh 转成 PYDOLL_STEALTH=1。默认关闭。
-STEALTH = os.environ.get("PYDOLL_STEALTH", "").strip().lower() not in ("", "0", "false", "no")
+# 伪装开关：面板复选框 → manager 环境变量 BROWSER_STEALTH=1 → start.sh 转成
+# PYDOLL_STEALTH=1。默认关闭；只认这几个真值，与 start.sh 的判定口径保持一致
+# （否则同一个 BROWSER_STEALTH=随便 在两层会得出不同结论）。
+STEALTH = os.environ.get("PYDOLL_STEALTH", "").strip().lower() in ("1", "true", "yes", "on")
 # 语言偏好：容器里的 Chrome 默认 en-US，而镜像只留了 en-US / zh-CN 两套语言包，
-# 与面板的 zh-CN 界面、中文用户身份对齐。可用环境变量覆盖，不写死。
-STEALTH_LANGUAGES = os.environ.get("PYDOLL_STEALTH_LANGUAGES", "zh-CN,zh").strip() or "zh-CN,zh"
+# 与面板的 zh-CN 界面、中文用户身份对齐。统一环境变量优先，兼容初版使用的 PYDOLL_* 名字。
+STEALTH_LANGUAGES = (
+    os.environ.get("BROWSER_STEALTH_LANGUAGES", "").strip()
+    or os.environ.get("PYDOLL_STEALTH_LANGUAGES", "").strip()
+    or "zh-CN,zh"
+)
 
 # WebRTC 防泄漏：禁用「非代理 UDP」，让 ICE 候选只能走代理，避免站点用 STUN
 # 反查出宿主真实 IP。这是 pydoll 官方 stealth 文档给出的唯一启动级参数。

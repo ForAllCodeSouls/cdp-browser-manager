@@ -1007,7 +1007,7 @@
             padding-bottom: 12px; border-bottom: 1px solid var(--border-soft); }
         .row { margin-bottom: 16px; }
         .row label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
-        /* 弹窗里的内联复选框（pydoll 伪装开关）：下面的 .row input 是给文本框用的
+        /* 弹窗里的内联复选框（启动层伪装开关）：下面的 .row input 是给文本框用的
            满宽样式，复选框被套上会拉成横贯弹窗的大方块，这里显式还原成原生尺寸。 */
         .row label.sw-check {
             display: flex; align-items: center; gap: 8px; margin-bottom: 0;
@@ -1016,7 +1016,6 @@
         .row label.sw-check input[type="checkbox"] {
             width: auto; margin: 0; padding: 0; flex: 0 0 auto; accent-color: #4b8f8c;
         }
-        .row label.sw-check.disabled { color: var(--muted); cursor: not-allowed; }
         .row select, .row input {
             width: 100%; padding: 8px 10px; font: inherit; font-size: 13px;
             background: var(--surface-2); color: var(--text);

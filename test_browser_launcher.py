@@ -16,6 +16,7 @@
 
 import asyncio
 import importlib
+import json
 import os
 import shutil
 import subprocess
@@ -183,19 +184,22 @@ class StartInstanceStealthTests(unittest.TestCase):
         # 不能顺手改掉启动器本身
         self.assertEqual(cap["env"]["BROWSER_LAUNCHER"], "pydoll")
 
-    def test_chrome_cannot_enable_stealth(self):
-        """chrome 直接启动路径不认伪装：传了 True 也要压成关，避免“显示已伪装”的假象。"""
+    def test_chrome_can_enable_stealth(self):
+        """chrome 直接启动路径同样支持伪装：参数由 start.sh 加、偏好由 chrome_stealth.py 写。"""
         cap, info = self._capture(browser_mode="full", browser_launcher="chrome",
                                   browser_stealth=True)
-        self.assertEqual(cap["env"]["BROWSER_STEALTH"], "0")
-        self.assertEqual(cap["labels"][APPMain.BROWSER_STEALTH_LABEL], "0")
-        self.assertFalse(info["browser_stealth"])
+        self.assertEqual(cap["env"]["BROWSER_STEALTH"], "1")
+        self.assertEqual(cap["labels"][APPMain.BROWSER_STEALTH_LABEL], "1")
+        self.assertTrue(info["browser_stealth"])
+        self.assertEqual(cap["env"]["BROWSER_LAUNCHER"], "chrome")
 
-    def test_invalid_launcher_with_stealth_off(self):
+    def test_invalid_launcher_keeps_stealth(self):
+        """非法启动器落回 chrome，但伪装开关本身不丢（chrome 已支持）。"""
         cap, info = self._capture(browser_mode="headless", browser_launcher="nonsense",
                                   browser_stealth=True)
-        self.assertEqual(cap["env"]["BROWSER_STEALTH"], "0")
-        self.assertFalse(info["browser_stealth"])
+        self.assertEqual(cap["env"]["BROWSER_LAUNCHER"], "chrome")
+        self.assertEqual(cap["env"]["BROWSER_STEALTH"], "1")
+        self.assertTrue(info["browser_stealth"])
 
 
 # --------------------------------------------------------------- 后端：重启还原
@@ -245,14 +249,15 @@ class RestoreLauncherTests(unittest.TestCase):
         })
         self.assertFalse(item["browser_stealth"])
 
-    def test_stealth_label_ignored_on_chrome(self):
-        """label 被人手改成 1 也不能让 chrome 实例显示成「已伪装」。"""
+    def test_stealth_label_honored_on_chrome(self):
+        """chrome 直接启动的实例也能开着伪装，重启后必须按 label 还原。"""
         item = self._restore_with({
             "cdp.sid": "sid-restore",
             APPMain.BROWSER_MODE_LABEL: "full",
+            APPMain.BROWSER_LAUNCHER_LABEL: "chrome",
             APPMain.BROWSER_STEALTH_LABEL: "1",
         })
-        self.assertFalse(item["browser_stealth"])
+        self.assertTrue(item["browser_stealth"])
 
 
 # --------------------------------------------------------------- 后端：/instance/new
@@ -309,13 +314,14 @@ class NewInstanceApiTests(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(sent["payload"]["browser_launcher"], "pydoll")
 
-    def test_rejects_stealth_on_chrome(self):
-        """chrome + 伪装必须 400：静默降级会让界面显示已伪装、实际什么都没做。"""
-        r = self.client.post(
-            "/instance/new", json={"browser_launcher": "chrome", "browser_stealth": True}
+    def test_accepts_stealth_on_chrome(self):
+        """chrome 直接启动也能开伪装（start.sh 落地），不再 400。"""
+        r, captured = self._post_and_capture(
+            {"browser_mode": "full", "browser_launcher": "chrome", "browser_stealth": True}
         )
-        self.assertEqual(r.status_code, 400)
-        self.assertIn("browser_stealth", r.text)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(captured["kwargs"]["browser_stealth"])
+        self.assertEqual(captured["args"][6], "chrome")
 
     def test_stealth_passed_as_keyword(self):
         r, captured = self._post_and_capture(
@@ -384,18 +390,23 @@ class StartScriptLauncherTests(unittest.TestCase):
     def test_cleanup_kills_launcher(self):
         self.assertIn('pkill -f "pydoll_start.py"', self.src)
 
-    def test_stealth_only_for_pydoll(self):
-        """伪装只对 pydoll 生效：给了却没配 pydoll 必须告警并忽略，不能静默生效。"""
+    def test_stealth_applies_to_both_launchers(self):
+        """伪装对两种启动器都生效，落地方式按启动器分流。"""
         self.assertIn('BROWSER_STEALTH="${BROWSER_STEALTH:-0}"', self.src)
-        self.assertIn("只对 pydoll 启动器生效", self.src)
-        # 伪装是在 pydoll 分支里 export 的，chrome 分支一个字都不该动
+        # 不再有「只对 pydoll 生效」的降级告警
+        self.assertNotIn("只对 pydoll 启动器生效", self.src)
+        # pydoll：开关 + 语言传给启动器脚本
         idx_pydoll = self.src.index('if [ "$BROWSER_LAUNCHER" = "pydoll" ]; then\n    # pydoll 自己注入')
         idx_stealth = self.src.index("export PYDOLL_STEALTH=1")
         self.assertGreater(idx_stealth, idx_pydoll, "PYDOLL_STEALTH 必须在 pydoll 分支内")
+        # chrome：WebRTC 参数 + 偏好写入脚本
+        self.assertIn("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", self.src)
+        self.assertIn('STEALTH_SCRIPT="${STEALTH_SCRIPT:-/app/chrome_stealth.py}"', self.src)
+        self.assertIn('python3 "$STEALTH_SCRIPT" "$PROFILE_DIR"', self.src)
 
     @unittest.skipUnless(shutil.which("bash"), "需要 bash 才能实测伪装开关分支")
-    def test_stealth_env_reaches_launcher(self):
-        """真跑 start.sh 的伪装开关判定：值归一化、非 pydoll 被忽略、pydoll 下 export。"""
+    def test_stealth_env_parsing(self):
+        """真跑 start.sh 的伪装开关归一化：不会再按启动器把开关压成 0。"""
         src = self.src.replace("\r\n", "\n")
         start = src.index('BROWSER_STEALTH="${BROWSER_STEALTH:-0}"')
         end = src.index("# 启动自检：直接打到 stdout")
@@ -412,20 +423,14 @@ class StartScriptLauncherTests(unittest.TestCase):
             return subprocess.run(["bash", "-c", script], capture_output=True,
                                   text=True, timeout=20)
 
-        p = run("pydoll", "1")
-        self.assertIn("RESULT=1", p.stdout)
-        self.assertNotIn("WARN:", p.stderr)
-
-        for truthy in ("true", "on", "yes"):
-            self.assertIn("RESULT=1", run("pydoll", truthy).stdout, truthy)
-
-        for falsy in ("", "0", "off", "随便"):
-            self.assertIn("RESULT=0", run("pydoll", falsy).stdout, repr(falsy))
-
-        # chrome 下请求伪装 → 告警 + 归零
-        p = run("chrome", "1")
-        self.assertIn("RESULT=0", p.stdout)
-        self.assertIn("只对 pydoll 启动器生效", p.stderr)
+        for launcher in ("pydoll", "chrome"):
+            p = run(launcher, "1")
+            self.assertIn("RESULT=1", p.stdout, launcher)
+            self.assertNotIn("WARN:", p.stderr, launcher)
+            for truthy in ("true", "on", "yes"):
+                self.assertIn("RESULT=1", run(launcher, truthy).stdout, (launcher, truthy))
+            for falsy in ("", "0", "off", "随便"):
+                self.assertIn("RESULT=0", run(launcher, falsy).stdout, (launcher, falsy))
 
     def test_socat_forward_and_wait_kept(self):
         self.assertIn('socat TCP-LISTEN:"$CDP_PUBLIC_PORT"', self.src)
@@ -477,6 +482,11 @@ class StartScriptLauncherTests(unittest.TestCase):
         launcher = appdir / "pydoll_start.py"
         launcher.write_text("# mock launcher\n", encoding="utf-8")
 
+        # chrome 直接启动路径的偏好写入脚本：mock python3 只记录调用，不真执行它，
+        # 所以这里只要有个存在的文件即可（start.sh 会先判 -f）。
+        stealth_script = appdir / "chrome_stealth.py"
+        stealth_script.write_text("# mock stealth writer\n", encoding="utf-8")
+
         src = self.src.replace("\r\n", "\n")
         end = src.index("# 5) CDP 端口转发")
         code = src[:end]
@@ -500,6 +510,7 @@ class StartScriptLauncherTests(unittest.TestCase):
             "BROWSER_MODE": "headless",
             "PROFILE_DIR": str(tmp / "profile"),
             "PYDOLL_MOCK_REC": str(tmp / "called.txt"),
+            "STEALTH_SCRIPT": stealth_script.as_posix(),
         })
 
         def run(extra=None, remove_launcher=False):
@@ -567,11 +578,28 @@ class StartScriptLauncherTests(unittest.TestCase):
         self.assertNotIn("pydoll stealth:", out)
         self.assertIn("STEALTH=\n", rec + "\n")
 
-        # 7) chrome + 伪装 → 回退告警，且 chrome 分支照旧启动
+        # 7) chrome + 伪装 → 真的加 WebRTC 参数，并真的调偏好写入脚本
         out, rec = run({"BROWSER_LAUNCHER": "chrome", "BROWSER_STEALTH": "1"})
-        self.assertIn("只对 pydoll 启动器生效", out)
+        self.assertIn("stealth=1", out)
+        self.assertIn("browser stealth: webrtc=disable_non_proxied_udp", out)
         self.assertIn("CHROME-LAUNCHED", out)
-        self.assertEqual(rec, "")
+        self.assertIn("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", out,
+                      "chrome 命令行必须带上 WebRTC 防泄漏参数")
+        self.assertIn(stealth_script.as_posix(), rec, "必须调用偏好写入脚本")
+        self.assertIn(str(tmp / "profile"), rec, "偏好写入脚本要收到 PROFILE_DIR")
+        self.assertNotIn("PYDOLL_STEALTH", rec, "chrome 路径不该设 pydoll 的变量")
+
+        # 8) chrome 不勾伪装 → 参数与调用都不出现，行为与历史完全一致
+        out, rec = run({"BROWSER_LAUNCHER": "chrome"})
+        self.assertIn("stealth=0", out)
+        self.assertNotIn("force-webrtc-ip-handling-policy", out)
+        self.assertNotIn("browser stealth:", out)
+        self.assertIn("CHROME-LAUNCHED", out)
+        self.assertEqual(rec, "", "没勾伪装就不该调 python3")
+        # pydoll 分支也不该被这段影响
+        out, rec = run({"BROWSER_LAUNCHER": "pydoll", "BROWSER_STEALTH": "1"})
+        self.assertNotIn(stealth_script.as_posix(), rec,
+                         "pydoll 路径的偏好由 pydoll 自己写，不调 chrome 那个脚本")
 
     @unittest.skipUnless(shutil.which("bash"), "需要 bash 才能实测参数清单生成")
     def test_arg_file_excludes_debug_port(self):
@@ -791,6 +819,93 @@ class LauncherProcessTests(unittest.TestCase):
             srv.server_close()
 
 
+# --------------------------------------------------------------- chrome_stealth.py
+class ChromeStealthWriterTests(unittest.TestCase):
+    """chrome 直接启动路径的偏好写入器（不依赖 pydoll，CI 里必跑）。"""
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="cdp-stealth-"))
+        sys.path.insert(0, str(ROOT))
+        import chrome_stealth as mod
+        self.mod = mod
+        self.prefs = self.tmpdir / "Default" / "Preferences"
+
+    def _write_existing(self, data):
+        self.prefs.parent.mkdir(parents=True, exist_ok=True)
+        self.prefs.write_text(json.dumps(data), encoding="utf-8")
+
+    def _read(self):
+        return json.loads(self.prefs.read_text(encoding="utf-8"))
+
+    def test_creates_preferences_when_missing(self):
+        self.mod.apply(str(self.tmpdir))
+        out = self._read()
+        self.assertIs(out["enable_do_not_track"], True)
+        self.assertEqual(out["webrtc"]["ip_handling_policy"], "disable_non_proxied_udp")
+        self.assertEqual(out["intl"]["accept_languages"], "zh-CN,zh")
+
+    def test_deep_merge_keeps_siblings(self):
+        """与 pydoll 的顶层浅合并不同，这里必须逐叶子合并，不能冲掉同块兄弟键。"""
+        self._write_existing({
+            "profile": {"password_manager_enabled": True,
+                        "content_settings": {"exceptions": {"https://a.com,*": {"x": 1}}}},
+            "intl": {"accept_languages": "en-US,en", "charset_default": "ISO-8859-1"},
+            "webrtc": {"multiple_routes_enabled": True},
+            "custom_key": 42,
+        })
+        self.mod.apply(str(self.tmpdir))
+        out = self._read()
+        self.assertEqual(out["profile"]["content_settings"]["exceptions"],
+                         {"https://a.com,*": {"x": 1}})
+        self.assertEqual(out["intl"]["charset_default"], "ISO-8859-1", "同块兄弟键必须保留")
+        self.assertEqual(out["intl"]["accept_languages"], "zh-CN,zh")
+        self.assertEqual(out["webrtc"]["multiple_routes_enabled"], True, "同块兄弟键必须保留")
+        self.assertEqual(out["webrtc"]["ip_handling_policy"], "disable_non_proxied_udp")
+        self.assertEqual(out["custom_key"], 42)
+
+    def test_language_overridable(self):
+        os.environ["BROWSER_STEALTH_LANGUAGES"] = "en-US,en"
+        try:
+            self.mod.apply(str(self.tmpdir))
+            self.assertEqual(self._read()["intl"]["accept_languages"], "en-US,en")
+        finally:
+            os.environ.pop("BROWSER_STEALTH_LANGUAGES", None)
+
+    def test_broken_json_backed_up_not_lost_silently(self):
+        self.prefs.parent.mkdir(parents=True, exist_ok=True)
+        self.prefs.write_text("{ 坏掉的 json", encoding="utf-8")
+        self.mod.apply(str(self.tmpdir))
+        self.assertTrue((self.tmpdir / "Default" / "Preferences.bad").exists(),
+                        "坏文件要留现场，不能悄悄覆盖")
+        self.assertIs(self._read()["enable_do_not_track"], True)
+
+    def test_idempotent(self):
+        self.mod.apply(str(self.tmpdir))
+        first = self._read()
+        self.mod.apply(str(self.tmpdir))
+        self.assertEqual(self._read(), first)
+
+    def test_main_rejects_missing_dir_arg(self):
+        argv = sys.argv
+        sys.argv = ["chrome_stealth.py"]
+        old = os.environ.pop("PROFILE_DIR", None)
+        try:
+            self.assertEqual(self.mod.main(), 1)
+        finally:
+            sys.argv = argv
+            if old is not None:
+                os.environ["PROFILE_DIR"] = old
+
+    def test_main_writes_and_reports(self):
+        argv = sys.argv
+        sys.argv = ["chrome_stealth.py", str(self.tmpdir)]
+        try:
+            self.assertEqual(self.mod.main(), 0)
+        finally:
+            sys.argv = argv
+        self.assertIs(self._read()["enable_do_not_track"], True)
+
+
 # --------------------------------------------------------------- 镜像
 class DockerfileLauncherTests(unittest.TestCase):
     FILES = ("Dockerfile.browser", "Dockerfile.browser-headless")
@@ -822,6 +937,12 @@ class DockerfileLauncherTests(unittest.TestCase):
             src = _read(name)
             self.assertIn("COPY pydoll_start.py /app/pydoll_start.py", src, name)
             self.assertIn("chmod +x /app/start.sh /app/pydoll_start.py", src, name)
+            # chrome 直接启动路径的伪装偏好写入器也要进镜像，否则 stealth 只在 pydoll 下有效
+            self.assertIn("COPY chrome_stealth.py /app/chrome_stealth.py", src, name)
+            chmod_line = [ln for ln in src.splitlines() if ln.strip().startswith("&& chmod +x")
+                          or ln.strip().startswith("RUN chmod +x")]
+            self.assertTrue(chmod_line, name)
+            self.assertIn("/app/chrome_stealth.py", " ".join(chmod_line), name)
             self.assertTrue(src.rstrip().endswith('CMD ["/app/start.sh"]'), name)
 
     def test_version_matches_ci_pin(self):
@@ -927,8 +1048,9 @@ class FrontendLauncherTests(unittest.TestCase):
         self.assertIn('for="createStealth"', html)
         # 默认不勾：老用户升级后行为不变
         self.assertNotIn('id="createStealth" checked', html)
-        # 复选框必须能联动启动器（否则 chrome 下也能勾，后端会 400）
-        self.assertIn('id="createLauncher" onchange="onLauncherChange()"', html)
+        # 复选框与启动器无关：两种启动器都支持伪装，不该有禁用联动
+        self.assertNotIn("syncStealthRow", html)
+        self.assertNotIn('id="createStealth" disabled', html)
 
     def test_stealth_css_not_fullwidth(self):
         """`.row input` 是满宽样式，复选框套上去会被拉成大方块，必须有专门覆盖。"""
@@ -957,8 +1079,9 @@ class FrontendLauncherTests(unittest.TestCase):
     def test_create_payload_sends_stealth(self):
         js = _read("app", "static", "js", "03-instances.js")
         self.assertIn("browser_stealth: wantStealth,", js)
-        # 只有 pydoll 下才算真开（chrome 下即使被人为置 checked 也不发）
-        self.assertIn('browserLauncher === "pydoll"', js)
+        # 伪装与启动器解耦：不再按 launcher 过滤（chrome 直接启动也支持）
+        self.assertNotIn('browserLauncher === "pydoll" &&', js)
+        self.assertIn('const wantStealth = !!($("createStealth")', js)
 
     def test_stealth_state_persisted_to_localstorage(self):
         js = _read("app", "static", "js", "03-instances.js")
@@ -980,7 +1103,7 @@ class FrontendLauncherTests(unittest.TestCase):
         self.assertIn('"浏览器启动器": {', js)
         self.assertIn('"Chrome 直接启动 — 默认，与之前完全一致": {', js)
         self.assertIn('"pydoll 启动 — 用容器内 pydoll 拉起同一个 Chrome": {', js)
-        self.assertIn('"pydoll 伪装（WebRTC 防泄漏 + 隐私偏好 + 语言）": {', js)
+        self.assertIn('"启动层伪装（WebRTC 防泄漏 + 隐私偏好 + 语言）": {', js)
         self.assertIn('"伪装": {', js)
 
 
