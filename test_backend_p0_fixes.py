@@ -453,5 +453,51 @@ class HumanizedFailureTests(_PatchedMainTest):
             path.unlink(missing_ok=True)
 
 
+class InvalidJsonShapeTests(_PatchedMainTest):
+    """写接口收到非 JSON 对象（数组/标量/字符串）时必须 400，不能 AttributeError 500。
+
+    这些端点直接 `payload.get(...)`，若请求体是 `[]` 或 `"x"`，顶层类型不对会
+    抛 `AttributeError: 'list' object has no attribute 'get'` → 500。统一在解析后
+    校验 isinstance(dict)。覆盖本轮冒烟实测发现的全部漏网点。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self._bind_core_modules()
+        self.patch(APPMain, "API_KEY", "")
+
+    def _assert_400_not_500(self, method, url, payload):
+        r = getattr(self.client, method)(url, json=payload)
+        self.assertNotEqual(r.status_code, 500, f"{url} 不得因请求体类型 500: {r.text}")
+        self.assertEqual(r.status_code, 400, f"{url} 应明确 400: {r.text}")
+
+    def test_profile_import_rejects_array(self):
+        self._assert_400_not_500("post", "/profile/import", [])
+
+    def test_profile_import_rejects_string(self):
+        self._assert_400_not_500("post", "/profile/import", "x")
+
+    def test_script_save_rejects_array(self):
+        # 脚本库端点挂在 app 上（main 注册），无 API_KEY 时放行鉴权
+        self._assert_400_not_500("post", "/api/scripts", [])
+
+    def test_inject_rejects_array(self):
+        # body 解析在 sid 查找之前，传数组应先被 400 拦下
+        self._assert_400_not_500("post", "/api/instance/fakesid/inject", [])
+
+    def test_inject_watch_rejects_array(self):
+        self._assert_400_not_500("post", "/api/instance/fakesid/watch", [])
+
+    def test_share_update_rejects_array(self):
+        self._assert_400_not_500("post", "/api/share", [])
+
+    def test_bad_json_still_400(self):
+        # 非法 JSON 本体（非对象也非合法值）同样 400，不 500
+        r = self.client.post("/profile/import", content=b"not json",
+                             headers={"Content-Type": "application/json"})
+        self.assertNotEqual(r.status_code, 500, r.text)
+        self.assertEqual(r.status_code, 400, r.text)
+
+
 if __name__ == "__main__":
     unittest.main()

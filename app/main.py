@@ -4966,6 +4966,8 @@ async def import_profile(request: Request):
         payload = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="请求体必须是 JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
     host_id = str(payload.get("host") or "")
     source_name = str(payload.get("source_name") or "")
     name = str(payload.get("name") or "")

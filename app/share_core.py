@@ -62,6 +62,8 @@ async def api_share_update(request: Request):
         body = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="请求体不是合法 JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
     sids = body.get("sids") or []
     if not isinstance(sids, list):
         raise HTTPException(status_code=400, detail="sids 必须是数组")

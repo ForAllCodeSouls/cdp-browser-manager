@@ -261,6 +261,8 @@ async def api_inject_scripts_save(request: Request):
         payload = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="无效的 JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
     script_id = str(payload.get("id", "") or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", script_id):
         raise HTTPException(status_code=400, detail="脚本 ID 只能包含字母数字、下划线、点和连字符")
@@ -316,6 +318,8 @@ async def api_inject(sid: str, request: Request):
         payload = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="无效的 JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
     script_id = str(payload.get("script_id", "") or "").strip()
     code = str(payload.get("code", "") or "")
     script = resolve_inject_script(script_id) if script_id else None
@@ -414,6 +418,8 @@ async def api_inject_watch_start(sid: str, request: Request):
         payload = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="无效的 JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
     script_ids = payload.get("scripts") or []
     if not isinstance(script_ids, list) or not script_ids:
         raise HTTPException(status_code=400, detail="scripts 必须是非空数组")
