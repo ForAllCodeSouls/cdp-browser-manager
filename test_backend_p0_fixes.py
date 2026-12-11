@@ -320,5 +320,138 @@ class TicketPrivilegeTests(_PatchedMainTest):
         self.assertIn(hashlib.sha256(token.encode("utf-8")).hexdigest()[:8], logged)
 
 
+class HumanizedFailureTests(_PatchedMainTest):
+    """「失败却报成功」类缺口的真实执行路径回归。"""
+
+    def setUp(self):
+        super().setUp()
+        self._bind_core_modules()
+        self.store = {"schedules": []}
+
+        def fake_load(kind, default=None):
+            return copy.deepcopy(self.store.get(kind, default if default is not None else []))
+
+        def fake_save(kind, data):
+            self.store[kind] = copy.deepcopy(data)
+            return True
+
+        self.patch(APPMain, "store_load", fake_load)
+        self.patch(APPMain, "store_save", fake_save)
+        self.patch(APPMain, "audit", lambda *a, **kw: None)
+        self.patch(schedules_core, "SELF_BASE_URL", "http://127.0.0.1:8000")
+
+    def test_schedule_failure_is_persisted_and_exposed(self):
+        def boom(*a, **kw):
+            raise RuntimeError("cdp down")
+
+        self.patch(APPMain, "cdp_command", boom)
+        payload = {"action": "eval", "targets": [{"sid": "s1", "tid": "t1"}],
+                   "expression": "1+1"}
+        r = self.client.post("/api/schedules", json=payload)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.store["schedules"][0]["next_run"] = time.time() - 1
+        with mock.patch("threading.Thread", _SyncThread):
+            schedules_core.schedule_tick()
+        job = self.store["schedules"][0]
+        self.assertEqual(job["last_status"], "error")
+        self.assertIn("cdp down", job["last_error"])
+        self.assertEqual(job["fail_count"], 1)
+        got = self.client.get("/api/schedules").json()
+        self.assertEqual(got["schedules"][0]["last_status"], "error")
+
+    def test_schedule_bad_params_are_400(self):
+        cases = [
+            {"action": "eval", "targets": []},
+            {"action": "bogus", "targets": [{"sid": "s", "tid": "t"}]},
+            {"action": "stop", "sid": "s", "interval_sec": "abc"},
+            {"action": "stop", "sid": "s", "interval_sec": 10},
+        ]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                self.assertEqual(self.client.post("/api/schedules", json=payload).status_code, 400)
+        r = self.client.post("/api/schedules", json={"action": "stop", "sid": "s",
+                                                     "enabled": "false"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIs(r.json()["item"]["enabled"], False)
+
+    def test_save_failure_returns_500(self):
+        self.patch(APPMain, "_save_json", lambda *a, **kw: False)
+        r = self.client.post("/api/templates", json={"name": "tpl", "config": {}})
+        self.assertEqual(r.status_code, 500, r.text)
+        self.assertIn("DATA_DIR", r.json()["detail"])
+
+    def test_stop_failure_keeps_instance_and_returns_502(self):
+        import docker
+
+        sid = "stopfail001"
+        try:
+            with APPMain.LOCK:
+                APPMain.INSTANCES[sid] = {"sid": sid, "container_id": "cid-x", "status": "running"}
+            self.patch(APPMain, "stop_stealth_guard", lambda *a, **kw: None)
+            self.patch(APPMain, "stop_inject_watcher", lambda *a, **kw: None)
+            self.patch(APPMain.client.containers, "get",
+                       mock.MagicMock(side_effect=docker.errors.APIError("boom")))
+            r = self.client.post("/api/instance/" + sid + "/stop")
+            self.assertEqual(r.status_code, 502, r.text)
+            self.assertIn("端口", r.json()["detail"])
+            with APPMain.LOCK:
+                item = APPMain.INSTANCES[sid]
+            self.assertEqual(item["status"], "stop_failed")
+            self.assertIn("boom", item["stop_error"])
+        finally:
+            with APPMain.LOCK:
+                APPMain.INSTANCES.pop(sid, None)
+
+    def test_stop_all_reports_failures(self):
+        import docker
+
+        sid = "stopallfail"
+        try:
+            with APPMain.LOCK:
+                APPMain.INSTANCES[sid] = {"sid": sid, "container_id": "cid-y", "status": "running"}
+            self.patch(APPMain, "stop_stealth_guard", lambda *a, **kw: None)
+            self.patch(APPMain, "stop_inject_watcher", lambda *a, **kw: None)
+            self.patch(APPMain.client.containers, "get",
+                       mock.MagicMock(side_effect=docker.errors.APIError("boom")))
+            r = self.client.post("/api/instance/stop-all")
+            self.assertEqual(r.status_code, 200, r.text)
+            body = r.json()
+            self.assertIs(body["ok"], False)
+            self.assertEqual(len(body["failed"]), 1)
+        finally:
+            with APPMain.LOCK:
+                APPMain.INSTANCES.pop(sid, None)
+
+    def test_health_reports_unwritable_data_dir(self):
+        self.patch(APPMain, "_DATA_DIR_PROBE_ERROR", "PermissionError: read-only")
+        r = self.client.get("/api/health")
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertIn("DATA_DIR", r.json()["detail"])
+
+    def test_list_reports_profiles_error(self):
+        import docker
+
+        self.patch(APPMain, "_DATA_DIR_PROBE_ERROR", "")
+        self.patch(APPMain, "sync_instances", lambda: None)
+        self.patch(APPMain, "REMOTE_HOSTS", [])
+        self.patch(APPMain.client.volumes, "list",
+                   mock.MagicMock(side_effect=docker.errors.APIError("docker down")))
+        r = self.client.get("/api/list")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn("docker down", r.json().get("profiles_error", ""))
+
+    def test_broken_schedules_json_is_reported_not_empty(self):
+        path = APPMain.STORE_FILES["schedules"]
+        try:
+            path.write_text("{not valid json", encoding="utf-8")
+            # setUp 把 store_load 换成了内存 fake，这里直接跑真实 loader 造出错误状态。
+            APPMain._load_json(path, [])
+            r = self.client.get("/api/schedules")
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertIn("load_error", r.json())
+        finally:
+            path.unlink(missing_ok=True)
+
+
 if __name__ == "__main__":
     unittest.main()

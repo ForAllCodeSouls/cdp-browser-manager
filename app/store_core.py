@@ -16,7 +16,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Dict
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
 
@@ -75,6 +75,18 @@ def store_save(kind: str, data) -> bool:
         return _m()._save_json(STORE_FILES[kind], data)
 
 
+SAVE_FAILED_DETAIL = "数据目录不可写或磁盘已满，本次修改未保存，请检查 DATA_DIR 挂载"
+
+
+def _save_or_500(kind: str, data) -> None:
+    """保存类端点统一入口：写失败必须 500，不能再返回 ok 骗用户。
+
+    审计写入是 best-effort（失败只告警），不在这里，保持独立。
+    """
+    if not store_save(kind, data):
+        raise HTTPException(status_code=500, detail=SAVE_FAILED_DETAIL)
+
+
 # 请求内"已手动审计"标记：处理器调用 audit() 后置 True，写操作统一审计中间件
 # 据此跳过该请求，避免同一操作出现语义化 + http 两条重复记录。
 # ContextVar 保证并发请求之间互不串扰；后台线程（schedule.run 等）不在请求
@@ -131,7 +143,7 @@ async def api_audit_get(limit: int = 200):
 
 
 async def api_audit_clear():
-    store_save("audit", [])
+    _save_or_500("audit", [])
     return {"ok": True}
 
 
@@ -148,7 +160,7 @@ async def api_tags_set(sid: str, request: Request):
         "tags": [str(x)[:30] for x in (body.get("tags") or [])][:20],
     }
     tags[sid] = entry
-    store_save("tags", tags)
+    _save_or_500("tags", tags)
     await audit_async("tag.set", sid, detail=entry["label"])
     return {"ok": True, "entry": entry}
 
@@ -156,7 +168,7 @@ async def api_tags_set(sid: str, request: Request):
 async def api_tags_delete(sid: str):
     tags = store_load("tags", {})
     tags.pop(sid, None)
-    store_save("tags", tags)
+    _save_or_500("tags", tags)
     return {"ok": True}
 
 
@@ -178,13 +190,13 @@ async def api_snippets_save(request: Request):
         items[idx] = item
     else:
         items.append(item)
-    store_save("snippets", items)
+    _save_or_500("snippets", items)
     return {"ok": True, "item": item}
 
 
 async def api_snippets_delete(sid: str):
     items = [x for x in store_load("snippets", []) if x.get("id") != sid]
-    store_save("snippets", items)
+    _save_or_500("snippets", items)
     return {"ok": True}
 
 
@@ -206,13 +218,13 @@ async def api_templates_save(request: Request):
         items[idx] = item
     else:
         items.append(item)
-    store_save("templates", items)
+    _save_or_500("templates", items)
     return {"ok": True, "item": item}
 
 
 async def api_templates_delete(tid: str):
     items = [x for x in store_load("templates", []) if x.get("id") != tid]
-    store_save("templates", items)
+    _save_or_500("templates", items)
     return {"ok": True}
 
 
@@ -234,13 +246,13 @@ async def api_recordings_save(request: Request):
         items[idx] = item
     else:
         items.append(item)
-    store_save("recordings", items)
+    _save_or_500("recordings", items)
     return {"ok": True, "item": item}
 
 
 async def api_recordings_delete(rid: str):
     items = [x for x in store_load("recordings", []) if x.get("id") != rid]
-    store_save("recordings", items)
+    _save_or_500("recordings", items)
     return {"ok": True}
 
 

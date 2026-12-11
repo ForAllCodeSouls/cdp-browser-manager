@@ -13,7 +13,7 @@ import time
 import urllib.request
 import uuid
 from urllib.parse import quote
-from fastapi import Request
+from fastapi import HTTPException, Request
 
 
 if __package__:
@@ -23,8 +23,8 @@ else:
 
 # M-46：显式依赖边界（详见 deps.py）。
 REQUIRED_DEPS = (
-    "API_KEY", "audit", "cdp_command", "log", "parse_json_body",
-    "store_load", "store_save",
+    "API_KEY", "STORE_FILES", "audit", "cdp_command", "load_json_error",
+    "log", "parse_json_body", "store_load", "store_save",
 )
 
 
@@ -56,9 +56,44 @@ _running_ids = set()          # 正在执行的 job id（防同一 job 重叠）
 _running_lock = threading.Lock()
 
 
+def _set_job_status(job_id, status: str, error: str = "") -> None:
+    """把执行结果写回 schedules.json：以前失败只留日志，面板永远显示正常。"""
+    if not job_id:
+        return
+    with SCHEDULE_LOCK:
+        items = _m().store_load("schedules", [])
+        found = False
+        for item in items:
+            if isinstance(item, dict) and item.get("id") == job_id:
+                item["last_status"] = status
+                item["last_attempt"] = time.time()
+                if error:
+                    item["last_error"] = str(error)[:500]
+                    try:
+                        item["fail_count"] = int(item.get("fail_count") or 0) + 1
+                    except (TypeError, ValueError):
+                        item["fail_count"] = 1
+                else:
+                    item["last_error"] = ""
+                found = True
+                break
+        if not found:
+            return
+        if not _m().store_save("schedules", items):
+            _m().log.warning("定时任务 %s 的结果回写失败：数据目录不可写", job_id)
+
+
 def schedule_run(job: dict) -> None:
-    """执行一条定时任务：创建/停止实例，或 Runtime.evaluate。"""
+    """执行一条定时任务：创建/停止实例，或 Runtime.evaluate。
+
+    执行结果（成功/失败原因）落回 job，面板才能显示「上次失败：…」；
+    「0 个有效目标」不再被当成一次成功执行。
+    """
     action = job.get("action")
+    jid = job.get("id")
+    name = job.get("name", "")
+    error = ""
+    sent = 0
     try:
         if action == "stop":
             url = SELF_BASE_URL + "/instance/" + quote(job.get("sid", ""), safe="") + "/stop"
@@ -66,23 +101,37 @@ def schedule_run(job: dict) -> None:
             if _m().API_KEY:
                 req.add_header("X-API-Key", _m().API_KEY)
             urllib.request.urlopen(req, timeout=10).read()
+            sent = 1
         elif action == "eval":
-            targets = job.get("targets") or []
+            # 存量数据里可能混有非 dict 元素，跳过但不让整个 tick 抛错；
+            # 过滤后一个有效目标都没有，就是配置错误，不能写成功审计。
+            targets = [t for t in (job.get("targets") or [])[:50] if isinstance(t, dict)]
+            if not targets:
+                raise ValueError("eval 任务没有有效目标：targets 为空或元素不是 {sid, tid} 对象")
             # R3-09：整个 eval 有 wall-clock 预算；cdp_command 自身连接/响应各有
             # 6s 超时，这里再加 job 级 deadline，防止 50 个 target 串行累计过长。
             deadline = time.time() + SCHEDULE_CMD_TIMEOUT
-            for t in targets[:50]:
+            for t in targets:
                 if time.time() >= deadline:
-                    _m().log.warning("定时任务 eval 超时，提前结束: %s", job.get("name", ""))
+                    _m().log.warning("定时任务 eval 超时，提前结束: %s", name)
                     break
-                # 存量数据里可能混有非 dict 元素，跳过而非让整个 tick 抛错。
-                if not isinstance(t, dict):
-                    continue
                 _m().cdp_command(t.get("sid", ""), t.get("tid", ""), "Runtime.evaluate",
                             {"expression": job.get("expression", ""), "returnByValue": True})
-        _m().audit("schedule.run", detail=job.get("name", ""))
+                sent += 1
+            if not sent:
+                raise RuntimeError("eval 任务所有目标都未下发（执行超时或目标无效）")
+        else:
+            raise ValueError(f"未知任务类型: {action}")
     except Exception as e:
-        _m().log.warning("定时任务 %s 执行失败: %s", job.get("name"), e)
+        error = f"{type(e).__name__}: {e}"
+        _m().log.warning("定时任务 %s(%s) 执行失败: %s", name, jid, error)
+        _m().audit("schedule.fail", sid=str(job.get("sid") or ""),
+                   detail=f"{name}: {error}"[:300])
+    if error:
+        _set_job_status(jid, "error", error)
+    else:
+        _m().audit("schedule.run", detail=name)
+        _set_job_status(jid, "ok")
 
 
 def _schedule_run_tracked(job: dict) -> None:
@@ -132,21 +181,21 @@ def schedule_tick() -> None:
         jid = job.get("id")
         # R3-09：同一 job 仍在跑则跳过本轮（防重叠）；并发达标时本轮不提交，
         # 下一轮 tick 重试（其 next_run 未回写，仍为 due）。并发峰值受
-        # SCHEDULE_MAX_WORKERS 限制。用 threading.Thread 保留测试同步语义。
+        # SCHEDULE_MAX_WORKERS 限制。
         with _running_lock:
             if jid in _running_ids or _ACTIVE["count"] >= SCHEDULE_MAX_WORKERS:
                 continue
             _running_ids.add(jid)
             _ACTIVE["count"] += 1
             _ACTIVE["peak"] = max(_ACTIVE["peak"], _ACTIVE["count"])
-        threading.Thread(target=_schedule_run_tracked, args=(job,),
-                         daemon=True, name=f"sched-job-{jid}").start()
         submitted.append(job)
     if submitted:
         # 本轮所有已提交任务的 next_run 合并为一次 load+save（R2-01）：消除
         # N 个任务 × 全文件读写的 O(N) 放大，也把「用户编辑被 tick 旧快照
         # 覆盖」的丢失更新窗口缩到单次原子写。被跳过的（running）不回写，
         # 下一轮 tick 仍会被判定为 due 并重新尝试。
+        # 必须先写调度字段再启动线程：否则线程写回的 last_status/last_error
+        # 会被这里的旧快照盖掉，面板又变回「一切正常」。
         with SCHEDULE_LOCK:
             current = _m().store_load("schedules", [])
             sub_ids = {j.get("id") for j in submitted}
@@ -156,7 +205,12 @@ def schedule_tick() -> None:
                     continue
                 j["next_run"] = now + _job_interval(j)
                 j["last_run"] = now
-            _m().store_save("schedules", current)
+            if not _m().store_save("schedules", current):
+                _m().log.warning("定时任务调度字段回写失败：数据目录不可写")
+    for job in submitted:
+        # 用 threading.Thread 保留测试 patch 后的同步执行语义。
+        threading.Thread(target=_schedule_run_tracked, args=(job,),
+                         daemon=True, name=f"sched-job-{job.get('id')}").start()
 
 
 def schedule_loop() -> None:
@@ -172,39 +226,101 @@ threading.Thread(target=schedule_loop, name="schedule-loop", daemon=True).start(
 
 
 async def api_schedules_get():
-    return {"schedules": _m().store_load("schedules", [])}
+    result = {"schedules": _m().store_load("schedules", [])}
+    # 文件损坏时明确告诉前端「读不出来」，而不是显示「暂无任务」。
+    load_error = _m().load_json_error(_m().STORE_FILES["schedules"])
+    if load_error:
+        result["load_error"] = load_error
+    return result
+
+
+def _parse_enabled(value) -> bool:
+    """严格布尔：字符串 "false"/"0" 必须是 False（旧实现 bool("false") 为 True）。"""
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off", ""):
+            return False
+        raise HTTPException(status_code=400, detail="enabled 必须是布尔值或 true/false 字符串")
+    return bool(value)
+
+
+def _parse_interval(value) -> int:
+    try:
+        interval = int(value if value not in (None, "") else 3600)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="interval_sec 必须是 ≥60 的整数")
+    if interval < 60:
+        raise HTTPException(status_code=400, detail="interval_sec 必须 ≥60 秒")
+    return interval
 
 
 async def api_schedules_save(request: Request):
     body = await _m().parse_json_body(request)
+    job_id = str(body.get("id") or "")
     with SCHEDULE_LOCK:  # 与 schedule_tick 的 next_run 回写互斥，防丢失更新（R2-01）
         items = _m().store_load("schedules", [])
+        idx = next((i for i, x in enumerate(items)
+                    if isinstance(x, dict) and x.get("id") == job_id), -1) if job_id else -1
+        old = items[idx] if idx >= 0 else {}
+        # 局部编辑（只传 name / interval_sec）要沿用存量字段，不能把 targets
+        # 当成空数组再判 400——那是历史允许的编辑方式（见 test_backend_batch4）。
+        action = body.get("action", old.get("action", "eval"))
+        if action not in ("stop", "eval"):
+            raise HTTPException(status_code=400, detail="action 只能是 stop 或 eval")
+        enabled = _parse_enabled(body.get("enabled", old.get("enabled", True)))
+        interval = _parse_interval(body.get("interval_sec", old.get("interval_sec")))
+        targets = body.get("targets", old.get("targets", []))
+        if not isinstance(targets, list):
+            raise HTTPException(status_code=400, detail="targets 必须是数组")
+        # 存量任务可能本来就是空 targets 且只改名字/间隔；没显式传 targets 时
+        # 不拦这种编辑，否则既有数据就没法保存了。
+        if action == "eval" and not targets and (idx < 0 or "targets" in body):
+            # 兼容存量 targets 里混有非 dict 元素（执行时跳过），但整个数组不能为空，
+            # 否则任务一直在跑却从不执行——用户会以为表达式写错了。
+            raise HTTPException(status_code=400, detail="eval 任务的 targets 不能为空")
         item = {
-            "id": str(body.get("id") or uuid.uuid4().hex),
-            "name": str(body.get("name") or "未命名任务")[:60],
-            "action": body.get("action") if body.get("action") in ("stop", "eval") else "eval",
-            "enabled": bool(body.get("enabled", True)),
-            "interval_sec": max(60, int(body.get("interval_sec") or 3600)),
-            "sid": str(body.get("sid") or ""),
-            "targets": body.get("targets") or [],
-            "expression": str(body.get("expression") or "")[:10000],
-            "next_run": time.time() + max(60, int(body.get("interval_sec") or 3600)),
+            "id": job_id or uuid.uuid4().hex,
+            "name": str(body.get("name") or old.get("name") or "未命名任务")[:60],
+            "action": action,
+            "enabled": enabled,
+            "interval_sec": interval,
+            "sid": str(body.get("sid", old.get("sid", "")) or ""),
+            "targets": targets,
+            "expression": str(body.get("expression", old.get("expression", "")) or "")[:10000],
+            "next_run": time.time() + interval,
             "last_run": 0,
+            # 新建时状态为空；执行后由 schedule_run 落盘，面板据此显示成功/失败。
+            "last_status": "",
+            "last_error": "",
+            "last_attempt": 0,
+            "fail_count": 0,
         }
-        idx = next((i for i, x in enumerate(items) if x.get("id") == item["id"]), -1)
         if idx >= 0:
-            item["next_run"] = items[idx].get("next_run", item["next_run"])
+            # 编辑任务时保留上次执行结果，别把它清成「从未运行」。
+            for key in ("last_status", "last_error", "last_attempt", "fail_count", "next_run"):
+                if key in items[idx]:
+                    item[key] = items[idx][key]
             items[idx] = item
         else:
             items.append(item)
-        _m().store_save("schedules", items)
+        if not _m().store_save("schedules", items):
+            raise HTTPException(
+                status_code=500,
+                detail="数据目录不可写或磁盘已满，任务未保存，请检查 DATA_DIR 挂载",
+            )
     return {"ok": True, "item": item}
 
 
 async def api_schedules_delete(job_id: str):
     with SCHEDULE_LOCK:  # 与 schedule_tick 互斥（R2-01）
         items = [x for x in _m().store_load("schedules", []) if x.get("id") != job_id]
-        _m().store_save("schedules", items)
+        if not _m().store_save("schedules", items):
+            raise HTTPException(
+                status_code=500,
+                detail="数据目录不可写或磁盘已满，任务未删除，请检查 DATA_DIR 挂载",
+            )
     return {"ok": True}
 
 def register(app):

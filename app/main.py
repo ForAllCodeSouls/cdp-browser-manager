@@ -407,6 +407,18 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", str(Path(__file__).resolve().parent /
 UI_HOSTS_FILE = DATA_DIR / "remote_hosts.json"
 LINK_TOKENS_FILE = DATA_DIR / "link_tokens.json"
 
+# 启动期数据目录写入探针：以前 DATA_DIR 没挂对/只读时要等第一个保存请求才 500，
+# 而且那个请求还常常假装成功。这里在 import 期探一次，结果进启动日志与 /api/health。
+_DATA_DIR_PROBE_ERROR = ""
+try:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    _probe = DATA_DIR / f".write-probe-{os.getpid()}"
+    _probe.write_text("ok", encoding="utf-8")
+    _probe.unlink()
+except Exception as e:
+    _DATA_DIR_PROBE_ERROR = f"{type(e).__name__}: {e}"
+    log.error("数据目录 %s 不可写：%s；配置/任务等修改将无法保存", DATA_DIR, _DATA_DIR_PROBE_ERROR)
+
 # ---------- 端口预占（M-37，方案 B：flock 文件锁） ----------
 # uvicorn 纯 CLI 启动没有 Python 入口钩子，因此在模块导入时按启动方式判定：
 # 只有真的被 uvicorn 拉起（或显式 MANAGER_PORT_LOCK=1）才抢锁，测试 import
@@ -509,12 +521,34 @@ if _should_lock_port_at_import():
 _STORE_LOCK = threading.RLock()
 
 
+# 坏 JSON / 读取失败的路径 → 原因。读取侧仍按 default 返回（不阻断面板），
+# 但端点能据此把「文件坏了」和「本来就没数据」区分开，不再显示「暂无」骗人。
+_LOAD_ERRORS: dict = {}
+
+
+def load_json_error(path) -> str:
+    """给持久化端点用：返回该文件最近一次读取错误，没有则空串。"""
+    return _LOAD_ERRORS.get(str(path), "")
+
+
 def _load_json(path: Path, default):
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except Exception:
+    except FileNotFoundError:
+        _LOAD_ERRORS.pop(str(path), None)
         return default
+    except (ValueError, UnicodeDecodeError) as e:
+        # 原文件绝不在这里覆盖：用户还有机会拷出来修。下一次保存走「临时文件 +
+        # 原子替换」，会自然地用新数据覆盖坏文件。
+        _LOAD_ERRORS[str(path)] = f"JSON 解析失败: {e}"
+        log.error("持久化文件 %s 解析失败，已按空数据加载但保留原文件: %s", path, e)
+        return default
+    except OSError as e:
+        _LOAD_ERRORS[str(path)] = f"读取失败: {e}"
+        log.error("持久化文件 %s 读取失败: %s", path, e)
+        return default
+    _LOAD_ERRORS.pop(str(path), None)
     return data if data is not None else default
 
 
@@ -1672,8 +1706,12 @@ def profile_volume_name(name: str) -> str:
     return f"cdp-profile-{MANAGER_ID}-{safe}"
 
 
+_PROFILES_ERROR = ""
+
+
 def list_profiles() -> list:
     """列出本 manager 的所有持久 profile volume，并标注是否被实例占用。"""
+    global _PROFILES_ERROR
     with LOCK:
         used_by = {
             item.get("profile_name"): sid
@@ -1685,7 +1723,10 @@ def list_profiles() -> list:
         volumes = client.volumes.list(
             filters={"label": f"{PROFILE_LABEL}=1"}
         )
-    except docker.errors.APIError:
+    except docker.errors.APIError as e:
+        # 以前直接返回 []，前端显示「没有持久目录」，实际是 Docker API 失败。
+        _PROFILES_ERROR = f"读取持久目录失败: {e}"[:300]
+        log.warning("%s", _PROFILES_ERROR)
         return result
     for v in volumes:
         labels = v.attrs.get("Labels") or {}
@@ -1700,6 +1741,7 @@ def list_profiles() -> list:
                 "used_by": used_by.get(raw),
             }
         )
+    _PROFILES_ERROR = ""
     return sorted(result, key=lambda x: x["created"], reverse=True)
 
 
@@ -2361,23 +2403,44 @@ def stop_instance(sid: str) -> bool:
         c = client.containers.get(item["container_id"])
         c.remove(force=True)
     except docker.errors.NotFound:
+        # 容器本来就不在了：对面板来说就是已停止，正常移除。
         pass
     except docker.errors.APIError as e:
-        log.warning("删除实例 %s 的容器失败: %s", sid[:8], e)
-    finally:
-        # 无论 Docker 删除是否报错，都从面板移除，避免"幽灵实例"一直卡在列表里。
+        # 删除失败不能再假装成功：容器还活着、端口还占着。保留在面板并标记失败，
+        # 否则用户接着新建会撞上 "port is already allocated"，还以为新建坏了。
+        reason = f"容器删除失败: {e}"
+        log.warning("删除实例 %s 的容器失败: %s", sid[:8], reason)
         with LOCK:
-            INSTANCES.pop(sid, None)
+            current = INSTANCES.get(sid)
+            if current is not None:
+                current["status"] = "stop_failed"
+                current["stop_error"] = reason[:500]
+        return False
+    except Exception as e:
+        reason = f"停止实例异常: {type(e).__name__}: {e}"
+        log.warning("删除实例 %s 的容器失败: %s", sid[:8], reason)
+        with LOCK:
+            current = INSTANCES.get(sid)
+            if current is not None:
+                current["status"] = "stop_failed"
+                current["stop_error"] = reason[:500]
+        return False
+    with LOCK:
+        INSTANCES.pop(sid, None)
     # 持久模式的 volume 不随容器删除，数据保留
     log.info("停止实例 %s", sid[:8])
     return True
 
 
+# Docker 比 manager 慢就绪时，import 期恢复会失败；以前只在日志里留一行，
+# 面板从此一直空着，直到有人重启 manager。这里记住失败，首次 /api/list 起重试。
+_RESTORE_INIT_ERROR = ""
+_LAST_RESTORE_RETRY = 0.0
 try:
     restore_instances()
 except Exception as e:
-    # Docker 暂时不可用时仍允许 manager 启动，后续接口给出明确错误。
-    log.error("恢复已有实例失败（不影响新建）: %s", e)
+    _RESTORE_INIT_ERROR = f"{type(e).__name__}: {e}"
+    log.error("恢复已有实例失败（不影响启动，将在首次 /api/list 后重试）: %s", e)
 
 # M-38：清理上次异常退出遗留的 profile 临时容器（不阻塞启动）。
 try:
@@ -2988,6 +3051,16 @@ remote_fetch_semaphore = asyncio.Semaphore(REMOTE_FETCH_CONCURRENCY)
 
 async def build_list_payload(request: Request) -> dict:
     """本机 + 所有远端主机的实例聚合，管理列表与分享观看页共用。"""
+    global _LAST_RESTORE_RETRY, _RESTORE_INIT_ERROR
+    if _RESTORE_INIT_ERROR and time.time() - _LAST_RESTORE_RETRY >= 10:
+        _LAST_RESTORE_RETRY = time.time()
+        try:
+            await run_in_threadpool(restore_instances)
+        except Exception as e:
+            log.warning("实例恢复重试失败（10 秒后再试）: %s", e)
+        else:
+            log.info("Docker 就绪后已重新发现实例")
+            _RESTORE_INIT_ERROR = ""
     await run_in_threadpool(sync_instances)
     with LOCK:
         snapshot = list(INSTANCES.items())
@@ -3032,6 +3105,8 @@ async def build_list_payload(request: Request) -> dict:
         "instances": instances,
         "profiles": profiles,
         "host_errors": host_errors,
+        # Docker API 失败时列出空数组是假象，前端据此显示明确错误条。
+        "profiles_error": _PROFILES_ERROR,
     }
 
 
@@ -3247,12 +3322,21 @@ async def api_devtools_exposure(request: Request):
 
 @app.get("/api/health")
 async def api_health():
-    """存活探针：面板在线且 Docker 守护进程可达。"""
+    """存活探针：面板在线、Docker 可达、数据目录可写。"""
+    if _DATA_DIR_PROBE_ERROR:
+        raise HTTPException(
+            status_code=503,
+            detail=f"DATA_DIR 不可写，配置与任务修改无法保存: {_DATA_DIR_PROBE_ERROR}",
+        )
     try:
         await run_in_threadpool(client.ping)
-        return {"ok": True}
     except Exception as e:
         raise HTTPException(status_code=503, detail=f"Docker 不可用: {e}")
+    result = {"ok": True}
+    # 坏文件不阻断启动，但必须让人看见：否则任务列表会显示「暂无」而不是「文件坏了」。
+    if _LOAD_ERRORS:
+        result["warnings"] = [f"{p}: {msg}" for p, msg in sorted(_LOAD_ERRORS.items())]
+    return result
 
 
 def running_instance_count() -> int:
@@ -3400,6 +3484,9 @@ async def new_instance(request: Request):
     # 全局档位：新建弹窗已不再让用户选 VNC 刷新，统一用面板当前保存的档位。
     # 仍接受 payload 里的 vnc_refresh（兼容旧前端 / 远端转发）。
     vnc_refresh = get_global_vnc_refresh()
+    # 空 body / 非法 JSON 时 request.json() 会抛异常；以前 except 后 payload
+    # 没有初值，紧接着 payload.get("proxy") 直接 UnboundLocalError → 500。
+    payload = {}
     try:
         payload = await request.json()
         if isinstance(payload, dict):
@@ -3408,7 +3495,8 @@ async def new_instance(request: Request):
             browser_mode = payload.get("browser_mode", browser_mode)
             # 启动器：不传 = chrome（老前端/老脚本行为不变）。
             browser_launcher = payload.get("browser_launcher", browser_launcher)
-            # 伪装开关：不传 = 关（老前端行为不变）。仅 pydoll 启动器支持，见下方校验。
+            # 伪装开关：不传 = 关（老前端行为不变）。两种启动器都支持，
+            # 由 start.sh 按启动器决定落地方式（WebRTC 参数 + Preferences）。
             browser_stealth = parse_browser_stealth(payload.get("browser_stealth", False))
             host_id = str(payload.get("host") or "local")
             if payload.get("vnc_refresh"):
@@ -4807,9 +4895,23 @@ async def novnc_ws_proxy(websocket: WebSocket, port: int):
 @app.post("/instance/{sid}/stop")
 @app.post("/api/instance/{sid}/stop")
 async def stop_one(sid: str):
-    await run_in_threadpool(stop_instance, sid)
-    audit("instance.stop", sid)
-    return {"ok": True}
+    with LOCK:
+        existed_before = sid in INSTANCES
+    # 即使 sid 不在列表里也照常调用（保持既有路由契约与幂等清理），
+    # 但返回值要区分「本来就没这个实例」和「删除失败」。
+    ok = await run_in_threadpool(stop_instance, sid)
+    if ok and existed_before:
+        audit("instance.stop", sid)
+        return {"ok": True}
+    if ok or not existed_before:
+        return {"ok": True, "already_stopped": True}
+    with LOCK:
+        info = INSTANCES.get(sid) or {}
+    reason = info.get("stop_error") or "容器删除失败，实例仍保留在列表里"
+    raise HTTPException(
+        status_code=502,
+        detail=f"停止实例 {sid[:8]} 失败：{reason}；容器可能仍在运行、端口仍被占用，请检查 Docker 后重试",
+    )
 
 
 @app.post("/instance/stop-all")
@@ -4817,9 +4919,21 @@ async def stop_one(sid: str):
 async def stop_all():
     with LOCK:
         sids = list(INSTANCES.keys())
+    failed = []
     for sid in sids:
-        await run_in_threadpool(stop_instance, sid)
-    return {"ok": True}
+        ok = await run_in_threadpool(stop_instance, sid)
+        if not ok:
+            with LOCK:
+                info = INSTANCES.get(sid) or {}
+            failed.append({"sid": sid, "reason": str(info.get("stop_error") or "")[:200]})
+    result = {
+        "ok": not failed,
+        "stopped": len(sids) - len(failed),
+        "failed": failed,
+    }
+    if failed:
+        result["detail"] = f"{len(failed)} 个实例停止失败，容器可能仍在运行、端口仍被占用"
+    return result
 
 
 @app.get("/profile/{name}/export")
