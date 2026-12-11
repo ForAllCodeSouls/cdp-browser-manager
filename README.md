@@ -164,7 +164,23 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 | `TEMP_PROFILE_TTL` | `3600` | profile 导出 / 导入临时容器的残留清理 TTL（秒），仅清理本 manager 的超时残留 |
 | 抓屏档位细项 | 见左列说明 | 均可环境变量覆盖、默认值即原行为：`CAST_LOW_QUALITY=45`、`CAST_LOW_MAX_WIDTH=960`、`CAST_LOW_MAX_HEIGHT=540`、`CAST_MEDIUM_QUALITY=65`、`CAST_MEDIUM_MAX_WIDTH=1280`、`CAST_MEDIUM_MAX_HEIGHT=720`、`CAST_HIGH_QUALITY=80`（高清宽高仍用 `CAST_MAX_WIDTH/HEIGHT`）、`CAST_MONITOR_QUALITY=30`、`CAST_MONITOR_MAX_WIDTH=640`、`CAST_MONITOR_MAX_HEIGHT=360`、`CAST_MONITOR_MIN_INTERVAL=1.0`、`SNAP_FAST_SEC=0.2`、`SNAP_NORMAL_SEC=0.5`、`SNAP_ECO_SEC=1.0`、`AUTO_UPDATE_START_DELAY=5`、`DT_PERSIST_META_BUDGET=256` |
 
-`GET /api/health` 是存活探针：同时检查面板服务与 Docker 守护进程是否可用。镜像内 `HEALTHCHECK` 和 Compose 健康检查都使用它。
+**环境变量作用域索引**（上面的表只列 manager 侧；下面这些不在 manager 的 `environment` 里设，配错位置会「改了没效果」）：
+
+| 变量 | 默认值 | 生效位置 / 配置方法 | 是否需重建实例 |
+|---|---|---|---|
+| `BROWSER_MODE` | `full` | browser 容器，创建实例时由 API 传入 | 是（创建时决定） |
+| `BROWSER_LAUNCHER` | `chrome` | browser 容器，新建弹窗的启动器下拉 | 是 |
+| `BROWSER_STEALTH` | `0` | browser 容器，新建弹窗的伪装复选框 | 是 |
+| `BROWSER_STEALTH_LANGUAGES` | `zh-CN,zh` | browser 容器，伪装语言偏好（`PYDOLL_STEALTH_LANGUAGES` 为兼容别名） | 是 |
+| `PROFILE_DIR` | 空 | browser 容器，持久目录挂载点，由实例配置决定 | 是 |
+| `PYDOLL_VERBOSE` | 空 | browser 容器，设 `1` 才看得到 pydoll 转发的 Chrome 原始输出 | 是 |
+| `SCHEDULE_SELF_BASE_URL` | `http://127.0.0.1:8000` | manager 进程（Compose environment），定时任务 stop 动作自调用地址 | 否 |
+| `SCHEDULE_MAX_WORKERS` / `SCHEDULE_CMD_TIMEOUT` | `8` / `30` | manager 进程 | 否 |
+| `ROLLBACK_KEEP` | `5` | `upgrade.sh` 进程，只在执行升级命令时生效 | 否 |
+| `DATA_DIR` | `app/data` | manager 进程 + Compose volume 挂载 | 否（但影响所有持久化数据） |
+| `API_KEY` | 空 | manager 进程 + 面板首次输入 | 否 |
+
+`GET /api/health` 是存活探针：检查面板服务、Docker 守护进程与 `DATA_DIR` 可写性；坏 JSON 文件会以 `warnings` 字段返回但不阻断启动。镜像内 `HEALTHCHECK` 和 Compose 健康检查都使用它。
 
 ## 功能
 - 一键新建浏览器实例，可选完整内核 / 老无头 / 新无头三种方式，自动分配独立 CDP 端口（仅完整内核另分配 VNC、noVNC）
@@ -387,6 +403,24 @@ curl http://你的IP:8000/api/instance/{sid}/diag
 
 ## 部署（推荐 Docker Compose）
 
+### 首次部署（5 分钟，复制粘贴即可）
+
+**首次部署不要跑 `upgrade.sh`**——那个脚本是给「已有 manager 要换版本」用的，会按确认流程删除旧 browser 容器。首次部署按下面顺序：
+
+```bash
+# 1) 前置条件：Docker 24+ / Compose v2，且 /var/run/docker.sock 可读
+docker version --format '{{.Server.Version}}' && docker compose version
+# 2) 能拉到 GHCR 镜像（私有仓库先 docker login ghcr.io）
+docker pull ghcr.io/forallcodesouls/cdp-browser-manager:latest
+# 3) 复制仓库里的 docker-compose.yml，按需设 API_KEY 与 BROWSER_PORTS_BIND，见下方示例
+# 4) 拉取 + 启动
+docker compose pull && docker compose up -d
+# 5) 验证：返回 {"ok":true} 才算起来（DATA_DIR 不可写 / Docker 不通会 503）
+curl -fsS http://127.0.0.1:8000/api/health
+```
+
+然后浏览器打开 `http://你的IP:8000`，点「新建实例」，卡片 CDP 徽章应在 15 秒内变为「CDP 已就绪」。**对外暴露前请务必设 `API_KEY` 并把 8000 绑定到可信网络**，默认留空是免鉴权、只适合内网隔离环境。
+
 项目根目录已附带 `docker-compose.yml`（完整版还含 `AUTO_PULL_IMAGES`、`AUTO_UPDATE_INTERVAL_HOURS`、`PUBLIC_HOST` 与健康检查，以仓库内文件为准）。**多主机部署时下面这几个远程相关配置必须带上**：
 
 ```yaml
@@ -480,16 +514,40 @@ MANAGER_ID=你的部署ID CONFIRM=1 bash upgrade.sh          # 非交互/CI：�
 >
 > **从 581640e 或更早版本升级时的三个「看似坏了」的正常变化**：① **依赖版本跳变**——旧版本没有 `requirements.lock`、用宽松上界按安装日期取版本，升级后会精确锁到 lock 里的版本（fastapi 0.163 / starlette 0.52 / websockets 15 / uvicorn 0.55）；跨小版本后部分写接口对非法 JSON 从 500 改为 400（预期改善，不是回归）。升级前可 `pip freeze` 留档比对，异常先看 `LOG_LEVEL=DEBUG`。② **浏览器端口默认绑回环**——`BROWSER_PORTS_BIND` 默认从「全网卡」改为 `127.0.0.1`，经面板代理访问无感，但**直连宿主 9222 / VNC 的外部脚本或监控会突然连不上**；确需直连须显式设 `BROWSER_PORTS_BIND=0.0.0.0`（并自行做网络隔离），且**已存在的旧实例要删掉重建**才会采用新绑定（端口映射在创建时确定）。③ **端口 flock 锁**——新版 manager 启动会抢 `DATA_DIR/port_<端口>.lock`；若同一数据卷上已有第二个 manager，新实例会启动即退出，叠加 `restart: unless-stopped` 会反复重启刷日志，但 `docker logs` 里有直白的「端口已被占用，可能是另一个 manager 实例在运行」提示。遇到先查 `docker ps` 是否有遗留/重复的 manager，不要误判为管理器损坏。
 
-等价的手动命令（同样请先确认 `MANAGER_ID` 并核对容器列表）：
+等价的手动命令（同样请先确认 `MANAGER_ID` 并核对容器列表）。**优先使用 `upgrade.sh` 的交互确认**；下面特意拆成两段，防止整段复制粘贴时把删除命令一起执行。
+
+第一步：拉取镜像并**只读**查看将要删除的容器（无任何副作用）：
 
 ```bash
 docker compose --profile no-auto-start pull   # 拉取 manager + full/headless 三份镜像（含占位服务）
-docker ps -a --filter label=cdp.browser.manager=你的部署ID   # 先只读查看将要删除的容器
-docker ps -aq --filter label=cdp.browser.manager=你的部署ID | xargs -r docker rm -f   # 确认后再清理旧浏览器容器
+docker ps -a --filter label=cdp.browser.manager=你的部署ID
+```
+
+⛔ **停止点**：逐项核对上面的容器名、运行状态，确认临时目录里的数据已备份或不需要。**下面这段才会真的删除容器**，请单独复制执行：
+
+```bash
+IDS=$(docker ps -aq --filter label=cdp.browser.manager=你的部署ID)
+if [ -n "$IDS" ]; then
+    echo "即将删除：$IDS"
+    if [ "${CONFIRM:-0}" = "1" ]; then
+        echo "$IDS" | xargs -r docker rm -f
+    else
+        printf "确认删除以上容器？输入 yes 才会执行: "
+        read -r REPLY || REPLY=""
+        [ "$REPLY" = "yes" ] && echo "$IDS" | xargs -r docker rm -f || echo "已取消，未删除任何容器"
+    fi
+fi
 docker compose up -d            # 后台启动 manager
 docker compose ps              # 查看 manager 状态
 docker compose logs -f         # 跟踪日志
-docker compose down            # 停止并移除 manager（browser 实例会保留）
+```
+
+> `CONFIRM=1` 只用于自动化脚本；交互式终端会真的问一次。`xargs -r` 在部分平台语义不同，所以这里显式判空。
+
+停止 manager 是另一个动作（browser 实例会保留），**不要和上面的升级命令放在同一个代码块里**：
+
+```bash
+docker compose down
 ```
 
 > **为什么升级必须删旧容器**：browser 容器一旦创建，就固定使用创建时的镜像和 `start.sh`。只更新镜像、不删容器，旧实例仍跑旧代码（典型症状：画面能开但 CDP 连不上、切换实例画面不变）。`upgrade.sh` 已包含这一步，但会在删除前要求确认。
@@ -726,13 +784,35 @@ curl -fsS http://127.0.0.1:8000/api/health        # 启动后探针
 | 多个标签页之间配置 / 监控清单被旧数据覆盖 | 各标签页持有独立内存态，后写入的旧态覆盖新值 | 已加同源 `storage` 事件同步配置 / 监控清单 / 分组 / 主题 / lastView；`apiKey` 敏感项外部变更只提示刷新、不静默替换 |
 | 键盘用户无法关闭弹窗 / 读屏软件读不到提示 | 弹窗无 dialog 语义、提示条无 live region | 全部弹窗支持 `Esc` 关闭（只关最上层、优先于输入框快捷键）并带 dialog 语义（`role="dialog"` / `aria-modal="true"`）与基础焦点管理；提示条加 `aria-live="polite"`、错误级置 `role="alert"` |
 
+### 「面板能开，但实例/CDP 连不上」的分层自查
+
+按顺序做，**每步通过再进下一步**，不要一上来就删容器或重装：
+
+1. **manager 健康**：`curl -fsS http://127.0.0.1:8000/api/health`。返回 503 → 看 detail：`Docker 不可用` 查 docker.sock，`DATA_DIR 不可写` 查 volume 挂载权限；连同 `warnings`（坏 JSON 文件）一起看。通过 → 下一步。
+2. **容器在不在**：`docker compose ps` 与 `docker ps -a --filter label=cdp.browser.manager`。目标 browser 容器不存在或刚退出 → 查第 5 步日志；存在但状态异常 → 看端口映射。
+3. **CDP 是否就绪**：实例卡片的 CDP 徽章应变为「CDP 已就绪」；也可在宿主机 `curl -fsS http://127.0.0.1:<调试端口>/json/version`。面板徽章绿但 `/json/version` 不通 → 多半是 socat 转发没起来（看日志里 `CDP forward`）。
+4. **端口/防火墙**：创建实例时**只避让 Docker 已发布的端口，不检测宿主机上的普通进程**。若报 `port is already allocated`，用 `ss -lntp | grep -E '9222|5900|6080'`（Windows 用 `netstat -ano | findstr 9222`）查占用者；浏览器直连端口默认只绑 `127.0.0.1`，外部脚本直连需显式设 `BROWSER_PORTS_BIND=0.0.0.0` 并自行隔离。
+5. **browser 日志**：查 FATAL 与启动前缀（见下表）。`CDP forward` 只表示转发进程已启动，**不代表 Chrome 已就绪**，之后仍要验证 `/json/version`。
+6. **最后才重建**：确认以上都正常仍不通，再考虑停止/删除该实例重建；持久目录 Volume 不受容器删除影响，但**临时实例的临时目录会丢失**。
+
 查看某个 browser 容器的日志（chrome 报错现在输出到 stdout，直接用 logs 即可）：
 
 ```bash
 docker ps --filter label=cdp.browser.manager --format '{{.Names}}'
 docker logs --tail 100 <容器名>
+docker logs -f --tail 100 <容器名>                    # 实时跟
+docker logs --since 10m <容器名> 2>&1 | \
+  grep -E 'browser start|FATAL|VNC refresh|pydoll|CDP forward'
 # 面板里也可以直接看：右上角「运行日志」开关，或 /api/logs/global 接口
 ```
+
+| 日志前缀 | 含义 | 下一步 |
+|---|---|---|
+| `=== browser start: mode=... launcher=... stealth=...` | 启动参数已确定 | 对照实例配置核对 mode / launcher / 伪装开关 |
+| `VNC refresh` | VNC 刷新档位已生效 | 画面模糊/卡顿才需要调 |
+| `pydoll launch` / `pydoll stealth: on` | pydoll 启动器接管，伪装项已设 | 确认 webRTC / 语言偏好 |
+| `CDP forward` | socat 转发进程已启动 | **仍需** `curl /json/version` 验 Chrome 就绪 |
+| `FATAL` / `DevTools listening failed` | Chrome 自身启动失败 | 看上一行具体原因，通常是端口或 /dev/shm |
 
 ## 免责声明
 

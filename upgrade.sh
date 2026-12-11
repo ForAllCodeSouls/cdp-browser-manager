@@ -199,10 +199,23 @@ for i in $(seq 1 30); do
     fi
     sleep 1
 done
-if [ "$ready" -ne 1 ]; then
-    echo "警告：manager 30 秒内未就绪，请执行 docker compose logs -f 查看原因。"
+HEALTH_OK=0
+LIST_OK=0
+if [ "$ready" -eq 1 ]; then
+    HEALTH_OK=1
+else
+    echo "错误：manager 30 秒内未就绪，升级未通过校验，不可上线。" >&2
+    echo "诊断：docker compose logs -f cdp-manager" >&2
+    echo "      curl -fsS http://127.0.0.1:8000/api/health" >&2
 fi
-curl -fsS http://127.0.0.1:8000/api/list >/dev/null 2>&1 || true
+# 以前 /api/list 的失败被 || true 吞掉，最后照样打印「完成」；
+# 这里必须单独记结果，让自动化能靠退出码判断这次升级到底成没成。
+if curl -fsS http://127.0.0.1:8000/api/list >/dev/null 2>&1; then
+    LIST_OK=1
+else
+    echo "错误：/api/list 校验失败，升级未通过校验，不可上线。" >&2
+    echo "诊断：curl -fsS http://127.0.0.1:8000/api/list" >&2
+fi
 
 echo
 echo "当前镜像摘要："
@@ -216,5 +229,11 @@ echo
 echo "持久用户目录（升级后应完整保留）："
 docker volume ls --filter label=cdp.profile=1 --format 'table {{.Name}}'
 echo
-echo "完成。打开面板：http://$(hostname -I 2>/dev/null | awk '{print $1}'):8000"
-echo "然后点「新建实例」，卡片 CDP 徽章应在 15 秒内变为「CDP 已就绪」。"
+if [ "$HEALTH_OK" -eq 1 ] && [ "$LIST_OK" -eq 1 ]; then
+    echo "完成。打开面板：http://$(hostname -I 2>/dev/null | awk '{print $1}'):8000"
+    echo "然后点「新建实例」，卡片 CDP 徽章应在 15 秒内变为「CDP 已就绪」。"
+else
+    echo "升级未通过校验 / 不可上线：health=$HEALTH_OK list=$LIST_OK" >&2
+    echo "旧实例容器已按确认流程删除；请先按上面的诊断命令排查，确认后再决定是否继续发布。" >&2
+    exit 1
+fi
