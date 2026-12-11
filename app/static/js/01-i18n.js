@@ -19,7 +19,7 @@
             "更多工具：自动化 / 运维治理 / 录制 / 界面": {en:"More tools: automation / operations / recording / UI", ja:"その他のツール: 自動化 / 運用 / 録画 / UI"},
             "打开/收起右侧运行日志": {en:"Show/hide the runtime logs panel", ja:"実行ログパネルの表示/非表示"},
             "实例列表（点击切换画面）": {en:"Instances (click to switch view)", ja:"インスタンス一覧（クリックで切替）"},
-            "持久用户目录（保留登录态）": {en:"Persistent profiles (keep login state)", ja:"永続プロファイル（ログイン状態を保持）"},
+            "持久目录（保留登录态）": {en:"Persistent profiles (keep login state)", ja:"永続プロファイル（ログイン状態を保持）"},
             "暂无可显示的画面": {en:"No view available", ja:"表示できる画面がありません"},
             "点击实例列表，或点「临时实例」右侧的 + 新建": {en:"Click an instance, or press + next to “Temporary” to create one", ja:"インスタンスをクリック、または「一時インスタンス」の + で作成"},
             "画面已锁定": {en:"Screen locked", ja:"画面がロックされています"},
@@ -179,6 +179,10 @@
 
         let instances = {};
         let profiles = [];
+        // /api/list 聚合失败信息：远端主机离线/401、本机 Docker 目录读取失败。
+        // 以前后端给了 host_errors 却没人读，那台机器的实例会静默消失。
+        let hostErrors = [];
+        let profilesError = "";
         // 远端主机的持久目录：{host, host_name, name, volume, created, used_by}，
         // 与本机 profiles 分开存，避免把远端卷误当成可在「复用」里挂载的本机卷。
         let remoteProfiles = [];

@@ -284,6 +284,14 @@
             color: var(--text);
         }
         .side-empty { padding: 20px 16px; text-align: center; color: var(--muted); font-size: 12px; }
+        /* 主机/目录拉取失败：区别于正常空态，必须一眼看见 */
+        .side-empty.host-error {
+            text-align: left; padding: 8px 10px; margin-bottom: 6px;
+            color: #f0a35e; background: rgba(240,163,94,.08);
+            border: 1px solid rgba(240,163,94,.28); border-radius: 6px;
+            white-space: normal; line-height: 1.5; cursor: help;
+        }
+        html[data-theme="light"] .side-empty.host-error { color: #a15b12; background: rgba(240,163,94,.12); }
 
         /* 实例列表按「临时实例 / 持久实例」分组：标题可折叠，右侧各有新建 + 停止图标 */
         .inst-group { border-bottom: 1px solid var(--border); }
@@ -1023,6 +1031,7 @@
         }
         .hint { font-size: 11px; color: var(--muted); margin-top: 6px; line-height: 1.6; }
         .hint.error { color: var(--danger); }
+        .hint.ok { color: #4b8f8c; }
         .ask-panel { width: 460px; }
         .ask-body { font-size: 13px; line-height: 1.7; color: var(--text); white-space: pre-wrap; word-break: break-word; }
         .ask-body .warn { color: var(--danger); font-weight: 600; }

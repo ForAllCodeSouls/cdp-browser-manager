@@ -180,7 +180,7 @@
                 if ($("createMode").value === "ephemeral") $("createMode").value = "new";
                 $("createGroupHint").style.display = "none";
                 $("createFoot").textContent =
-                    "持久目录以 Docker Volume 存在宿主机上，删除实例不会清除；需到左侧「持久用户目录」点删除。";
+                    "持久目录以 Docker Volume 存在宿主机上，删除实例不会清除；需到左侧「持久目录」点删除。";
             } else {
                 $("createMode").value = "ephemeral";
                 $("createGroupHint").style.display = "block";
@@ -199,6 +199,11 @@
             const mode = $("createMode").value;
             $("nameRow").style.display = mode === "new" ? "block" : "none";
             $("reuseRow").style.display = mode === "reuse" ? "block" : "none";
+            if (mode === "new") checkCreateName();
+            else {
+                const btn = $("btnConfirmCreate");
+                if (btn) btn.disabled = false;
+            }
             if (mode === "reuse") refreshReuseOptions();
         }
         // 「复用已有持久目录」的下拉必须跟随目标主机：选了远端主机就该列那台主机
@@ -226,6 +231,25 @@
             ).join("");
             // R3-06：容器整体是用户数据，仅这条静态 fallback 用显式 key 翻译。
             $("reuseName").innerHTML = opts || '<option value="" data-i18n="（无可用目录）">（无可用目录）</option>';
+        }
+
+        // 新建持久目录名即时校验：以前只有提交后 toast，3.2 秒就消失，
+        // 用户要反复试错；这里与导入目录保持同样的行内反馈。
+        function checkCreateName() {
+            const box = $("createName");
+            const hint = $("createNameHint");
+            const btn = $("btnConfirmCreate");
+            if (!box || !hint || !btn) return true;
+            const name = box.value.trim();
+            let msg = "";
+            if (!name) msg = "请填写目录名称。";
+            else if (!/^[A-Za-z0-9_.-]{1,48}$/.test(name)) {
+                msg = "目录名只能包含字母、数字、下划线、点和短横线（1-48 位）。";
+            }
+            hint.textContent = msg || "名称可用 · 同名目录会被复用";
+            hint.className = msg ? "hint error" : "hint ok";
+            btn.disabled = !!msg;
+            return !msg;
         }
 
         async function confirmCreate() {
@@ -340,6 +364,8 @@
         // 网页内确认弹窗：替代浏览器原生 confirm，风格与面板一致、支持多行文本。
         // 用法：if (!await ask("确定删除？", { title: "删除", danger: true })) return;
         let askResolver = null;
+        let askDanger = false;      // 危险确认：默认焦点在「取消」，回车不执行
+        let askAllowEnter = false;  // 调用方显式允许时，危险确认也可回车
         function ask(message, opts = {}) {
             if (askResolver) resolveAsk(false);  // 理论上不会并发，保险起见先结算旧的
             $("askTitle").textContent = opts.title || "请确认";
@@ -348,21 +374,30 @@
             ok.textContent = opts.okText || "确定";
             ok.className = opts.danger ? "btn-danger" : "btn-primary";
             $("askCancel").textContent = opts.cancelText || "取消";
+            askDanger = !!opts.danger;
+            askAllowEnter = !!opts.allowEnter;
             $("askMask").classList.add("open");
-            ok.focus();
+            // 危险操作默认聚焦取消：删持久目录/重置链接时手一抖按回车就不可逆。
+            (askDanger ? $("askCancel") : ok).focus();
             return new Promise(resolve => { askResolver = resolve; });
         }
         function resolveAsk(value) {
             $("askMask").classList.remove("open");
             const r = askResolver;
             askResolver = null;
+            askDanger = false;
+            askAllowEnter = false;
             if (r) r(!!value);
         }
         // 键盘操作对齐原生 confirm：Esc 取消、Enter 确定（仅弹窗打开时生效）。
+        // 危险确认不再响应 Enter，除非调用方显式声明 allowEnter。
         document.addEventListener("keydown", e => {
             if (!askResolver || !$("askMask").classList.contains("open")) return;
             if (e.key === "Escape") { e.preventDefault(); resolveAsk(false); }
-            else if (e.key === "Enter") { e.preventDefault(); resolveAsk(true); }
+            else if (e.key === "Enter") {
+                if (askDanger && !askAllowEnter) return;
+                e.preventDefault(); resolveAsk(true);
+            }
         });
 
         // M-62：转义与内联事件参数统一走共享实现，页面只保留薄包装。
@@ -618,6 +653,8 @@
                 const data = await api("/api/list");
                 instances = data.instances || {};
                 profiles = data.profiles || [];
+                hostErrors = data.host_errors || [];
+                profilesError = data.profiles_error || "";
                 // 实例占用变化 → 只刷新对应主机的持久目录。覆盖所有变化来源，
                 // 不再依赖各写操作函数末尾的手动刷新（那些保留为即时兜底）。
                 const usageSnap = profileUsageSnapshot();

@@ -424,7 +424,7 @@ jobs:
   # R3-02：前端 jsdom 自检纳入 CI（此前 10 套件 280 项零门禁）。
   # 纯源码测试：不依赖镜像、不启动浏览器容器，任何 push 都跑。
   frontend-tests:
-    name: 前端 jsdom 自检（12 套件）
+    name: 前端 jsdom 自检（13 套件）
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -445,7 +445,7 @@ jobs:
         # package-lock.json 带 integrity，npm ci 按锁精确安装并校验完整性。
         run: npm ci
 
-      - name: Run jsdom self-tests (12 suites)
+      - name: Run jsdom self-tests (13 suites)
         run: npm run test:ci
         # 说明：test_e2e_browser.js / test_e2e_multihost.js 需 playwright-core +
         # 桌面浏览器，不在本 job 范围（由独立 E2E 流程负责）。

@@ -210,7 +210,7 @@
             if (sec) sec.classList.toggle("collapsed", !!groupsCollapsed[key]);
             pushPrefs();
         }
-        // 「持久用户目录」区独立于实例分组的折叠，状态同样持久化。
+        // 「持久目录」区独立于实例分组的折叠，状态同样持久化。
         function toggleProfiles() {
             groupsCollapsed.profiles = !groupsCollapsed.profiles;
             saveGroups();
@@ -314,7 +314,18 @@
                     ' title="停止' + esc(name) + '（默认全选，可勾选）"' +
                     ' onclick="event.stopPropagation(); openStopDialog(\'' + key + '\')">' +
                     '<svg class="ico"><use href="#i-stop"/></svg></button>';
+            // 远端主机拉取失败 / 本机目录读取失败必须显式可见，不能静默少一批实例。
+            const listErrors = (typeof hostErrors !== "undefined" ? hostErrors : []) || [];
+            const listErrorHtml = listErrors.map(h =>
+                '<div class="side-empty host-error" title="' + esc(h.error || "") + '">⚠ 主机「' +
+                esc(h.name || h.host || "未知") + '」的实例列表无法获取：' +
+                esc(String(h.error || "未知错误").slice(0, 120)) + '（该主机实例未显示）</div>').join("");
+            const profilesErrorHtml = (typeof profilesError !== "undefined" && profilesError)
+                ? '<div class="side-empty host-error" title="' + esc(profilesError) +
+                  '">⚠ 持久目录读取失败：' + esc(String(profilesError).slice(0, 120)) + '</div>'
+                : '';
             $("instanceList").innerHTML =
+                listErrorHtml + profilesErrorHtml +
                 renderInstGroup("temp", "临时实例", tempList,
                     groupBtns("temp", "临时实例"),
                     hostFilter === "all" ? "暂无临时实例 · 点 + 新建" : "该主机暂无临时实例") +
@@ -961,6 +972,19 @@
 
         async function stop(sid) {
             if (busy) return;
+            // 在弹窗抢走焦点之前记住原按钮，结束后恢复它。
+            const btn = document.activeElement && document.activeElement.tagName === "BUTTON"
+                ? document.activeElement : null;
+            const btnHtml = btn ? btn.innerHTML : "";
+            const item = instances[sid] || {};
+            const isTemp = item.profile_mode !== "persistent";
+            const msg = isTemp
+                ? "确定停止该实例？临时实例的临时目录会立即清理，无法恢复。"
+                : "确定停止该实例？持久目录会保留，不会被删除。";
+            if (!await ask(msg, { title: "停止实例", okText: "停止", danger: true })) return;
+            if (busy) return;
+            // 视觉反馈：按钮进入 loading，避免点了像没反应而重复点击。
+            if (btn) { btn.disabled = true; btn.textContent = "停止中…"; }
             setBusy(true);
             try {
                 const stoppedHost = (instances[sid] || {}).host || CDMP_CONST.HOST_LOCAL;
@@ -971,8 +995,9 @@
                 // 停止远端实例后，它占用的持久目录应立即从「使用中」变回可删除。
                 if (stoppedHost !== CDMP_CONST.HOST_LOCAL) await loadRemoteProfiles(true, stoppedHost);
             } catch (e) {
-                toast("停止失败: " + e.message, "error");
+                toast("停止失败: " + e.message + "；实例可能仍在运行、端口仍被占用，请检查 Docker", "error");
             } finally {
+                if (btn) { btn.disabled = false; btn.innerHTML = btnHtml; }
                 setBusy(false);
             }
         }
@@ -997,7 +1022,7 @@
                         '<span>noVNC <b>' + esc(i.novnc_port || "-") + '</b></span>' +
                     '</div>' +
                     '<div class="srow">' +
-                        '<span>用户目录 <b>' + esc(dir) + '</b></span>' +
+                        '<span>持久目录 <b>' + esc(dir) + '</b></span>' +
                         '<span>刷新档 <b>' + esc(i.vnc_refresh || "-") + '</b></span>' +
                         '<span>创建于 <b>' + esc(created) + '</b></span>' +
                     '</div>' +
@@ -1023,7 +1048,7 @@
             if (!all.length) { toast(persist ? "当前没有持久实例可停止" : "当前没有临时实例可停止"); return; }
             $("stopTitle").textContent = persist ? "停止持久实例" : "停止临时实例";
             $("stopHint").textContent = persist
-                ? "默认全选本组全部持久实例；持久用户目录会保留，下次新建可复用登录态。"
+                ? "默认全选本组全部持久实例；持久目录会保留，下次新建可复用登录态。"
                 : "默认全选本组全部临时实例；停止后临时目录自动清理。";
             $("stopList").innerHTML = all.map(stopItemHtml).join("");
             $("stopSelectAll").checked = true;
@@ -1044,6 +1069,7 @@
             if (!sids.length) { toast("请至少勾选一个实例"); return; }
             closeStopDialog();
             setBusy(true);
+            toast("正在停止 " + sids.length + " 个实例…", "ok");
             try {
                 // 停止前先记下涉及的远端主机：load() 后实例会被移除，到时候再取 host 就是 local。
                 const remoteHosts = new Set(
@@ -1054,15 +1080,20 @@
                 const results = await Promise.allSettled(sids.map(sid =>
                     api("/instance/" + encodeURIComponent(sid) + "/stop", { method: "POST" })
                 ));
-                const failed = results.map((r, idx) => r.status === "rejected" ? sids[idx] : "")
-                    .filter(Boolean);
+                const failed = results.map((r, idx) => r.status === "rejected"
+                    ? { sid: sids[idx], reason: r.reason } : null).filter(Boolean);
                 if (sids.some(sid => sid === selectedSid)) {
                     selectedSid = null;
                     resetFrameState(true);
                 }
                 if (failed.length) {
+                    // 只报 sid 前缀等于没报：用户不知道是主机离线、502 还是权限问题。
+                    const detail = failed.map(f => {
+                        const raw = f.reason && (f.reason.detail || f.reason.message || f.reason);
+                        return f.sid.slice(0, 8) + "：" + String(raw || "未知错误").slice(0, 60);
+                    }).join("；");
                     toast("已停止 " + (sids.length - failed.length) + " 个；失败 " + failed.length +
-                        " 个（" + failed.map(s => s.slice(0, 8)).join("、") + "）", "error");
+                        " 个（" + detail + "）。失败的实例仍保留，可重试", "error");
                 } else {
                     const hasPersist = sids.some(sid =>
                         (instances[sid] || {}).profile_mode === "persistent");

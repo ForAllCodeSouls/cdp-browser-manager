@@ -356,8 +356,16 @@
                 ).join("") : '<div class="dev-empty">暂无操作记录</div>';
             }).catch(e => toast("加载审计失败: " + e.message, "error"));
         }
-        function clearAudit() {
-            api("/api/audit", { method: "DELETE" }).then(() => { toast("已清空", "ok"); loadAudit(); });
+        async function clearAudit() {
+            if (!await ask("清空全部审计记录？删除后无法恢复，请确认已留存需要的证据。",
+                { title: "清空审计", okText: "清空", danger: true })) return;
+            try {
+                await api("/api/audit", { method: "DELETE" });
+                toast("审计已清空", "ok");
+                loadAudit();
+            } catch (e) {
+                toast("清空审计失败: " + e.message + "，记录可能仍在，请重试", "error");
+            }
         }
 
         // ---- 资源监控 ----

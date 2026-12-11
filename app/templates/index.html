@@ -178,7 +178,7 @@
             </div>
             <div class="host-filter" id="hostFilter" data-i18n-raw></div>
             <div id="instanceList" data-i18n-raw></div>
-            <div class="side-head second" id="profileHead" onclick="toggleProfiles()" title="点击折叠/展开持久用户目录"><span><span class="head-chev">▾</span>持久用户目录（保留登录态）</span><span class="side-stat" id="profileStat">0</span></div>
+            <div class="side-head second" id="profileHead" onclick="toggleProfiles()" title="点击折叠/展开持久目录"><span><span class="head-chev">▾</span>持久目录（保留登录态）</span><span class="side-stat" id="profileStat">0</span></div>
             <div id="profileList"></div>
         </aside>
         <section class="viewer">
@@ -240,7 +240,7 @@
     <div class="mask" role="dialog" aria-modal="true" id="stopMask" onclick="if(event.target===this) closeStopDialog()">
         <div class="panel stop-panel">
             <h3 id="stopTitle">停止实例</h3>
-            <div class="hint" id="stopHint">默认全选。取消勾选可只停止部分实例；持久用户目录会保留，不会删除登录态。</div>
+            <div class="hint" id="stopHint">默认全选。取消勾选可只停止部分实例；持久目录会保留，不会删除登录态。</div>
             <label class="stop-all"><input type="checkbox" id="stopSelectAll" checked onchange="toggleStopAll(this.checked)"><span>全选 / 取消全选</span></label>
             <div class="stop-list" id="stopList"></div>
             <div class="actions">
@@ -340,8 +340,8 @@
             </div>
             <div class="row" id="nameRow" style="display:none">
                 <label for="createName">目录名称</label>
-                <input id="createName" placeholder="例如：shop-account" maxlength="48">
-                <div class="hint">仅允许字母、数字、下划线、点、短横线。同名目录会被复用。</div>
+                <input id="createName" placeholder="例如：shop-account" maxlength="48" oninput="checkCreateName()">
+                <div class="hint" id="createNameHint">仅允许字母、数字、下划线、点、短横线。同名目录会被复用。</div>
             </div>
             <div class="row" id="reuseRow" style="display:none">
                 <label for="reuseName">选择已有目录</label>
@@ -353,7 +353,7 @@
                 <input id="createProxy" placeholder="http://host:port 或 socks5://host:port，留空直连" spellcheck="false">
                 <div class="hint">仅对当前实例生效，支持 http/https/socks5/socks4。需要重建实例才会应用。</div>
             </div>
-            <div class="foot" id="createFoot">持久目录以 Docker Volume 存在宿主机上，删除实例不会清除；需到左侧「持久用户目录」点删除。</div>
+            <div class="foot" id="createFoot">持久目录以 Docker Volume 存在宿主机上，删除实例不会清除；需到左侧「持久目录」点删除。</div>
             <div class="actions">
                 <button onclick="closeCreate()">取消</button>
                 <button class="btn-primary" onclick="confirmCreate()" id="btnConfirmCreate">创建</button>
@@ -581,7 +581,7 @@
             <div class="dev-toolbar">
                 <span class="hint">最近 200 条语义化操作记录</span>
                 <span class="spacer"></span>
-                <button class="btn-mini" onclick="clearAudit()">清空</button>
+                <button class="btn-mini btn-danger" onclick="clearAudit()" title="清空全部审计记录，删除后不可恢复">清空审计</button>
             </div>
             <div class="dev-log" id="auditList"></div>
             <div class="actions"><button class="btn-primary" onclick="closeAudit()">关闭</button></div>
