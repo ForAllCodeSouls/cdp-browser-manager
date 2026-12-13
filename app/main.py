@@ -830,6 +830,13 @@ def auth_exempt(path: str, method: str) -> bool:
         return True  # 观看端没有 API_KEY，由分享令牌 + 有效期单独鉴权
     if path == "/api/hosts" and method == "GET":
         return True
+    # 面板自身的 JS/CSS（/static/js/*.js、/static/panel.css）由 <script>/<link>
+    # 标签加载，浏览器无法给这类请求加 X-API-Key 头。若不放行，设置 API_KEY 后
+    # 首页 HTML（已豁免）虽能打开，但脚本全部 401 → showKeyMask 等密钥输入 UI
+    # 无法初始化 → 面板白屏且无入口输密钥。这些是纯前端静态代码，不含数据或
+    # 凭据（与上面 noVNC 静态资源同理），按 GET 放行；数据/命令通道仍走鉴权。
+    if method == "GET" and path.startswith("/static/"):
+        return True
     m = re.match(r"^/\d+/(.+)$", path)
     if m and method == "GET":
         rest = m.group(1)

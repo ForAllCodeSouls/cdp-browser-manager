@@ -649,6 +649,15 @@ class AuthExemptTests(unittest.TestCase):
                      "/7901/app.js", "/7901/core/rfb.js"):
             self.assertTrue(main.auth_exempt(path, "GET"), path)
 
+    def test_panel_static_assets_exempt(self):
+        # 面板自身 JS/CSS 由 <script>/<link> 加载，无法带 X-API-Key 头。
+        # 不放行会导致设置 API_KEY 后脚本 401 → 密钥输入 UI 无法初始化 → 白屏。
+        for path in ("/static/js/00-shared.js", "/static/js/06-boot.js",
+                     "/static/panel.css"):
+            self.assertTrue(main.auth_exempt(path, "GET"), path)
+        # 非 GET 不得借静态路径豁免写操作
+        self.assertFalse(main.auth_exempt("/static/js/00-shared.js", "POST"))
+
     def test_hosts_list_get_exempt_but_writes_protected(self):
         # 面板添加/删除远程主机是写操作，设置 API_KEY 后绝不能免鉴权。
         self.assertTrue(main.auth_exempt("/api/hosts", "GET"))
@@ -983,6 +992,10 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(info["hosts"], [])
             # noVNC 静态资源免鉴权（返回 404 说明已穿过中间件，未被 401 拦截）
             self.assertNotEqual(client.get("/7901/vnc_lite.html").status_code, 401)
+            # 面板自身 JS/CSS 必须免鉴权，否则设置 API_KEY 后脚本 401 → 白屏、
+            # 且密钥输入 UI 无法初始化（showKeyMask 在 02-core.js 里）。
+            self.assertEqual(client.get("/static/js/00-shared.js").status_code, 200)
+            self.assertEqual(client.get("/static/panel.css").status_code, 200)
 
     def test_panel_add_and_delete_host_via_link(self):
         """面板粘贴连接串（地址|令牌）添加远程主机，再从界面删除。"""

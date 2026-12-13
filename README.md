@@ -249,6 +249,7 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 - **DevTools 缓存落盘（2026-12-02 新增）**：事件回放缓存与 response body 缓存节流写入 `DATA_DIR/dt_cache.json`（原子替换、单 body 512KB 上限、目标数上限 24），manager 重启后自动恢复——重连 DevTools 列表不再为空，彻底解决「重启后连上去又空了」。`DT_PERSIST=0` 可关闭。
 - **前端拆分（2026-12-02 新增）**：`index.html` 从 6851 行瘦身到约 740 行的模板壳；CSS 拆到 `app/static/panel.css`，约 5000 行 JS 按视图拆成 `app/static/js/01-i18n.js` ~ `06-boot.js` 六个模块（经典 script 顺序加载，共享全局作用域）。`/static/*` 路由以 `no-cache` + ETag 服务，升级后绝不会用到旧版脚本。jsdom 测试经 `test_support.js` 的 `loadPanelScripts()` 注入全部拆分脚本。
 - **前端请求与鉴权收敛（2026-12-02 续）**：新增 `app/static/js/00-shared.js` 的 `window.CDMP_SHARED`，把 HTML 转义（`esc` / `jsArg`）、`X-API-Key` 请求头、票据选择 / 续期 / 定时续期、带超时的 JSON 请求集中到一处；面板 / 抓屏页 / 同屏工具页 / 分享页只保留同名薄包装。所有请求统一带 `X-API-Key`（有 key 时）与统一超时，401 统一提示「凭证已过期，请刷新页面」并露出密钥输入入口，「请求已取消」与「请求超时」区分上报。二次开发改鉴权与请求策略只需改 `00-shared.js`。
+  - **面板静态资源免鉴权（必须）**：`/static/js/*.js` 与 `/static/panel.css` 由 `<script>`/`<link>` 加载，浏览器无法给这类请求加 `X-API-Key` 头，因此按 GET 放行（纯前端代码，不含数据或凭据，与 noVNC/DevTools 静态资源同理）。若把它们收进鉴权，设置 `API_KEY` 后首页 HTML 虽能打开，脚本却全部 401 → 密钥输入 UI（`showKeyMask` 在 `02-core.js`）无法初始化 → **面板白屏且无处输密钥**。`auth_exempt` 已明确放行 `/static/`（仅 GET），数据 / 命令通道 `/api/*`、`/json/*`、各 WS 仍一律鉴权。
 - **无障碍与响应式（2026-12-02 续）**：浅色主题新增侧栏头部专用变量 `--side-head-bg`（深/浅两套），侧栏头部不再突兀；语言下拉、抓屏地址栏、画面 canvas 补 `:focus-visible` 焦点环（键盘可达）；顶栏图标按钮补透明命中区，可点范围放大到 40px 以上；新增 640px 以下单列布局，手机宽度下侧栏与详情不再挤压错行。
 - **批量执行 JavaScript**：对所有实例当前标签页并发生发同一段 `Runtime.evaluate`，逐条显示成功值与错误
 - **脚本片段库**：保存常用 JS 片段，一键载入到批量执行或 CDP 控制台
