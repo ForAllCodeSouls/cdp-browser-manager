@@ -4122,6 +4122,11 @@ async def ws_cast(websocket: WebSocket, sid: str, tid: str):
                 break
             except Exception:
                 break
+            # R4-04：receive_json 对合法 JSON 非对象（数组/字符串/数字）不抛异常，
+            # 直接返回非 dict；此时 .get() 会抛 AttributeError 冒泡中断整个抓屏会话。
+            # 丢弃畸形帧并继续，与非法 JSON 的容错语义一致。
+            if not isinstance(data, dict):
+                continue
             kind = data.get("type")
             # 分享通道只读：丢弃输入与视口操控，观看端无法反向控制浏览器。
             if readonly_share and kind in ("input", "viewport"):
@@ -5175,6 +5180,11 @@ async def ws_inspect(websocket: WebSocket, sid: str, tid: str):
             try:
                 req = json.loads(text)
             except Exception:
+                continue
+            # R4-04：合法 JSON 非对象（数组/字符串/数字/null）不触发上面的 except，
+            # req.get() 会抛 AttributeError 冒泡到外层 except 并关闭 inspect 会话。
+            # 丢弃畸形帧并继续，与非法 JSON 的容错语义一致。
+            if not isinstance(req, dict):
                 continue
             if req.get("type") == "cmd" and req.get("method"):
                 # 沿用前端自带的 id；前端按此 id 关联回调，后端不得另分配。

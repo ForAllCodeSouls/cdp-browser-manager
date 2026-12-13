@@ -1312,6 +1312,28 @@ class PanelEcoAndShareTests(unittest.TestCase):
         # 否则远端设了 API_KEY 时抓屏/devtools/noVNC 一律 4401。
         self.assertIn('query_items.append(("key", host["key"]))', seg3)
 
+    def test_ws_malformed_frame_guard(self):
+        """R4-04：ws_cast / ws_inspect 收到合法 JSON 非对象帧时必须丢弃而非 .get() 崩溃。
+
+        receive_json / json.loads 对数组/字符串/数字/null 不抛异常；若直接 .get()
+        会抛 AttributeError 冒泡到外层 except 并关闭整个 CDP 会话。守卫必须在
+        .get() 之前，且语义为「丢弃畸形帧 continue」而非断连。
+        """
+        # ws_cast：从 kind = data.get 往回截取，确认前面紧邻 isinstance(dict) 守卫
+        get_i = self.main_src.index('kind = data.get("type")')
+        before = self.main_src[get_i - 500:get_i]
+        self.assertIn("if not isinstance(data, dict):", before,
+                      "ws_cast 守卫必须在 .get() 之前")
+        guard_i = before.index("if not isinstance(data, dict):")
+        self.assertIn("continue", before[guard_i:guard_i + 60])
+        # ws_inspect：从 req.get 往回截取，确认前面紧邻 isinstance(dict) 守卫
+        get2_i = self.main_src.index('req.get("type") == "cmd"')
+        before2 = self.main_src[get2_i - 500:get2_i]
+        self.assertIn("if not isinstance(req, dict):", before2,
+                      "ws_inspect 守卫必须在 .get() 之前")
+        guard2_i = before2.index("if not isinstance(req, dict):")
+        self.assertIn("continue", before2[guard2_i:guard2_i + 60])
+
     def test_cast_mouse_coords_map_to_real_viewport(self):
         # 画质档会缩小图片；点击必须经「图片像素 -> 真实视口」两步换算，
         # 否则键盘可用但鼠标点不中（旧代码把图片像素直接当 CDP 坐标）。
