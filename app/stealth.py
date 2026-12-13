@@ -163,6 +163,10 @@ class StealthGuard:
                         msg = json.loads(raw)
                     except Exception:
                         continue
+                    # 非对象帧（数组/标量）会让 msg.get 抛 AttributeError，
+                    # 一路炸到外层 try 触发重连，而重连会撤销已下发的身份覆盖。
+                    if not isinstance(msg, dict):
+                        continue
                     if msg.get("method"):
                         self._handle_event(ws, msg, ua, major)
             except Exception as e:
@@ -283,6 +287,8 @@ class StealthGuard:
             except websocket.WebSocketTimeoutException:
                 # 同样把空闲读超时视为正常等待命令响应，不要炸到外层
                 # 触发无谓重连（重连会撤销已下发的身份覆盖）。
+                continue
+            if not isinstance(msg, dict):
                 continue
             if msg.get("method"):
                 self._events.append(msg)

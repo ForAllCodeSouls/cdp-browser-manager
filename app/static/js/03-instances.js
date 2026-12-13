@@ -233,6 +233,16 @@
             $("reuseName").innerHTML = opts || '<option value="" data-i18n="（无可用目录）">（无可用目录）</option>';
         }
 
+        // 与后端 valid_profile_name 同口径：除白名单外，首尾不能是 "." / "-"。
+        // 后端 profile_volume_name() 会 strip 首尾的 ".-"，所以 "prof1"、"prof1."、
+        // "prof1-" 会派生出同一个 volume；前端若放行，两个实例就挂同一 user-data-dir
+        // （SingletonLock 冲突、写坏 Cookie），必须在提交前拦住。
+        const PROFILE_NAME_RE = /^[A-Za-z0-9_.-]{1,48}$/;
+        const PROFILE_NAME_MSG = "目录名 1-48 位，只能用字母、数字、下划线、点和短横线，且首尾不能是点或短横线";
+        function profileNameOk(name) {
+            return PROFILE_NAME_RE.test(name) && !/^[.-]/.test(name) && !/[.-]$/.test(name);
+        }
+
         // 新建持久目录名即时校验：以前只有提交后 toast，3.2 秒就消失，
         // 用户要反复试错；这里与导入目录保持同样的行内反馈。
         function checkCreateName() {
@@ -243,8 +253,8 @@
             const name = box.value.trim();
             let msg = "";
             if (!name) msg = "请填写目录名称。";
-            else if (!/^[A-Za-z0-9_.-]{1,48}$/.test(name)) {
-                msg = "目录名只能包含字母、数字、下划线、点和短横线（1-48 位）。";
+            else if (!profileNameOk(name)) {
+                msg = PROFILE_NAME_MSG + "。";
             }
             hint.textContent = msg || "名称可用 · 同名目录会被复用";
             hint.className = msg ? "hint error" : "hint ok";
@@ -261,8 +271,8 @@
                 profileMode = "persistent";
                 profileName = $("createName").value.trim();
                 if (!profileName) { toast("请填写目录名称", "error"); return; }
-                if (!/^[A-Za-z0-9_.-]{1,48}$/.test(profileName)) {
-                    toast("目录名只能包含字母、数字、下划线、点和短横线（1-48 位）", "error");
+                if (!profileNameOk(profileName)) {
+                    toast(PROFILE_NAME_MSG, "error");
                     return;
                 }
             } else if (mode === "reuse") {

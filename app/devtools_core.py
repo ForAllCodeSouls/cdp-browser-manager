@@ -288,12 +288,17 @@ DT_REPLAY_METHODS = frozenset({
     "Runtime.exceptionThrown",
     "Log.entryAdded",
 })
-_dt_event_cache: "dict[tuple, deque]" = {}
+_dt_event_cache: "OrderedDict[tuple, deque]" = OrderedDict()
 _dt_event_lock = threading.Lock()
 # 每目标骨架索引（M-35）：requestId -> 首个 requestWillBeSent 原始帧。
 # OrderedDict 按 LRU 淘汰，防长会话下骨架条数无限增长（上限 = 2×事件缓存）。
 _dt_event_skeleton: "dict[tuple, OrderedDict]" = {}
 _DT_EVENT_SKELETON_MAX = DT_EVENT_CACHE_MAX * 2
+# 目标（key=port+tid）总数上限：单 key 内部有 400 条上限，但 key 本身原先无界。
+# DevTools 每切一次标签/每开一个新页面就是一个新 tid，长期运行下旧 key 永不释放，
+# 每个 key 又各带一份 400 帧事件 + 骨架，属于慢速内存泄漏。按 LRU 淘汰最久未用的
+# 目标（与资产缓存 DT_ASSET_CACHE_MAX 同一思路，保持容量控制口径一致）。
+DT_TARGET_KEY_MAX = int(os.environ.get("DT_TARGET_KEY_MAX", "64"))
 
 
 def _dt_event_key(port: int, tid: str) -> tuple:
@@ -320,6 +325,7 @@ def _dt_event_put(key: tuple, raw: str) -> None:
         if d is None:
             d = deque(maxlen=DT_EVENT_CACHE_MAX)
             _dt_event_cache[key] = d
+        _dt_event_cache.move_to_end(key)  # LRU：最近活跃目标排到队尾
         d.append(raw)
         if rid:
             skel = _dt_event_skeleton.setdefault(key, OrderedDict())
@@ -328,6 +334,11 @@ def _dt_event_put(key: tuple, raw: str) -> None:
                 skel.move_to_end(rid)  # OrderedDict LRU：老会话的骨架先被淘汰
                 while len(skel) > _DT_EVENT_SKELETON_MAX:
                     skel.popitem(last=False)
+        # 目标数超上限时淘汰最久未用的目标，连它的骨架一起丢，避免 key 无界增长。
+        while len(_dt_event_cache) > DT_TARGET_KEY_MAX:
+            old_key, _ = _dt_event_cache.popitem(last=False)
+            if old_key != key:
+                _dt_event_skeleton.pop(old_key, None)
     # 落盘钩子在缓存锁外调用（flush 会重新拿缓存锁做快照，锁内调会死锁）。
     _dt_persist_mark_dirty()
 
@@ -341,6 +352,8 @@ def _dt_event_replay(key: tuple) -> list:
     """
     with _dt_event_lock:
         d = list(_dt_event_cache.get(key) or ())
+        if key in _dt_event_cache:
+            _dt_event_cache.move_to_end(key)  # 重放也算一次使用，避免活跃目标被 LRU 误淘汰
         skel = _dt_event_skeleton.get(key)
         if not skel:
             return d
@@ -354,6 +367,38 @@ def _dt_event_clear(key: tuple) -> None:
         _dt_event_cache.pop(key, None)
         _dt_event_skeleton.pop(key, None)
     _dt_persist_mark_dirty()  # 清了就置脏，由后台线程落盘，避免重启后恢复陈旧缓存
+
+
+def dt_purge_port(port: int) -> int:
+    """实例销毁时清掉该端口名下所有目标的回放/body 缓存，返回清掉的 key 数。
+
+    缓存 key 是 (port, tid)：容器销毁后端口会被重新分配，旧 tid 的帧再也不可能
+    被读到（新实例是新 target id），留着只是白占内存。端口号本身可能被新实例复用，
+    所以按「port 相等」整体清，避免旧实例的 Network 列表串到新实例上。
+    """
+    n = 0
+    # debug_port 来自 instances.json / 实例字典，存量数据可能是字符串；缓存 key
+    # 一律是 int 端口，不归一化就会永远匹配不上，等于什么都没清。
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return 0
+    with _dt_event_lock:
+        for k in [k for k in _dt_event_cache if isinstance(k, tuple) and k and k[0] == port]:
+            _dt_event_cache.pop(k, None)
+            n += 1
+        for k in [k for k in _dt_event_skeleton if isinstance(k, tuple) and k and k[0] == port]:
+            _dt_event_skeleton.pop(k, None)
+    with _dt_body_lock:
+        for k in [k for k in _dt_body_cache if isinstance(k, tuple) and k and k[0] == port]:
+            _dt_body_cache.pop(k, None)
+            n += 1
+    with _dt_asset_lock:
+        for k in [k for k in _dt_asset_cache if isinstance(k, tuple) and k and k[0] == port]:
+            _dt_asset_cache.pop(k, None)
+    if n:
+        _dt_persist_mark_dirty()
+    return n
 
 
 def _dt_event_is_replayable(raw: str) -> bool:
@@ -371,7 +416,7 @@ def _dt_event_is_replayable(raw: str) -> bool:
 # body（按 requestId），重连后前端再取同一 requestId 时由代理直接回填缓存。
 DT_BODY_CACHE_ENABLED = os.environ.get("DT_BODY_CACHE", "1") != "0"
 DT_BODY_CACHE_MAX = int(os.environ.get("DT_BODY_CACHE_MAX", "120"))  # 每目标条数
-_dt_body_cache: "dict[tuple, OrderedDict]" = {}
+_dt_body_cache: "OrderedDict[tuple, OrderedDict]" = OrderedDict()
 _dt_body_lock = threading.Lock()
 
 
@@ -386,10 +431,16 @@ def _dt_body_put(key: tuple, request_id: str, body_obj: dict) -> None:
         if d is None:
             d = OrderedDict()
             _dt_body_cache[key] = d
+        _dt_body_cache.move_to_end(key)  # 与事件缓存同口径：目标级 LRU
         d[request_id] = body_obj
         d.move_to_end(request_id)
         while len(d) > DT_BODY_CACHE_MAX:
             d.popitem(last=False)
+        while len(_dt_body_cache) > DT_TARGET_KEY_MAX:
+            old_key, _ = _dt_body_cache.popitem(last=False)
+            if old_key == key:  # 只会有一个 key，放回去避免自己淘汰自己
+                _dt_body_cache[key] = d
+                break
     _dt_persist_mark_dirty()
 
 
@@ -602,11 +653,24 @@ def _dt_persist_restore() -> int:
         if not path.exists():
             return 0
         data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            log.warning("DevTools 缓存顶层结构异常（%s），跳过恢复",
+                        type(data).__name__)
+            return 0
     except Exception as e:
         log.warning("DevTools 缓存恢复失败: %s", e)
         return 0
     n = 0
-    for k, frames in (data.get("events") or {}).items():
+    # 存量 dt_cache.json 的 events/bodies 可能是非 dict 脏数据（历史版本或
+    # 手工编辑），.items() 会抛 AttributeError；由于本函数在模块 import 时
+    # 无条件调用，异常会直接导致服务启动失败。这里做容器级守卫。
+    events = data.get("events")
+    bodies = data.get("bodies")
+    if not isinstance(events, dict):
+        events = {}
+    if not isinstance(bodies, dict):
+        bodies = {}
+    for k, frames in events.items():
         key = _dt_persist_parse_key(k)
         if not key or not isinstance(frames, list):
             continue
@@ -630,7 +694,7 @@ def _dt_persist_restore() -> int:
             if skel:
                 _dt_event_skeleton[key] = skel
         n += 1
-    for k, m in (data.get("bodies") or {}).items():
+    for k, m in bodies.items():
         key = _dt_persist_parse_key(k)
         if not key or not isinstance(m, dict):
             continue

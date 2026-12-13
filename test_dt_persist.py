@@ -148,6 +148,28 @@ class DtPersistTests(unittest.TestCase):
         f.write_text("{not json", encoding="utf-8")
         self.assertEqual(self.core._dt_persist_restore(), 0)
 
+    # ---- 9. restore 对结构畸形文件安全（不得抛 AttributeError 致启动崩溃）----
+    def test_09_restore_tolerates_wrong_shape(self):
+        """存量 dt_cache.json 顶层或 events/bodies 容器非 dict 时，
+        _dt_persist_restore 在模块 import 期被无条件调用，任何异常都会导致
+        服务无法启动。必须全部安全跳过（P0 启动健壮性）。"""
+        f = self.core._dt_persist_path()
+        bad_payloads = [
+            "[]",                                            # 顶层 list
+            "123",                                           # 顶层 number
+            '"a string"',                                    # 顶层 string
+            json.dumps({"v": 1, "events": [1, 2], "bodies": {}}),   # events 非 dict
+            json.dumps({"v": 1, "events": {}, "bodies": [1, 2]}),   # bodies 非 dict
+            json.dumps({"v": 1, "events": "x", "bodies": "y"}),     # 双非 dict
+        ]
+        for payload in bad_payloads:
+            with self.subTest(payload=payload[:40]):
+                f.write_text(payload, encoding="utf-8")
+                try:
+                    self.core._dt_persist_restore()
+                except AttributeError as e:
+                    self.fail(f"结构畸形不应抛 AttributeError: {e}")
+
 
 if __name__ == "__main__":
     unittest.main()

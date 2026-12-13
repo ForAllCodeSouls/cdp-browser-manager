@@ -166,7 +166,9 @@ class SwallowedCounterTests(unittest.TestCase):
         """审计点名的静默 except 已不再裸 pass。"""
         main_src = Path(appmain.__file__).read_text(encoding="utf-8")
         dt_src = Path(devtools_core.__file__).read_text(encoding="utf-8")
-        for marker in ("stop_instance.stop_inject_watcher", "container_ip_by_id",
+        # 实例清理已收拢到 _forget_instance_runtime(where=...)，标记由 where 拼成
+        # （stop_instance.* / sync_instances.*），这里校验后缀仍在。
+        for marker in ("stop_inject_watcher", "dt_purge_port", "container_ip_by_id",
                        "cdp_command.close_ws"):
             self.assertIn(marker, main_src)
         for marker in ("dt_persist.skeleton_parse", "dt_persist.body_serialize"):

@@ -301,6 +301,25 @@ class ScheduleTickTests(_PatchedMainTest):
             asyncio.run(schedules_core.api_schedules_save(req))
         self.assertEqual(getattr(ctx.exception, "status_code", None), 400)
 
+    def test_delete_survives_non_dict_stale_items(self):
+        """存量 schedules.json 混入非 dict 元素时，删除不得抛 AttributeError 500。
+
+        与 schedule_tick / _set_job_status 的 isinstance 防御保持一致：脏元素没有
+        合法 id，删除时应被保留（不过滤掉用户其它正常任务），正常目标被移除。
+        """
+        stale = ["legacy-string", {"id": "keep"}, 123, {"id": "drop"}]
+        self.sched_file.write_text(json.dumps(stale), encoding="utf-8")
+        r = asyncio.run(schedules_core.api_schedules_delete("drop"))
+        self.assertEqual(r, {"ok": True})
+        remaining = self._read_jobs()
+        self.assertFalse(any(isinstance(x, dict) and x.get("id") == "drop"
+                             for x in remaining))
+        self.assertTrue(any(isinstance(x, dict) and x.get("id") == "keep"
+                            for x in remaining))
+        # 非 dict 脏元素原样保留（删除操作只针对目标 id，不顺手清理其它数据）
+        self.assertIn("legacy-string", remaining)
+        self.assertIn(123, remaining)
+
 
 # ---------------------------------------------------------------- M-10 SSRF
 class SsrfTests(_PatchedMainTest):
@@ -616,6 +635,37 @@ class SmallItemsTests(_PatchedMainTest):
         super().setUp()
         self._bind_core_modules()
 
+    def test_store_endpoints_survive_non_dict_stale_items(self):
+        """snippets/templates/recordings 的 save/delete 遇存量非 dict 元素不得 500。
+
+        与 schedules/store 的其它端点一致，脏元素没有合法 id：save 时不参与去重、
+        delete 时原样保留，只针对目标 id 的正常元素操作。
+        """
+        dirty = ["legacy", {"id": "keep", "name": "ok"}, 123]
+        real_load = APPMain._load_json
+
+        def load(path, default):
+            if any(k in str(path) for k in ("js_snippets", "instance_templates", "recordings")):
+                return list(dirty)
+            return real_load(path, default)
+
+        self.patch(APPMain, "_load_json", load)
+        self.patch(APPMain, "_save_json", lambda path, data: True)
+
+        class Req:
+            async def json(self):
+                return {"name": "new", "code": "x"}
+
+        for save_fn, del_fn in (
+            (store_core.api_snippets_save, store_core.api_snippets_delete),
+            (store_core.api_templates_save, store_core.api_templates_delete),
+            (store_core.api_recordings_save, store_core.api_recordings_delete),
+        ):
+            r = asyncio.run(save_fn(Req()))
+            self.assertTrue(r["ok"])
+            d = asyncio.run(del_fn("keep"))
+            self.assertEqual(d, {"ok": True})
+
     def test_m42_no_leaked_module_refs_in_user_messages(self):
         """hosts_core 的 HTTPException detail 不再包含 _m(). 字面量（M-42）。"""
         import re as _re
@@ -654,7 +704,10 @@ class SmallItemsTests(_PatchedMainTest):
                              "备份须逐字节保留原始损坏数据")
             # 新文件已是正常空数据
             self.assertEqual(json.loads(f.read_text(encoding="utf-8")), [])
-            # 正常保存不再追加备份
+            # R4-05：保存成功后产品应自行清除损坏标记，不得依赖测试清理
+            self.assertEqual(APPMain.load_json_error(f), "",
+                             "保存成功后应清除『解析失败』标记，文件已恢复健康")
+            # 再次保存（即使跨秒）也不得追加新的 .bad 备份
             APPMain._save_json(f, [{"name": "new"}])
             self.assertEqual(len(list(d.glob("js_snippets.json.*.bad"))), 1)
         finally:

@@ -56,13 +56,17 @@ def resolve_inject_script(script_id: str):
     builtin = get_script(script_id)
     if builtin:
         return builtin
-    return load_inject_scripts().get(script_id)
+    # 存量 inject_scripts.json 的值可能被篡改成非 dict；非 dict 无法作为脚本使用。
+    found = load_inject_scripts().get(script_id)
+    return found if isinstance(found, dict) else None
 
 
 def all_inject_scripts() -> list:
     items = [{**s, "origin": "builtin"} for s in BUILTIN_SCRIPTS]
     for sid_, s in load_inject_scripts().items():
-        items.append({**s, "id": sid_, "origin": "custom"})
+        # 跳过存量脏数据中的非 dict 值，避免 {**s} 抛 TypeError 导致 500。
+        if isinstance(s, dict):
+            items.append({**s, "id": sid_, "origin": "custom"})
     return items
 
 
@@ -96,6 +100,10 @@ def cdp_ws_call(url: str, method: str, params: dict = None,
                 data = json.loads(ws.recv())
             except Exception:
                 break
+            # 与 main.cdp_command 同口径：非对象帧直接跳过，避免 AttributeError
+            # 变成一次莫名其妙的 502。
+            if not isinstance(data, dict):
+                continue
             if data.get("id") == call_id:
                 if "error" in data:
                     raise RuntimeError(str(data["error"]))
@@ -123,12 +131,14 @@ def apply_inject_script(sid: str, tid: str, script: dict, mode: str) -> dict:
         result = _m().cdp_command(
             sid, tid, "Page.addScriptToEvaluateOnNewDocument", {"source": source}
         )
-        return {"identifier": result.get("identifier", ""), "result": result, "mode": mode}
+        # result 正常是对象；代理/桩返回标量时 .get 会 AttributeError → 500
+        ident = result.get("identifier", "") if isinstance(result, dict) else ""
+        return {"identifier": ident, "result": result, "mode": mode}
     result = _m().cdp_command(
         sid, tid, "Runtime.evaluate",
         {"expression": source, "awaitPromise": False, "returnByValue": False},
     )
-    if "exceptionDetails" in result:
+    if isinstance(result, dict) and "exceptionDetails" in result:
         raise RuntimeError("页面脚本执行异常: " + str(result["exceptionDetails"])[:200])
     return {"identifier": "", "result": result, "mode": mode}
 
@@ -205,6 +215,10 @@ def inject_watch_loop(sid: str, script_ids: list, stop_event: threading.Event):
                 try:
                     msg = json.loads(raw)
                 except Exception:
+                    continue
+                # 注入守护是长跑线程：非对象帧让 msg.get 抛 AttributeError 会打断
+                # 整条接收循环，触发无谓重连并重新 attach 所有页面。
+                if not isinstance(msg, dict):
                     continue
                 if msg.get("id") in pending:
                     cb = pending.pop(msg["id"])
@@ -308,7 +322,10 @@ async def api_inject_scripts_delete(script_id: str):
     if script_id not in data:
         raise HTTPException(status_code=404, detail="脚本不存在")
     del data[script_id]
-    _m().store_save("inject_scripts", data)
+    # 与保存口径一致：写盘失败不能返回 ok —— 用户会以为脚本删掉了，
+    # 重启后它又回来（其余存储端点都已改成 500）。
+    if not _m().store_save("inject_scripts", data):
+        raise HTTPException(status_code=500, detail="脚本删除失败（检查 DATA_DIR 挂载）")
     _m().audit("scripts_delete", detail=script_id)
     return {"ok": True}
 
@@ -360,7 +377,8 @@ async def api_inject(sid: str, request: Request):
         except Exception as e:
             raise HTTPException(status_code=502, detail=str(e))
         tids = [t.get("id", "") for t in (targets if isinstance(targets, list) else [])
-                if t.get("type") == "page" and _m().valid_target_id(t.get("id", ""))]
+                if isinstance(t, dict) and t.get("type") == "page"
+                and _m().valid_target_id(t.get("id", ""))]
         if not tids:
             raise HTTPException(status_code=404, detail="实例内没有可注入的页面标签")
     else:
@@ -390,12 +408,16 @@ async def api_inject(sid: str, request: Request):
 
 async def api_injections_list(sid: str):
     with _m().LOCK:
-        return {"items": list(_m().INJECTIONS.get(sid, []))}
+        # 注入记录是运行态数据，仍按对象过滤一次：任何来源的脏元素都不该
+        # 让前端拿到非对象条目后自己崩掉。
+        items = [r for r in _m().INJECTIONS.get(sid, []) if isinstance(r, dict)]
+        return {"items": list(items)}
 
 
 async def api_injections_delete(sid: str, injection_id: str):
     with _m().LOCK:
-        rec = next((r for r in _m().INJECTIONS.get(sid, []) if r["id"] == injection_id), None)
+        rec = next((r for r in _m().INJECTIONS.get(sid, [])
+                    if isinstance(r, dict) and r.get("id") == injection_id), None)
     if not rec:
         raise HTTPException(status_code=404, detail="注入记录不存在")
     if rec.get("identifier") and rec.get("tid"):
@@ -408,7 +430,8 @@ async def api_injections_delete(sid: str, injection_id: str):
         except Exception as e:
             raise HTTPException(status_code=502, detail="撤销注入失败: " + str(e)[:200])
     with _m().LOCK:
-        _m().INJECTIONS[sid] = [r for r in _m().INJECTIONS.get(sid, []) if r["id"] != injection_id]
+        _m().INJECTIONS[sid] = [r for r in _m().INJECTIONS.get(sid, [])
+                                if not isinstance(r, dict) or r.get("id") != injection_id]
     _m().audit("scripts_inject_undo", sid=sid, detail=injection_id)
     return {"ok": True}
 

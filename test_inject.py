@@ -98,8 +98,19 @@ class BackendRouteTests(unittest.TestCase):
         self.assertIn("Target.setDiscoverTargets", MAIN)
         self.assertIn("def inject_watch_loop", MAIN)
         stop_fn = MAIN.split("def stop_instance(sid: str) -> bool:")[1].split("\n\n\n")[0]
-        self.assertIn("stop_inject_watcher(sid)", stop_fn)
-        self.assertIn("INJECTIONS.pop(sid, None)", stop_fn)
+        # 实例附属状态（注入守护/注入记录/标签顺序/DT 缓存）统一在容器确实删除
+        # 成功之后清理；删除失败时不能清，否则仍在运行的实例会「看起来干净」。
+        self.assertIn("_forget_instance_runtime(sid, item", stop_fn)
+        forget_fn = MAIN.split("def _forget_instance_runtime(")[1].split("\n\n\ndef ")[0]
+        self.assertIn("stop_inject_watcher(sid)", forget_fn)
+        self.assertIn("INJECTIONS.pop(sid, None)", forget_fn)
+        # 实例销毁时同步清掉该端口的 DevTools 回放/body/静态资源缓存，否则
+        # 端口被新实例复用后旧 Network 列表会串台，且缓存 key 长期累积。
+        self.assertIn("dt_purge_port", forget_fn)
+        # 容器被外部删除（docker rm / compose down）时实例直接从面板消失，
+        # 也必须走同一套清理，否则伪装守护线程会对着不存在的容器无限重连。
+        sync_fn = MAIN.split("def sync_instances()")[1].split("\n\n\ndef ")[0]
+        self.assertIn("_forget_instance_runtime(sid, gone", sync_fn)
 
     def test_storage_uses_data_dir(self):
         self.assertIn('"inject_scripts": DATA_DIR / "inject_scripts.json"', MAIN)

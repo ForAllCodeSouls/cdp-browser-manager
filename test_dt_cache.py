@@ -300,8 +300,12 @@ class DevToolsCacheContractTests(unittest.TestCase):
         devtools_route = self.src.split("async def devtools_page", 1)[1].split("@app.", 1)[0]
         self.assertIn("INSTANCES.get(sid)", devtools_route)
         self.assertIn("container_ip_by_id(cid)", devtools_route)
-        self.assertIn("run_in_threadpool(_dt_prewarm, port, cid, ip)", devtools_route)
-        self.assertIn("asyncio.create_task", devtools_route)
+        # 预热任务必须保存强引用：asyncio 只持弱引用，任务跑完前被 GC 回收会让
+        # 预热静默失效（并偶发 "Task was destroyed but it is pending"）。
+        self.assertIn("asyncio.create_task(_prewarm_quiet(port, cid, ip))", devtools_route)
+        self.assertIn("_PREWARM_TASKS.add(task)", devtools_route)
+        prewarm_fn = self.src.split("async def _prewarm_quiet", 1)[1].split("@app.", 1)[0]
+        self.assertIn("run_in_threadpool(_dt_prewarm, port, cid, ip)", prewarm_fn)
 
 
 if __name__ == "__main__":

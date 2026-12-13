@@ -317,7 +317,40 @@ def _remote_url_allowed(url: str, *, dns_fail_open: bool = True) -> bool:
 # ---------- 代理响应体大小硬上限（M-36/B-18）----------
 # resp.read() 无上限会把远端一个异常大的响应整体读进内存；M-22 并发聚合上线后
 # 多台远端同时回源，最坏 N×limit 字节同时驻留。统一流式读取并强制上限。
-REMOTE_MAX_BODY_BYTES = int(os.environ.get("REMOTE_MAX_BODY_BYTES", str(64 * 1024 * 1024)))
+def _env_bytes(name: str, default: int) -> int:
+    """读字节级上限环境变量，非法值退回默认而不是让 import 期抛异常。
+
+    这些常量在模块导入时求值：运维把 MAX_REQUEST_BODY_BYTES 写成 "64MB" /
+    "64m" / 留空（docker-compose 里变量未定义会展开成空串）时，裸 int() 会让
+    整个 manager 起不来，报的还是一句没有变量名的 ValueError。上限类配置
+    退化到默认远比进程无法启动安全，因此这里一律兜底，并对非正数归零容错。
+    """
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    text = str(raw).strip().lower()
+    mult = 1
+    for suffix, factor in (("kib", 1024), ("kb", 1024), ("mib", 1024 ** 2),
+                           ("mb", 1024 ** 2), ("gib", 1024 ** 3), ("gb", 1024 ** 3)):
+        if text.endswith(suffix):
+            text, mult = text[: -len(suffix)].strip(), factor
+            break
+    try:
+        value = int(float(text) * mult)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    # 0 / 负数上限会把所有请求都判超限（面板彻底不可用），视为配置错误。
+    return value if value > 0 else default
+
+
+REMOTE_MAX_BODY_BYTES = _env_bytes("REMOTE_MAX_BODY_BYTES", 64 * 1024 * 1024)
+# 入站请求体的同口径上限：所有 JSON 接口都走 request.json()/request.body()，
+# uvicorn 不限制 body 大小，一个 Content-Length 上 GB 的 POST 就能把整个 manager
+# 读爆内存（进程被 OOM 杀掉 → 所有实例失去管理）。与响应上限保持一致口径。
+MAX_REQUEST_BODY_BYTES = _env_bytes("MAX_REQUEST_BODY_BYTES", REMOTE_MAX_BODY_BYTES)
+# 持久目录导出/导入（tar）体积上限：profile 里含 Chrome 缓存，实际远超 64MB，
+# 沿用 REMOTE_MAX_BODY_BYTES 会让「目录迁移」对大目录静默失败。
+PROFILE_MAX_BYTES = _env_bytes("PROFILE_MAX_BYTES", 512 * 1024 * 1024)
 _READ_CHUNK = 65536
 
 
@@ -553,6 +586,7 @@ def _load_json(path: Path, default):
 
 
 def _save_json(path: Path, data) -> bool:
+    tmp = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         # R4-05：若该文件此前读取时报「内容损坏」，覆盖前先把坏文件备份为
@@ -578,8 +612,21 @@ def _save_json(path: Path, data) -> bool:
                 f.flush()
                 os.fsync(f.fileno())
         tmp.replace(path)
+        # R4-05：坏文件已备份且新数据已原子落盘，文件恢复健康。必须清除本次
+        # 「解析失败」标记，否则紧接着的第二次保存（跨秒时时间戳不同）会把
+        # 刚写好的正常文件再次备份成 .bad，产生多余备份；同时健康接口会一直
+        # 误报该文件损坏，直到下一次 _load_json 才被清除。
+        _LOAD_ERRORS.pop(str(path), None)
         return True
     except Exception as e:
+        # 写失败（典型：磁盘满 ENOSPC、data 里有不可序列化对象）时 tmp 已经创建，
+        # 不清理就会每次失败留下一个 .<pid>.<rand>.tmp ——磁盘越满留存越多，
+        # 反过来把情况变得更糟。这里尽力删除，删不掉也只告警。
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         log.warning("持久化 %s 失败: %s", path, e)
         return False
 
@@ -703,9 +750,18 @@ def load_share():
         ttl = int(raw.get("ttl") or 86400)
     except Exception:
         ttl = 86400
+    # load_share() 在模块 import 期无条件调用：expires/sids 来自存量 share.json，
+    # 若被篡改成非数值/非数组，裸 int() 与字符串迭代会抛异常导致服务无法启动。
+    try:
+        expires = int(raw.get("expires") or 0)
+    except Exception:
+        expires = 0
+    sids = raw.get("sids")
+    if not isinstance(sids, list):
+        sids = []
     SHARE_STATE["token"] = str(raw.get("token") or "")
-    SHARE_STATE["expires"] = int(raw.get("expires") or 0)
-    SHARE_STATE["sids"] = [str(x) for x in (raw.get("sids") or []) if x]
+    SHARE_STATE["expires"] = expires
+    SHARE_STATE["sids"] = [str(x) for x in sids if x]
     SHARE_STATE["ttl"] = ttl if ttl in SHARE_TTLS else 86400
 
 
@@ -1050,15 +1106,15 @@ def _rate_check(key: tuple, category: str) -> float:
     with _rate_lock:
         tokens, last = _rate_buckets.get(key, (float(capacity), now))
         tokens = min(float(capacity), tokens + (now - last) * refill)
-        if tokens >= 1.0:
-            _rate_buckets[key] = (tokens - 1.0, now)
-            return 0.0
-        _rate_buckets[key] = (tokens, now)
-        # 限制桶数量，防 host 伪造撑爆内存。
+        allowed = tokens >= 1.0
+        _rate_buckets[key] = (tokens - 1.0, now) if allowed else (tokens, now)
+        # 限制桶数量，防 host 伪造 / 大量独立 IP（IPv6 每客户端唯一地址）撑爆内存。
+        # 必须两分支都执行：旧实现放在「被限流」分支里，放行快路径提前 return 会跳过
+        # 清理，导致只增不减的慢速内存泄漏（实测 3000 个不同 host 放行后桶数=3000）。
         if len(_rate_buckets) > 1024:
             for k in list(_rate_buckets)[:512]:
                 _rate_buckets.pop(k, None)
-        return (1.0 - tokens) / refill
+        return 0.0 if allowed else (1.0 - tokens) / refill
 
 
 class RateLimitMiddleware:
@@ -1091,8 +1147,77 @@ class RateLimitMiddleware:
 app.add_middleware(RateLimitMiddleware)
 
 
+class RequestBodyLimitMiddleware:
+    """入站请求体大小上限（纯 ASGI）：超限 413，绝不把整份 body 读进内存。
+
+    优先用 Content-Length 判定——浏览器 fetch/XHR、curl、requests 发 JSON 时
+    都会带这个头，判断零成本且能在读 body 之前就拒绝。没有 Content-Length 的
+    chunked 请求再用 receive 包装累计字节：超限时提前结束 body（端点读到截断的
+    JSON 会得到 400），而不是继续把后续分片读进内存。
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        limit = MAX_REQUEST_BODY_BYTES
+        for key, value in (scope.get("headers") or []):
+            if key == b"content-length":
+                try:
+                    declared = int(value)
+                except (TypeError, ValueError):
+                    break
+                if declared > limit:
+                    resp = JSONResponse(
+                        status_code=413,
+                        content={"detail": f"请求体过大（上限 {limit} 字节）"},
+                        headers={"Connection": "close"},
+                    )
+                    return await resp(scope, receive, send)
+                break
+
+        total = 0
+        truncated = False
+
+        async def limited_receive():
+            nonlocal total, truncated
+            message = await receive()
+            if message.get("type") == "http.request":
+                if truncated:
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                chunk = message.get("body") or b""
+                total += len(chunk)
+                if total > limit:
+                    # 丢掉越界的分片并结束 body：端点侧会得到不完整 JSON → 400。
+                    truncated = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+            return message
+
+        return await self.app(scope, limited_receive, send)
+
+
+app.add_middleware(RequestBodyLimitMiddleware)
+
+
 # 用绝对路径定位模板，避免从别的目录启动 uvicorn 时找不到 templates。
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
+
+
+def _map_unexpected(e: Exception, code: int = 500) -> HTTPException:
+    """兜底异常转 HTTPException；已带语义的 HTTPException 原样透出。
+
+    端点里 `except Exception as e: raise HTTPException(500, str(e))` 会把内层
+    已经分好类的错误降级成 500：Docker 守护进程不可用时 _LazyDockerClient 抛的是
+    HTTPException(503)，被兜底后变成 500，detail 里却明写着 "503: Docker 暂不可用"
+    ——状态码与文案自相矛盾，监控侧也会把一个「等 10 秒就好」的可重试状况记成
+    内部错误。凡是已经转换好的 HTTPException，都不该再被兜底改写。
+    """
+    if isinstance(e, HTTPException):
+        return e
+    return HTTPException(status_code=code, detail=str(e))
+
 
 # Docker 客户端（M-44/B-26）：import 期 socket 暂不可用（Docker 重启窗口、
 # 容器启动竞态）时不再让整个 manager 起不来——降级为惰性代理，首次真正
@@ -1182,9 +1307,10 @@ def normalize_vnc_refresh(name: str) -> str:
 
 def get_global_vnc_refresh() -> str:
     with _STORE_LOCK:
-        return normalize_vnc_refresh(
-            _load_json(VNC_REFRESH_FILE, {}).get("refresh", "standard")
-        )
+        raw = _load_json(VNC_REFRESH_FILE, {})
+        # 存量文件被篡改成非 dict 时 .get 会抛 AttributeError，导致面板 500。
+        refresh = raw.get("refresh", "standard") if isinstance(raw, dict) else "standard"
+        return normalize_vnc_refresh(refresh)
 
 
 def set_global_vnc_refresh(name: str) -> str:
@@ -1510,6 +1636,24 @@ TEMP_PROFILE_TTL = max(60, int(os.environ.get("TEMP_PROFILE_TTL", "3600")))
 
 # 参数白名单：与前端提示保持一致，避免同名目录映射到同一个 Volume。
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
+PROFILE_NAME_HINT = (
+    "目录名只能包含字母、数字、下划线、点和短横线，长度 1-48（首尾不能是点或短横线）"
+)
+
+
+def valid_profile_name(name: str) -> bool:
+    """目录名合法性：正则白名单 + 首尾不能是 `.`/`-`。
+
+    profile_volume_name() 会对名字做 `strip("-.")` 归一化，所以 "prof1"、
+    "prof1."、"prof1-" 都派生出同一个 volume 名。占用检查按原始名字比较，
+    这两个名字互不相等 → 两个实例同时被放行并挂同一个 user-data-dir，
+    触发 Chrome 的 SingletonLock 冲突并写坏 Cookie/SQLite。首尾字符限制
+    让「名字 ↔ volume 名」一一对应，从入口消掉这条碰撞路径。
+    """
+    name = str(name or "")
+    if not PROFILE_NAME_RE.fullmatch(name):
+        return False
+    return name[0] not in ".-" and name[-1] not in ".-"
 # Chrome 的 target id 是十六进制串，这里放宽到常见的安全字符集即可。
 TARGET_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 # 容器共享内存：启动参数已带 --disable-dev-shm-usage，无需给每个实例预留 2GB。
@@ -1569,6 +1713,14 @@ def cast_quality_profile(name: str) -> dict:
     return dict(p or CAST_PROFILES["medium"])
 
 
+def _cdp_request_id(cmd: dict) -> str:
+    """从 CDP 命令里安全取 params.requestId（params 可能是任意 JSON 类型）。"""
+    params = cmd.get("params")
+    if not isinstance(params, dict):
+        return ""
+    return str(params.get("requestId") or "")
+
+
 def navigation_url_from_cdp(msg: dict, main_frame: dict) -> str:
     """从 CDP 导航事件里提取主 frame 的新 URL，供地址栏实时更新。
 
@@ -1579,22 +1731,33 @@ def navigation_url_from_cdp(msg: dict, main_frame: dict) -> str:
     main_frame 是可变 dict，用 'id' 键在事件流里记住主 frame 的 id。
     """
     method = msg.get("method", "")
-    params = msg.get("params") or {}
+    params = msg.get("params")
+    # 这个函数在抓屏帧泵的每条帧上都会调用，且调用点没有 try：上游被替换/代理
+    # 注入时 params 可能是字符串或数组，params.get 抛 AttributeError 会打死整个
+    # 帧泵线程——画面从此永久冻结且前端没有任何报错。
+    if not isinstance(params, dict):
+        return ""
     if method == "Page.frameNavigated":
-        frame = params.get("frame") or {}
+        frame = params.get("frame")
+        if not isinstance(frame, dict):
+            return ""
         if frame.get("parentId"):  # 子 iframe，忽略
             return ""
         fid = frame.get("id", "")
-        if fid:
+        if isinstance(fid, str) and fid:
             main_frame["id"] = fid
-        return frame.get("url", "") or ""
+        url = frame.get("url", "")
+        # url 也可能是非字符串（畸形事件）；非字符串直接丢弃，避免把它当 URL
+        # 推给前端（前端只认字符串，但没必要让脏值进入广播路径）。
+        return url if isinstance(url, str) else ""
     if method == "Page.navigatedWithinDocument":
         fid = params.get("frameId", "")
         known = main_frame.get("id", "")
         # 主 frame 尚未确立时忽略，避免把首个 iframe 的站内跳转当成主页面。
-        if not fid or (known and fid != known):
+        if not isinstance(fid, str) or not fid or (known and fid != known):
             return ""
-        return params.get("url", "") or ""
+        url = params.get("url", "")
+        return url if isinstance(url, str) else ""
     return ""
 
 
@@ -1821,7 +1984,16 @@ def export_profile_bytes(name: str) -> bytes:
         )
         stream, _ = tmp.get_archive("/data")
         buf = io.BytesIO()
+        total = 0
         for chunk in stream:
+            total += len(chunk)
+            # 目录里含 Chrome 缓存，实际可能上 GB；整份读进内存会直接 OOM。
+            # 超过 PROFILE_MAX_BYTES 明确报错，让用户先清理缓存或调大上限。
+            if total > PROFILE_MAX_BYTES:
+                raise ProfileTooLargeError(
+                    f"目录超过 {PROFILE_MAX_BYTES} 字节上限，无法导出"
+                    "（可清理浏览器缓存后重试，或调大 PROFILE_MAX_BYTES）"
+                )
             buf.write(chunk)
         return buf.getvalue()
     finally:
@@ -1839,8 +2011,8 @@ def import_profile_bytes(name: str, raw: bytes) -> bool:
     容器的 / 即可还原成 /data。卷名与 label 按本机 MANAGER_ID 重建，保证
     面板「持久用户目录」能列出并正常复用。
     """
-    if not PROFILE_NAME_RE.fullmatch(name):
-        raise RuntimeError("目录名只能包含字母、数字、下划线、点和短横线，长度 1-48")
+    if not valid_profile_name(name):
+        raise RuntimeError(PROFILE_NAME_HINT)
     vname = profile_volume_name(name)
     try:
         client.volumes.get(vname)
@@ -1940,8 +2112,13 @@ def sync_instances():
                 if status != "running":
                     current["cdp_ready"] = False
         except docker.errors.NotFound:
+            # 容器被外部删除（docker rm / compose down / 手工清理）。实例从面板
+            # 消失后，它的伪装守护线程、注入记录、标签顺序、DT 缓存就再也没人
+            # 收尾了——守护会对着不存在的容器每 15 秒重连一次，永不退出。
             with LOCK:
-                INSTANCES.pop(sid, None)
+                gone = INSTANCES.pop(sid, None)
+            if gone is not None:
+                _forget_instance_runtime(sid, gone, where="sync_instances")
         except docker.errors.APIError:
             pass
 
@@ -1978,25 +2155,29 @@ def restore_instances():
             ports.get("vnc_port") is None or ports.get("novnc_port") is None
         ):
             continue
-        INSTANCES[sid] = {
-            "sid": sid,
-            "container_id": c.id,
-            "container_name": c.name,
-            **ports,
-            "status": c.status,
-            "created_at": container_created_at(c),
-            "browser_mode": mode,
-            "browser_launcher": launcher,
-            "browser_stealth": stealth,
-            "profile_mode": c.labels.get("cdp.profile.mode", "ephemeral"),
-            "profile_name": c.labels.get("cdp.profile.name", ""),
-            "vnc_refresh": normalize_vnc_refresh(c.labels.get(VNC_REFRESH_LABEL, "")),
-        }
-        # 全局档位是权威：manager 重启后，把持久化的档位覆盖回实例视图，
-        # 这样界面显示与实际已热改的 x11vnc 参数保持一致。运行中实例在启动时
-        # 也会由 reapply_global_vnc_refresh() 再热改一次（见下方）。
-        if mode == "full":
-            INSTANCES[sid]["vnc_refresh"] = get_global_vnc_refresh()
+        # 恢复是在池线程里跑的（首屏 /api/list 会重试一次），与并发的创建/停止
+        # 请求同时改 INSTANCES 时，裸赋值会让对方的 `for ... in INSTANCES.items()`
+        # 抛 "dictionary changed size during iteration"（500）。插入必须持锁。
+        with LOCK:
+            INSTANCES[sid] = {
+                "sid": sid,
+                "container_id": c.id,
+                "container_name": c.name,
+                **ports,
+                "status": c.status,
+                "created_at": container_created_at(c),
+                "browser_mode": mode,
+                "browser_launcher": launcher,
+                "browser_stealth": stealth,
+                "profile_mode": c.labels.get("cdp.profile.mode", "ephemeral"),
+                "profile_name": c.labels.get("cdp.profile.name", ""),
+                "vnc_refresh": normalize_vnc_refresh(c.labels.get(VNC_REFRESH_LABEL, "")),
+            }
+            # 全局档位是权威：manager 重启后，把持久化的档位覆盖回实例视图，
+            # 这样界面显示与实际已热改的 x11vnc 参数保持一致。运行中实例在启动时
+            # 也会由 reapply_global_vnc_refresh() 再热改一次（见下方）。
+            if mode == "full":
+                INSTANCES[sid]["vnc_refresh"] = get_global_vnc_refresh()
 
 
 def to_view(item: dict, request: Request) -> dict:
@@ -2075,7 +2256,7 @@ def _response_peer_ip(resp) -> str:
 
 
 def _remote_open(url: str, headers=None, data=None, method: str = "GET",
-                 timeout: float = 30.0, max_hops: int = 3):
+                 timeout: float = 30.0, max_hops: int = 3, max_bytes: int = None):
     """带 SSRF 重定向防护的远端请求（M-10），返回 (status, bytes, content_type)。
 
     urllib 默认 opener 已禁自动跟随（见 _NoRedirect）：遇到 3xx 读取 Location，
@@ -2120,11 +2301,12 @@ def _remote_open(url: str, headers=None, data=None, method: str = "GET",
                     pass
                 raise RuntimeError("SSRF 防护拒绝连接对端 IP: " + peer_ip)
         with resp:
-            return resp.status, _read_bounded(resp), resp.headers.get("Content-Type", "")
+            return resp.status, _read_bounded(resp, max_bytes), resp.headers.get("Content-Type", "")
     raise RuntimeError("远端重定向次数超限（> " + str(max_hops) + "）")
 
 
-def remote_request(host: dict, path: str, method: str = "GET", payload=None, timeout: float = 30.0):
+def remote_request(host: dict, path: str, method: str = "GET", payload=None,
+                   timeout: float = 30.0, max_bytes: int = None):
     """调用远端 manager 的 HTTP API，返回 (status, bytes, content_type)。
 
     走 _remote_open：重定向手动跟随并逐跳过 SSRF 校验（M-10），响应体
@@ -2139,7 +2321,8 @@ def remote_request(host: dict, path: str, method: str = "GET", payload=None, tim
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    return _remote_open(url, headers=headers, data=data, method=method, timeout=timeout)
+    return _remote_open(url, headers=headers, data=data, method=method,
+                        timeout=timeout, max_bytes=max_bytes)
 
 
 def remote_view(host: dict, item: dict, request: Request) -> dict:
@@ -2217,6 +2400,10 @@ class ProfileInUseError(RuntimeError):
 
 class ProfileExistsError(RuntimeError):
     """导入持久目录时本机已存在同名目录。"""
+
+
+class ProfileTooLargeError(RuntimeError):
+    """持久目录 tar 超过 PROFILE_MAX_BYTES：导出/导入都要给出 413 而不是 404/500。"""
 
 
 def start_browser_instance(
@@ -2406,19 +2593,57 @@ def stop_stealth_guard(sid: str) -> None:
             log.debug("停止身份伪装守护失败 %s: %s", sid[:8], e)
 
 
+def _forget_instance_runtime(sid: str, item: dict | None, *,
+                             guard_already_stopped: bool = False,
+                             where: str = "stop_instance") -> None:
+    """清理实例消失后残留的附属运行时状态。
+
+    实例只要从 INSTANCES 里消失，这些状态就再也没人读、也没人能关：
+    - 身份伪装守护线程：连不上（容器已删）时 with 15s 退避无限重试，日志每 15 秒
+      刷一条，线程永不退出。面板里已经没有这个实例，用户点不到「停止」，
+      于是它就成了僵尸线程；
+    - 注入守护线程与注入记录同样失去宿主；
+    - tab_order.json 按 sid 累积，从不清除，长期只增不减；
+    - DevTools 回放/body/静态资源缓存按 (port, tid) 存，端口会被新实例复用，
+      不清理会把旧实例的 Network 列表串到新实例上。
+    """
+    if not guard_already_stopped:
+        stop_stealth_guard(sid)
+    try:
+        stop_inject_watcher(sid)
+    except Exception as e:
+        _note_swallowed(f"{where}.stop_inject_watcher", e)
+    with LOCK:
+        INJECTIONS.pop(sid, None)
+    with _STORE_LOCK:
+        if TAB_ORDER.pop(sid, None) is not None:
+            save_tab_order()
+    try:
+        _dt_core.dt_purge_port((item or {}).get("debug_port"))
+    except Exception as e:
+        _note_swallowed(f"{where}.dt_purge_port", e)
+
+
+def _restart_stealth_guard(item: dict) -> None:
+    """停实例失败时把伪装守护救回来——容器还在跑，就不能丢掉身份覆盖。"""
+    if not item.get("browser_stealth"):
+        return
+    try:
+        ip = container_ip_by_id(item.get("container_id") or "")
+        start_stealth_guard(item.get("sid") or "", ip)
+    except Exception as e:
+        _note_swallowed("stop_instance.restart_stealth", e)
+
+
 def stop_instance(sid: str) -> bool:
     with LOCK:
         item = INSTANCES.get(sid)
     if not item:
         return False
+    # 先停守护：容器正在被删，守护这时重连只会在日志里刷失败。
+    # 但它只是「暂停」——删除失败会立刻救回来（见下面的 _restart_stealth_guard），
+    # 否则一个仍在运行的实例会永久失去身份伪装（无头模式下立刻暴露 HeadlessChrome）。
     stop_stealth_guard(sid)
-    # 脚本注入守护与注入记录同属该实例的运行时状态，实例销毁后一并清理。
-    try:
-        stop_inject_watcher(sid)
-    except Exception as e:
-        _note_swallowed("stop_instance.stop_inject_watcher", e)
-    with LOCK:
-        INJECTIONS.pop(sid, None)
     try:
         c = client.containers.get(item["container_id"])
         c.remove(force=True)
@@ -2430,6 +2655,7 @@ def stop_instance(sid: str) -> bool:
         # 否则用户接着新建会撞上 "port is already allocated"，还以为新建坏了。
         reason = f"容器删除失败: {e}"
         log.warning("删除实例 %s 的容器失败: %s", sid[:8], reason)
+        _restart_stealth_guard(item)
         with LOCK:
             current = INSTANCES.get(sid)
             if current is not None:
@@ -2439,6 +2665,7 @@ def stop_instance(sid: str) -> bool:
     except Exception as e:
         reason = f"停止实例异常: {type(e).__name__}: {e}"
         log.warning("删除实例 %s 的容器失败: %s", sid[:8], reason)
+        _restart_stealth_guard(item)
         with LOCK:
             current = INSTANCES.get(sid)
             if current is not None:
@@ -2447,6 +2674,9 @@ def stop_instance(sid: str) -> bool:
         return False
     with LOCK:
         INSTANCES.pop(sid, None)
+    # 容器确实没了，这时才清运行时状态：删除失败时清掉注入记录/伪装，会让
+    # 仍在运行的实例看起来「干净」，实际该有的保护全没了。
+    _forget_instance_runtime(sid, item, guard_already_stopped=True)
     # 持久模式的 volume 不随容器删除，数据保留
     log.info("停止实例 %s", sid[:8])
     return True
@@ -2987,6 +3217,10 @@ def cdp_command(sid: str, target_id: str, method: str, params: dict) -> dict:
                 msg = json.loads(ws.recv())
             except Exception:
                 break
+            # CDP 正常只推 JSON 对象；万一上游推来数组/标量，msg.get 会抛
+            # AttributeError，让这条命令以 502 收场（而不是等到超时重试）。
+            if not isinstance(msg, dict):
+                continue
             if msg.get("id") == call_id:
                 if "error" in msg:
                     raise RuntimeError(str(msg["error"]))
@@ -3227,10 +3461,23 @@ async def cast_page(request: Request):
     return templates.TemplateResponse(request, "cast.html", {})
 
 
+# 预热任务的强引用集合。asyncio 对 Task 只持弱引用：create_task 后不保存
+# 返回值，任务可能在跑完前就被 GC 回收（表现为预热静默失效，控制台偶发
+# "Task was destroyed but it is pending!"）。跑完即从集合中移除，不会累积。
+_PREWARM_TASKS: set = set()
+
+
+async def _prewarm_quiet(port: int, cid: str, ip: str) -> None:
+    """后台预热 DevTools 静态资源；预热是旁路，任何失败都不该冒泡成告警。"""
+    try:
+        await run_in_threadpool(_dt_prewarm, port, cid, ip)
+    except Exception as e:
+        _note_swallowed("devtools.prewarm", e)
+
+
 @app.get("/devtools", response_class=HTMLResponse)
 async def devtools_page(request: Request):
     """同屏开发者工具页：?sid=&tid= 直达。
-
     这是套皮壳：内部仍是 CDP 原生 DevTools（inspector.html?ws=），左侧并排画面。
     页面本身免鉴权（同 /cast），实例数据 / CDP 命令 / 画面 WS 各自按 API_KEY 鉴权。
     打开页面时后台预热该实例的 DevTools 静态资源，缩短右侧面板首屏等待。
@@ -3240,11 +3487,18 @@ async def devtools_page(request: Request):
     sid = (request.query_params.get("sid") or "").strip()
     item = INSTANCES.get(sid)
     if item and item.get("status") == "running" and item.get("debug_port"):
-        port = int(item["debug_port"])
+        # debug_port 来自 instances.json：存量/被篡改成非数字时裸 int() 会让
+        # 打开 /devtools 页直接 500（页面壳本应无论如何都能打开，预热是旁路）。
+        try:
+            port = int(item["debug_port"])
+        except (TypeError, ValueError, OverflowError):
+            port = 0
         cid = item.get("container_id") or ""
-        ip = container_ip_by_id(cid) if cid else ""
+        ip = container_ip_by_id(cid) if (cid and port > 0) else ""
         if ip:
-            asyncio.create_task(run_in_threadpool(_dt_prewarm, port, cid, ip))
+            task = asyncio.create_task(_prewarm_quiet(port, cid, ip))
+            _PREWARM_TASKS.add(task)
+            task.add_done_callback(_PREWARM_TASKS.discard)
     return templates.TemplateResponse(request, "devtools.html", {})
 
 
@@ -3471,13 +3725,17 @@ async def api_instance_diag(sid: str):
     except docker.errors.NotFound:
         raise HTTPException(status_code=404, detail="容器已不存在")
     except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise _map_unexpected(e, 502)
 
 
 @app.get("/api/instance/{sid}/logs")
 async def api_instance_logs(sid: str, tail: int = 120):
     """读取实例容器日志与退出状态；容器反复重启时用它定位根因。"""
     item = get_instance(sid)
+    # 与 /api/logs/global 同一口径：tail 直接透传给 Docker，不收敛的话
+    # ?tail=99999999 会把整份日志读进内存（docker SDK 一次性返回 bytes）。
+    if tail < 1 or tail > 2000:
+        tail = 120
     try:
         logs = await run_in_threadpool(container_logs, item["container_id"], tail)
         diag = await run_in_threadpool(container_diagnostics, item["container_id"])
@@ -3485,7 +3743,7 @@ async def api_instance_logs(sid: str, tail: int = 120):
     except docker.errors.NotFound:
         raise HTTPException(status_code=404, detail="容器已不存在")
     except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise _map_unexpected(e, 502)
 
 
 @app.get("/api/profiles")
@@ -3575,10 +3833,10 @@ async def new_instance(request: Request):
             status_code=400,
             detail="browser_launcher 只能是 " + " / ".join(VALID_BROWSER_LAUNCHERS),
         )
-    if mode == "persistent" and not PROFILE_NAME_RE.fullmatch(name):
+    if mode == "persistent" and not valid_profile_name(name):
         raise HTTPException(
             status_code=400,
-            detail="目录名只能包含字母、数字、下划线、点和短横线，长度 1-48",
+            detail=PROFILE_NAME_HINT,
         )
     try:
         sid = str(uuid.uuid4())
@@ -3598,7 +3856,7 @@ async def new_instance(request: Request):
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         log.warning("创建实例失败: %s", e)
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _map_unexpected(e, 500)
 
 
 TAB_ORDER_FILE = DATA_DIR / "tab_order.json"
@@ -3652,7 +3910,7 @@ async def api_targets(sid: str):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise _map_unexpected(e, 502)
     pages = [
         {
             "id": t.get("id", ""),
@@ -3661,7 +3919,9 @@ async def api_targets(sid: str):
             "type": t.get("type", ""),
         }
         for t in (raw if isinstance(raw, list) else [])
-        if t.get("type") == "page" and t.get("id")
+        # 列表元素必须是对象：CDP 正常返回对象，但代理层/被改写的响应可能出现
+        # 字符串或 null，裸 t.get() 会 AttributeError → 500。
+        if isinstance(t, dict) and t.get("type") == "page" and t.get("id")
     ]
     return {"targets": sort_targets_by_open_order(sid, pages)}
 
@@ -3702,7 +3962,7 @@ async def api_new_target(sid: str, request: Request):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise _map_unexpected(e, 502)
     tid = ""
     if isinstance(created, dict):
         tid = str(created.get("id", "") or "")
@@ -3718,7 +3978,7 @@ async def api_activate_target(sid: str, tid: str):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise _map_unexpected(e, 502)
     return {"ok": True}
 
 
@@ -3736,7 +3996,8 @@ async def api_close_target(sid: str, tid: str):
     new_tid = ""
     try:
         remaining = await run_in_threadpool(cdp_http, sid, "/json/list")
-        pages = [t for t in (remaining or []) if t.get("type") == "page" and t.get("id")]
+        pages = [t for t in (remaining if isinstance(remaining, list) else [])
+                 if isinstance(t, dict) and t.get("type") == "page" and t.get("id")]
         if len(pages) <= 1 and any(t.get("id") == tid for t in pages):
             created = await run_in_threadpool(
                 cdp_http, sid, "/json/new?" + quote("about:blank", safe=""), "PUT"
@@ -3760,7 +4021,7 @@ async def api_close_target(sid: str, tid: str):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise _map_unexpected(e, 502)
 
     return {"ok": True, "recreated": recreated, "tid": new_tid}
 
@@ -3881,7 +4142,7 @@ async def api_cdp_cmd(sid: str, request: Request):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise _map_unexpected(e, 502)
     return {"ok": True, "result": result}
 
 
@@ -3952,13 +4213,13 @@ async def ws_cast(websocket: WebSocket, sid: str, tid: str):
             await websocket.send_json({"type": "error", "message": "容器网络未就绪"})
             await websocket.close()
             return
-        upstream = ws_client.create_connection(
+        # 建连是同步阻塞调用（最长 10s）：必须放线程池，否则单个不可达目标会把
+        # 事件循环冻住，面板所有接口与其它 WS 一起卡死。与 cdp_devtools_ws 同口径。
+        upstream = await run_in_threadpool(lambda: ws_client.create_connection(
             f"ws://{ip}:9222/devtools/page/{tid}",
             timeout=10,
             suppress_origin=True,
-        )
-        # recv 空闲超时设短一点：页面静止时靠超时唤醒循环，检查是否需要补帧、
-        # 是否收到 stop 信号；空闲超时会被单独捕获并继续等待，绝不误当断连。
+        ))
         upstream.settimeout(1)
 
         # 帧接收线程：转发 screencast 帧 / captureScreenshot 补帧给前端。
@@ -4047,6 +4308,11 @@ async def ws_cast(websocket: WebSocket, sid: str, tid: str):
                 try:
                     msg = json.loads(raw)
                 except Exception:
+                    continue
+                # 顶层必须是对象：CDP 协议只会推送 JSON 对象，但上游被替换/代理
+                # 注入时可能出现数组或标量——后面 msg.get(...) 会抛 AttributeError
+                # 打死整个帧泵线程，画面从此永久卡住且前端无任何报错。
+                if not isinstance(msg, dict):
                     continue
                 data = ""
                 method = msg.get("method", "")
@@ -4307,9 +4573,19 @@ async def remote_ws_proxy(websocket: WebSocket, host_id: str, rest: str):
 
     share_token = str(websocket.query_params.get("share", "") or "")
     is_share = share_active(share_token)
-    if not is_share and not query_key_ok(websocket.query_params):
+    key_valid = query_key_ok(websocket.query_params)
+    if not is_share and not key_valid:
         await websocket.close(code=4401)
         return
+    if is_share and not key_valid:
+        # 分享令牌只能打开「抓屏」这一条只读通道，且 sid 必须在该分享的清单里。
+        # 旧实现只校验令牌本身：一个「只看 s1」的只读链接可以拿它去连
+        # /remote/<host>/9222/devtools/browser（browser 级 CDP，可 Runtime.evaluate
+        # 任意执行 JS），或清单外 sid 的抓屏——只读观看直接升级成完全控制。
+        shared = re.match(r"^ws/cast/([^/]+)/([^/]+)$", rest)
+        if not shared or not share_allows(share_token, shared.group(1)):
+            await websocket.close(code=4401)
+            return
     host = get_remote(host_id)
     if not host:
         await websocket.accept()
@@ -4373,7 +4649,9 @@ async def remote_ws_proxy(websocket: WebSocket, host_id: str, rest: str):
         upstream_opts = dict(timeout=10, header=headers, suppress_origin=True)
         if subprotocol:
             upstream_opts["subprotocols"] = [subprotocol]
-        upstream = ws_client.create_connection(url, **upstream_opts)
+        # 同步阻塞建连（最长 10s）放线程池，避免冻结事件循环。
+        upstream = await run_in_threadpool(
+            lambda: ws_client.create_connection(url, **upstream_opts))
         upstream.settimeout(1)
         pump_thread = ws_pump_start(pump, "remote-ws-pump")
         while True:
@@ -4500,7 +4778,12 @@ async def cdp_devtools_http(port: int, rest: str, request: Request):
     qs = parse_qs(urlsplit(str(request.url)).query)
     bare = (qs.get("cdmp_bare") or [""])[0] == "1"
     cid = item.get("container_id") or ""
-    is_html = "html" in rest.lower()
+    # 用扩展名判定 HTML：旧实现是 `"html" in rest`，于是名字里含 html 的模块
+    # （如 ui/legacy/HTMLTitleElement.js）会被当成 HTML 下发 —— media_type 变
+    # text/html、缓存变体也按 HTML 记，浏览器对 ES module 做严格 MIME 校验会
+    # 直接拒绝执行（面板白屏），且与预热侧按 Content-Type 记的变体不一致，
+    # 每次都回源。HTML 只认 .html/.htm 后缀。
+    is_html = rest.lower().endswith((".html", ".htm"))
 
     # 直接贴 inspector.html?ws=... 打开时目标标签可能在后台冻结，需后端兜底激活。
     # 这是副作用，必须每次执行（不能随 HTML 缓存跳过），因此在查缓存前做；失败静默。
@@ -4702,6 +4985,10 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
         except Exception:
             pass
 
+    # 回放任务的强引用集合：create_task 只用局部变量接住，任务跑完前若被 GC
+    # 回收，Network/Console 列表会静默补不出来（前端看起来像「抓包丢了」）。
+    replay_tasks: set = set()
+
     try:
         # 上游已在 accept 前建好；这里只调整读超时并启动转发。
         # 1 秒短超时便于及时响应停止信号，超时由 pump 放行，不当作断连。
@@ -4725,7 +5012,9 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
                 try:
                     cmd = json.loads(data)
                     if isinstance(cmd, dict) and cmd.get("method") == "Network.enable":
-                        asyncio.create_task(replay_cached())
+                        _rt = asyncio.create_task(replay_cached())
+                        replay_tasks.add(_rt)
+                        _rt.add_done_callback(replay_tasks.discard)
                 except Exception:
                     pass
             # getResponseBody 回填：仅补发窗口内、且缓存命中的历史请求直接由代理应答，
@@ -4739,7 +5028,7 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
             if (body_key is not None and isinstance(cmd, dict)
                     and cmd.get("method") == "Network.getResponseBody"
                     and time.monotonic() < body_replay_until[0]):
-                req_id = str((cmd.get("params") or {}).get("requestId") or "")
+                req_id = str(_cdp_request_id(cmd))
                 cached = _dt_body_get(body_key, req_id)
                 if cached is not None:
                     # 用与上游一致的 CDP 响应格式回给前端（原生 DevTools 直接解析）。
@@ -4754,7 +5043,7 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
                     and cmd.get("method") == "Network.getResponseBody"
                     and isinstance(cmd.get("id"), int)):
                 with pending_lock:
-                    pending_body_ids[cmd["id"]] = str((cmd.get("params") or {}).get("requestId") or "")
+                    pending_body_ids[cmd["id"]] = str(_cdp_request_id(cmd))
             # 与 noVNC/远端代理同理：二进制帧显式 BINARY opcode，文本帧走默认 TEXT。
             try:
                 if isinstance(data, (bytes, bytearray)):
@@ -4774,6 +5063,8 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
         stop.set()
         if heartbeat_task is not None:
             heartbeat_task.cancel()
+        for _rt in list(replay_tasks):
+            _rt.cancel()
         await ws_pump_cleanup(stop, pump_thread, upstream)
         try:
             await websocket.close()
@@ -4884,8 +5175,9 @@ async def novnc_ws_proxy(websocket: WebSocket, port: int):
         upstream_opts = dict(timeout=10, suppress_origin=True)
         if subprotocol:
             upstream_opts["subprotocols"] = [subprotocol]
-        upstream = ws_client.create_connection(
-            f"ws://{ip}:6080/websockify", **upstream_opts
+        # 同步阻塞建连（最长 10s）放线程池，避免冻结事件循环。
+        upstream = await run_in_threadpool(
+            lambda: ws_client.create_connection(f"ws://{ip}:6080/websockify", **upstream_opts)
         )
         upstream.settimeout(1)
         pump_thread = ws_pump_start(pump, "novnc-pump")
@@ -4969,6 +5261,11 @@ async def stop_all():
 @app.get("/profile/{name}/export")
 async def export_profile(name: str):
     """导出持久目录为 tar 字节（远端迁移的数据源）。"""
+    # name 会拼进 Content-Disposition 头。不校验时带引号/CRLF 的名字会破坏
+    # 头部结构（响应头注入 / 部分服务器的协议错误）。与 import/新建统一用
+    # PROFILE_NAME_RE 白名单 + 首尾限制，非法一律 400。
+    if not valid_profile_name(name):
+        raise HTTPException(status_code=400, detail=PROFILE_NAME_HINT)
     try:
         raw = await run_in_threadpool(export_profile_bytes, name)
         return Response(
@@ -4978,10 +5275,12 @@ async def export_profile(name: str):
         )
     except ProfileInUseError as e:
         raise HTTPException(status_code=409, detail=str(e))
+    except ProfileTooLargeError as e:
+        raise HTTPException(status_code=413, detail=str(e))
     except RuntimeError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _map_unexpected(e, 500)
 
 
 @app.post("/profile/import")
@@ -5005,6 +5304,17 @@ async def import_profile(request: Request):
         raise HTTPException(status_code=400, detail="host 必须是远端主机 id")
     if not source_name or not name:
         raise HTTPException(status_code=400, detail="source_name 与 name 不能为空")
+    # 名字在入口就校验，别等做完事再拒：
+    #  - source_name 不校验时，远端 /profile/<name>/export 会回 400，而下面把
+    #    非 409 的 HTTPError 一律映射成 502，用户看到的是「远端连不上」这种
+    #    完全指错方向的报错；
+    #  - name 只在 import_profile_bytes 深处校验，意味着一个非法目标名也要先
+    #    把整份 tar（上限 512MB）从远端拉下来才被拒绝——纯浪费带宽和内存。
+    if not valid_profile_name(source_name):
+        raise HTTPException(status_code=400,
+                            detail="source_name " + PROFILE_NAME_HINT)
+    if not valid_profile_name(name):
+        raise HTTPException(status_code=400, detail=PROFILE_NAME_HINT)
     host = get_remote(host_id)
     if not host:
         raise HTTPException(status_code=404, detail=f"未知主机: {host_id}")
@@ -5013,17 +5323,24 @@ async def import_profile(request: Request):
             remote_request,
             host,
             "/profile/" + quote(source_name, safe="") + "/export",
-            "GET", None, 300.0,
+            "GET", None, 300.0, PROFILE_MAX_BYTES,
         )
     except urllib.error.HTTPError as e:
         try:
             detail = json.loads(e.read().decode("utf-8", "replace")).get("detail", "")
         except Exception:
             detail = ""
+        # 409（目录被占用）/ 413（远端目录超上限）是远端给出的确定结论，原样透传；
+        # 其余状态才当成「远端不可用」的 502。旧实现把 413 也说成 502，用户会去
+        # 查网络和 key，而真正原因是目录太大。
+        mapped = {409: 409, 413: 413}.get(e.code, 502)
         raise HTTPException(
-            status_code=409 if e.code == 409 else 502,
+            status_code=mapped,
             detail=detail or f"远端导出失败: HTTP {e.code}",
         )
+    except ResponseBodyTooLarge as e:
+        # 远端目录超过 PROFILE_MAX_BYTES：这不是「连不上」，给 413 才是准确的。
+        raise HTTPException(status_code=413, detail=f"远端目录过大: {e}")
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"远端导出失败: {e}")
     try:
@@ -5036,11 +5353,15 @@ async def import_profile(request: Request):
     except RuntimeError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _map_unexpected(e, 500)
 
 
 @app.delete("/profile/{name}")
 async def delete_profile(name: str):
+    # 与新建/导入/导出口径一致：非法名不进入 volume 名推导，直接 400，
+    # 避免有人拿异常名字去猜/误删其它资源（volume 名由 name 派生）。
+    if not valid_profile_name(name):
+        raise HTTPException(status_code=400, detail=PROFILE_NAME_HINT)
     try:
         ok = await run_in_threadpool(remove_profile, name)
         return {"ok": ok}
@@ -5049,7 +5370,7 @@ async def delete_profile(name: str):
     except RuntimeError as e:
         raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _map_unexpected(e, 500)
 
 
 # ===========================================================================
@@ -5130,9 +5451,10 @@ async def ws_inspect(websocket: WebSocket, sid: str, tid: str):
             await websocket.send_json({"type": "error", "message": "容器网络未就绪"})
             await websocket.close()
             return
-        upstream = ws_client.create_connection(
+        # 同步阻塞建连（最长 10s）放线程池，避免冻结事件循环。
+        upstream = await run_in_threadpool(lambda: ws_client.create_connection(
             f"ws://{ip}:9222/devtools/page/{tid}", timeout=10, suppress_origin=True
-        )
+        ))
         upstream.settimeout(1)
         # 启用事件域。使用独立负数 id 段，避免与前端命令 id 冲突误触发前端回调。
         enable_id = [-1]
@@ -5153,6 +5475,10 @@ async def ws_inspect(websocket: WebSocket, sid: str, tid: str):
                 try:
                     msg = json.loads(raw)
                 except Exception:
+                    continue
+                # 同上：非对象帧直接丢弃，否则 msg.get / "id" in msg 抛异常会让
+                # 帧泵线程静默退出（前端收不到 result，命令全部超时）。
+                if not isinstance(msg, dict):
                     continue
                 if "id" in msg:
                     # 命令响应：转发给前端（用于 getResponseBody / getMetrics 等主动调用）
@@ -5300,9 +5626,12 @@ def _collect_local_metrics(items: list) -> dict:
             cpu_delta = cpu.get("cpu_usage", {}).get("total_usage", 0) - \
                 precpu.get("cpu_usage", {}).get("total_usage", 0)
             sys_delta = cpu.get("system_cpu_usage", 0) - precpu.get("system_cpu_usage", 0)
+            # 容器重启后 precpu_stats 来自上一个容器实例，两边计数各算各的，
+            # 差值会变成负数——面板上就会出现 -123.4% 的 CPU 占用。负数一律归零。
+            cpu_delta = max(0, cpu_delta)
             cpu_pct = round((cpu_delta / sys_delta) * (cpu.get("cpu_usage", {}).get(
                 "percpu_usage") and len(cpu["cpu_usage"]["percpu_usage"]) or 1) * 100, 1) \
-                if sys_delta else 0
+                if sys_delta > 0 else 0
             mem_used = mem.get("usage", 0)
             mem_limit = mem.get("limit", 1)
             out.append({

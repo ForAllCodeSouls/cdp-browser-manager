@@ -111,9 +111,17 @@ class AuditMiddlewareTests(unittest.TestCase):
         self.assertIn("http.post", self._actions())
 
     def test_08_middleware_registered_on_both_mains(self):
-        """每个 app 都注册鉴权 + 审计 + 限流三个中间件（R3-10 新增限流）。"""
-        n = len(self.appmain.app.user_middleware)
-        self.assertEqual(n, 3, f"应注册 api_key_guard + audit_write + rate_limit 三个中间件，实际 {n}")
+        """鉴权 + 审计 + 限流 + 请求体上限四个中间件都必须注册。
+
+        第 14 轮新增 RequestBodyLimitMiddleware（uvicorn 不限 body，超大
+        Content-Length 的 POST 能把 manager 读爆）。这里按类名断言而不是只数
+        个数——数量断言在增删中间件时只会报「4 != 3」，看不出少了谁。
+        """
+        names = {getattr(m, "cls", None).__name__
+                 for m in self.appmain.app.user_middleware}
+        for expected in ("ApiKeyGuardMiddleware", "AuditWriteMiddleware",
+                         "RateLimitMiddleware", "RequestBodyLimitMiddleware"):
+            self.assertIn(expected, names, f"缺少中间件 {expected}，实际 {sorted(names)}")
 
 
 if __name__ == "__main__":

@@ -68,7 +68,14 @@ class BrowserPortsBindTests(unittest.TestCase):
                                   return_value={"debug": set(), "vnc": set(), "novnc": set()}), \
                 mock.patch.object(APPMain, "manager_network", return_value=""), \
                 mock.patch.object(APPMain.client.containers, "run", side_effect=fake_run):
-            APPMain.start_browser_instance("sid-bind-test", browser_mode="full")
+            try:
+                APPMain.start_browser_instance("sid-bind-test", browser_mode="full")
+            finally:
+                # 本用例只关心 ports 参数。start_browser_instance 会把实例写入全局
+                # INSTANCES；测试文件间共享 main 单例时，残留项会被 test_stop_all
+                # 等用例误算进去。这里确保无论成功或异常都清掉，保持测试隔离。
+                with APPMain.LOCK:
+                    APPMain.INSTANCES.pop("sid-bind-test", None)
         return captured["ports"]
 
     def test_default_binds_loopback(self):
@@ -334,6 +341,22 @@ class RateLimitTests(unittest.TestCase):
             r = self.client.post("/api/ticket")
         self.assertEqual(r.status_code, 429)
         self.assertIn("retry-after", {k.lower() for k in r.headers})
+
+    def test_buckets_bounded_on_allowed_path(self):
+        """放行快路径也必须清理桶，否则大量不同 host 会无界增长（内存泄漏）。
+
+        旧实现把「限制桶数量」放在被限流分支里，放行路径提前 return 跳过清理，
+        实测 3000 个不同 host 各放行一次后桶数=3000。修复后必须 <= 1024。
+        """
+        self.appmain._rate_buckets.clear()
+        try:
+            for i in range(3000):
+                self.appmain._rate_check(
+                    (f"10.0.{i // 256}.{i % 256}", "default"), "default")
+            self.assertLessEqual(len(self.appmain._rate_buckets), 1024,
+                                 "放行路径应限制桶数量，防止无界增长")
+        finally:
+            self.appmain._rate_buckets.clear()
 
 
 # ---------------------------------------------------------------- R3-13 host 字段

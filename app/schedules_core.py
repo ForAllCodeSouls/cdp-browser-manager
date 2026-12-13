@@ -8,6 +8,7 @@
 import os
 import sys
 import json
+import math
 import threading
 import time
 import urllib.request
@@ -33,6 +34,16 @@ def _m():
     if deps is not None:
         return deps
     return fallback_main(__name__)
+
+
+def _load_jobs() -> list:
+    """按列表语义读取 schedules.json：存量文件被改成对象/标量时回落空列表。
+
+    tick、保存、删除都直接对这个返回值做 enumerate/append/切片，非列表会让
+    整轮调度抛错（schedule_tick 每 5 秒重试）或写接口 500。
+    """
+    data = _m().store_load("schedules", [])
+    return data if isinstance(data, list) else []
 
 
 # 定时任务 stop 动作自调用 manager 的地址。默认沿用历史行为（容器内 127.0.0.1:8000），
@@ -61,7 +72,7 @@ def _set_job_status(job_id, status: str, error: str = "") -> None:
     if not job_id:
         return
     with SCHEDULE_LOCK:
-        items = _m().store_load("schedules", [])
+        items = _load_jobs()
         found = False
         for item in items:
             if isinstance(item, dict) and item.get("id") == job_id:
@@ -156,23 +167,29 @@ def _job_enabled(job: dict) -> bool:
 def _job_next_run(job: dict) -> float:
     """把 next_run 归一为数字；畸形值按 0 处理，保持历史缺省到期语义。"""
     try:
-        return float(job.get("next_run", 0))
-    except (TypeError, ValueError):
+        value = float(job.get("next_run", 0))
+    except (TypeError, ValueError, OverflowError):
         return 0.0
+    # NaN 与 -inf 都无法参与比较（NaN 比较恒 False 会让任务永远不到期），统一按 0。
+    return value if math.isfinite(value) else 0.0
 
 
 def _job_interval(job: dict) -> int:
     """回写 next_run 时也要容忍单条畸形 interval_sec，不拖垮整轮合并回写。"""
     try:
-        return max(60, int(job.get("interval_sec") or 3600))
-    except (TypeError, ValueError):
+        interval = int(job.get("interval_sec") or 3600)
+    except (TypeError, ValueError, OverflowError):
+        # 与 _parse_interval 同口径：存量文件里的 inf/NaN（json 默认接受）会让
+        # int() 抛 OverflowError；不兜住则每轮 tick 都在合并回写处抛错，
+        # 被中断的这一轮里其它到期任务全都不会执行。
         return 3600
+    return max(60, interval)
 
 
 def schedule_tick() -> None:
     now = time.time()
     with SCHEDULE_LOCK:
-        jobs = _m().store_load("schedules", [])
+        jobs = _load_jobs()
     # R4-07：逐条健壮判定，单条坏数据不得让整轮 tick 抛错停摆。
     due = [j for j in jobs
            if isinstance(j, dict) and _job_enabled(j) and _job_next_run(j) <= now]
@@ -197,7 +214,7 @@ def schedule_tick() -> None:
         # 必须先写调度字段再启动线程：否则线程写回的 last_status/last_error
         # 会被这里的旧快照盖掉，面板又变回「一切正常」。
         with SCHEDULE_LOCK:
-            current = _m().store_load("schedules", [])
+            current = _load_jobs()
             sub_ids = {j.get("id") for j in submitted}
             for j in current:
                 # 存量 schedules.json 可能混有非 dict 元素，回写阶段同样要跳过。
@@ -226,7 +243,7 @@ threading.Thread(target=schedule_loop, name="schedule-loop", daemon=True).start(
 
 
 async def api_schedules_get():
-    result = {"schedules": _m().store_load("schedules", [])}
+    result = {"schedules": _load_jobs()}
     # 文件损坏时明确告诉前端「读不出来」，而不是显示「暂无任务」。
     load_error = _m().load_json_error(_m().STORE_FILES["schedules"])
     if load_error:
@@ -249,7 +266,10 @@ def _parse_enabled(value) -> bool:
 def _parse_interval(value) -> int:
     try:
         interval = int(value if value not in (None, "") else 3600)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # JSON 里 1e400 会被 json.loads 解析成 inf（非标准但默认接受），
+        # int(inf) 抛的是 OverflowError——只捕 ValueError 会让这个字段
+        # 变成 500，而不是明确的 400。
         raise HTTPException(status_code=400, detail="interval_sec 必须是 ≥60 的整数")
     if interval < 60:
         raise HTTPException(status_code=400, detail="interval_sec 必须 ≥60 秒")
@@ -260,7 +280,7 @@ async def api_schedules_save(request: Request):
     body = await _m().parse_json_body(request)
     job_id = str(body.get("id") or "")
     with SCHEDULE_LOCK:  # 与 schedule_tick 的 next_run 回写互斥，防丢失更新（R2-01）
-        items = _m().store_load("schedules", [])
+        items = _load_jobs()
         idx = next((i for i, x in enumerate(items)
                     if isinstance(x, dict) and x.get("id") == job_id), -1) if job_id else -1
         old = items[idx] if idx >= 0 else {}
@@ -315,7 +335,11 @@ async def api_schedules_save(request: Request):
 
 async def api_schedules_delete(job_id: str):
     with SCHEDULE_LOCK:  # 与 schedule_tick 互斥（R2-01）
-        items = [x for x in _m().store_load("schedules", []) if x.get("id") != job_id]
+        # 与 schedule_tick / _set_job_status 一致：存量 schedules.json 可能混有
+        # 非 dict 元素（历史版本或手工编辑），直接 x.get 会抛 AttributeError → 500。
+        # 这类脏元素本就不含合法 id，删除时一并过滤掉。
+        items = [x for x in _load_jobs()
+                 if not isinstance(x, dict) or x.get("id") != job_id]
         if not _m().store_save("schedules", items):
             raise HTTPException(
                 status_code=500,

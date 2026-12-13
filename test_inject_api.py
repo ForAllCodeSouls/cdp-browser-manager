@@ -134,6 +134,19 @@ class InjectApiTests(unittest.TestCase):
         self.assertEqual(mine["method"], "Emulation.setTimezoneOverride")
         self.assertEqual(mine["params"]["timezoneId"], "Asia/Shanghai")
 
+    def test_11_list_tolerates_non_dict_stale_values(self):
+        """存量 inject_scripts.json 混入非 dict 值时，列表接口不得 500。"""
+        self.appmain.store_save(
+            "inject_scripts", {"bad1": "a-string", "bad2": 123, "ok": {"name": "正常"}})
+        r = self.client.get("/api/scripts")
+        self.assertEqual(r.status_code, 200, r.text)
+        ids = {s["id"] for s in r.json()["items"]}
+        self.assertIn("ok", ids)       # 正常项仍在
+        self.assertNotIn("bad1", ids)  # 脏项被跳过
+        # 脏脚本不能被 resolve 成可用脚本
+        from scripts_core import resolve_inject_script
+        self.assertIsNone(resolve_inject_script("bad1"))
+
 
 if __name__ == "__main__":
     unittest.main()

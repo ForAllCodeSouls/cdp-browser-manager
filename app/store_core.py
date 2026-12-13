@@ -75,6 +75,22 @@ def store_save(kind: str, data) -> bool:
         return _m()._save_json(STORE_FILES[kind], data)
 
 
+def _load_list(kind: str) -> list:
+    """按列表语义读取：存量文件被改成对象/标量时回落空列表。
+
+    否则 tags/snippets 等端点会在 `items[idx] = ...`、`items.append(...)`
+    上抛 TypeError/AttributeError，用户看到的是 500 而不是「数据坏了」。
+    """
+    data = store_load(kind, [])
+    return data if isinstance(data, list) else []
+
+
+def _load_dict(kind: str) -> dict:
+    """按字典语义读取：存量文件被改成数组时回落空字典（同理）。"""
+    data = store_load(kind, {})
+    return data if isinstance(data, dict) else {}
+
+
 SAVE_FAILED_DETAIL = "数据目录不可写或磁盘已满，本次修改未保存，请检查 DATA_DIR 挂载"
 
 
@@ -138,7 +154,8 @@ async def audit_async(action: str, sid: str = "", host: str = "local", detail: s
 
 
 async def api_audit_get(limit: int = 200):
-    rows = store_load("audit", [])
+    # 审计文件被改成对象/标量时 _load_list 回落空列表，切片不再 TypeError。
+    rows = _load_list("audit")
     return {"rows": rows[-max(1, min(limit, 2000)):][::-1]}
 
 
@@ -149,15 +166,22 @@ async def api_audit_clear():
 
 # ---- 实例标签 / 备注：按 sid 存，跟随实例删除自动清理 ----
 async def api_tags_get():
-    return {"tags": store_load("tags", {})}
+    return {"tags": _load_dict("tags")}
 
 
 async def api_tags_set(sid: str, request: Request):
     body = await _m().parse_json_body(request)
-    tags = store_load("tags", {})
+    tags = _load_dict("tags")
+    raw_tags = body.get("tags")
+    if raw_tags is None:
+        raw_tags = []
+    # tags 必须是数组：以前直接迭代入参，字符串会被逐字符拆成标签
+    # （"ab" → ["a","b"]），数字/布尔则 TypeError → 500。写接口入口即拒绝。
+    if not isinstance(raw_tags, list):
+        raise HTTPException(status_code=400, detail="tags 必须是数组")
     entry = {
         "label": str(body.get("label") or "")[:80],
-        "tags": [str(x)[:30] for x in (body.get("tags") or [])][:20],
+        "tags": [str(x)[:30] for x in raw_tags][:20],
     }
     tags[sid] = entry
     _save_or_500("tags", tags)
@@ -166,7 +190,7 @@ async def api_tags_set(sid: str, request: Request):
 
 
 async def api_tags_delete(sid: str):
-    tags = store_load("tags", {})
+    tags = _load_dict("tags")
     tags.pop(sid, None)
     _save_or_500("tags", tags)
     return {"ok": True}
@@ -174,18 +198,19 @@ async def api_tags_delete(sid: str):
 
 # ---- 脚本片段库 ----
 async def api_snippets_get():
-    return {"snippets": store_load("snippets", [])}
+    return {"snippets": _load_list("snippets")}
 
 
 async def api_snippets_save(request: Request):
     body = await _m().parse_json_body(request)
-    items = store_load("snippets", [])
+    items = _load_list("snippets")
     item = {
         "id": str(body.get("id") or uuid.uuid4().hex),
         "name": str(body.get("name") or "未命名")[:60],
         "code": str(body.get("code") or "")[:20000],
     }
-    idx = next((i for i, x in enumerate(items) if x.get("id") == item["id"]), -1)
+    idx = next((i for i, x in enumerate(items)
+                if isinstance(x, dict) and x.get("id") == item["id"]), -1)
     if idx >= 0:
         items[idx] = item
     else:
@@ -195,25 +220,27 @@ async def api_snippets_save(request: Request):
 
 
 async def api_snippets_delete(sid: str):
-    items = [x for x in store_load("snippets", []) if x.get("id") != sid]
+    items = [x for x in _load_list("snippets")
+             if not isinstance(x, dict) or x.get("id") != sid]
     _save_or_500("snippets", items)
     return {"ok": True}
 
 
 # ---- 实例配置模板 ----
 async def api_templates_get():
-    return {"templates": store_load("templates", [])}
+    return {"templates": _load_list("templates")}
 
 
 async def api_templates_save(request: Request):
     body = await _m().parse_json_body(request)
-    items = store_load("templates", [])
+    items = _load_list("templates")
     item = {
         "id": str(body.get("id") or uuid.uuid4().hex),
         "name": str(body.get("name") or "未命名模板")[:60],
         "config": body.get("config") or {},
     }
-    idx = next((i for i, x in enumerate(items) if x.get("id") == item["id"]), -1)
+    idx = next((i for i, x in enumerate(items)
+                if isinstance(x, dict) and x.get("id") == item["id"]), -1)
     if idx >= 0:
         items[idx] = item
     else:
@@ -223,25 +250,27 @@ async def api_templates_save(request: Request):
 
 
 async def api_templates_delete(tid: str):
-    items = [x for x in store_load("templates", []) if x.get("id") != tid]
+    items = [x for x in _load_list("templates")
+             if not isinstance(x, dict) or x.get("id") != tid]
     _save_or_500("templates", items)
     return {"ok": True}
 
 
 # ---- 录制脚本（前端事件序列，后端只存取） ----
 async def api_recordings_get():
-    return {"recordings": store_load("recordings", [])}
+    return {"recordings": _load_list("recordings")}
 
 
 async def api_recordings_save(request: Request):
     body = await _m().parse_json_body(request)
-    items = store_load("recordings", [])
+    items = _load_list("recordings")
     item = {
         "id": str(body.get("id") or uuid.uuid4().hex),
         "name": str(body.get("name") or "未命名录制")[:60],
         "events": body.get("events") or [],
     }
-    idx = next((i for i, x in enumerate(items) if x.get("id") == item["id"]), -1)
+    idx = next((i for i, x in enumerate(items)
+                if isinstance(x, dict) and x.get("id") == item["id"]), -1)
     if idx >= 0:
         items[idx] = item
     else:
@@ -251,7 +280,8 @@ async def api_recordings_save(request: Request):
 
 
 async def api_recordings_delete(rid: str):
-    items = [x for x in store_load("recordings", []) if x.get("id") != rid]
+    items = [x for x in _load_list("recordings")
+             if not isinstance(x, dict) or x.get("id") != rid]
     _save_or_500("recordings", items)
     return {"ok": True}
 

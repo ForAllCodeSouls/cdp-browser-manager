@@ -156,6 +156,17 @@ async def api_hosts_delete(host_id: str, request: Request):
     return {"ok": True}
 
 
+def _token_created(meta) -> int:
+    """取令牌创建时间：存量/被篡改的 link_tokens.json 里 created 可能是字符串或
+    非有限浮点（json.loads 默认接受 NaN），裸 int() 会 500，这里统一归 0。"""
+    if not isinstance(meta, dict):
+        return 0
+    try:
+        return int(meta.get("created", 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 async def api_link_tokens(request: Request):
     """列出本机接入令牌（被控端）。
 
@@ -166,7 +177,7 @@ async def api_link_tokens(request: Request):
         raise HTTPException(status_code=401, detail="API 密钥无效或缺失")
     with _m()._STORE_LOCK:
         tokens = [
-            {"masked": _m()._mask_secret(t), "created": int((m or {}).get("created", 0)), "token": t}
+            {"masked": _m()._mask_secret(t), "created": _token_created(m), "token": t}
             for t, m in _m().LINK_TOKENS.items()
         ]
     return {"auth_required": bool(_m().API_KEY), "tokens": tokens}

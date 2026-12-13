@@ -334,6 +334,7 @@ Object.assign(I18N, {
     "画面输入已锁定，点击解锁": {en:"View input locked; click to unlock", ja:"画面入力がロックされています。クリックして解除"},
     "监控主面板": {en:"Monitor dashboard", ja:"モニター ダッシュボード"},
     "目录名只能包含字母、数字、下划线、点和短横线（1-48 位）": {en:"Profile names allow 1-48 letters, digits, underscore, dot and hyphen", ja:"プロファイル名は 1〜48 文字の英数字、_、.、- のみ使用可"},
+    "目录名 1-48 位，只能用字母、数字、下划线、点和短横线，且首尾不能是点或短横线": {en:"Profile name must be 1-48 chars (letters, digits, _ . -) and must not start or end with a dot or hyphen", ja:"ディレクトリ名は 1〜48 文字（英数字、_、.、-）で、先頭と末尾に . と - は使用できません"},
     "目录名称": {en:"Profile name", ja:"プロファイル名"},
     "目标主机": {en:"Target host", ja:"対象ホスト"},
     "目标实例": {en:"Target instance", ja:"対象インスタンス"},

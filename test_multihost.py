@@ -852,6 +852,64 @@ class VncRefreshApiTests(unittest.TestCase):
         r = client.post("/api/vnc-refresh", json={"refresh": "bogus"})
         self.assertEqual(r.json()["refresh"], "standard")
 
+    def test_get_tolerates_corrupt_shape(self):
+        """存量 vnc_refresh.json 若被篡改成非 dict，GET 不得抛 AttributeError 500。"""
+        (Path(self.tmp) / "vnc_refresh.json").write_text("[1,2,3]", encoding="utf-8")
+        client = TestClient(main.app)
+        r = client.get("/api/vnc-refresh")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["refresh"], "standard")
+
+
+@unittest.skipUnless(HAS_TESTCLIENT, "需要 fastapi + httpx，CI 环境自动运行")
+class ProfileNameValidationTests(unittest.TestCase):
+    """持久目录名白名单：export/delete 与 import/新建统一校验。
+
+    name 会拼进 Content-Disposition 头（导出）与 volume 名（删除）。不校验时
+    带引号/CRLF 的名字能破坏响应头结构（头注入），也与 import 侧的严格校验
+    口径不一致。这里锁死三处 400 行为。
+    """
+
+    def setUp(self):
+        self.patches = [
+            patch.object(main, "API_KEY", ""),
+            patch.object(main, "export_profile_bytes", return_value=b"TARDATA"),
+            patch.object(main, "remove_profile", return_value=True),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+
+    def test_export_rejects_bad_names(self):
+        client = TestClient(main.app)
+        for bad in ('a%22b', 'a%0d%0aX-Evil:1', 'a' * 49):
+            with self.subTest(bad=bad):
+                r = client.get("/profile/%s/export" % bad)
+                self.assertEqual(r.status_code, 400, r.text)
+
+    def test_export_accepts_valid_name(self):
+        client = TestClient(main.app)
+        r = client.get("/profile/ok_1.tar-name/export")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.content, b"TARDATA")
+        self.assertIn("profile-ok_1.tar-name.tar", r.headers["content-disposition"])
+
+    def test_delete_rejects_bad_names(self):
+        client = TestClient(main.app)
+        for bad in ('a%22b', 'a%0d%0aX-Evil:1'):
+            with self.subTest(bad=bad):
+                r = client.delete("/profile/%s" % bad)
+                self.assertEqual(r.status_code, 400, r.text)
+
+    def test_delete_accepts_valid_name(self):
+        client = TestClient(main.app)
+        r = client.delete("/profile/ok_1")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()["ok"])
+
 
 @unittest.skipUnless(HAS_TESTCLIENT, "需要 fastapi + httpx，CI 环境自动运行")
 class IntegrationTests(unittest.TestCase):
@@ -2261,6 +2319,736 @@ class FrontendConstantConvergenceTests(unittest.TestCase):
                       "const SETTINGS_KEY = CDMP_CONST.STORAGE.settings",
                       "const LAST_VIEW_KEY = CDMP_CONST.STORAGE.lastView"):
             self.assertIn(token, self.index_src, token)
+
+class AsyncEventLoopBlockingTests(unittest.TestCase):
+    """WS 路由的同步阻塞建连必须投线程池（否则冻结整个事件循环）。
+
+    websocket-client 的 create_connection 是同步阻塞调用（timeout=10）。在 async
+    处理函数里直接调用，一个不可达目标就能把事件循环卡满 10 秒——期间面板所有
+    HTTP 接口与其它 WS 全部无响应。正确写法是 await run_in_threadpool(...)。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.src = (Path(ROOT) / "app" / "main.py").read_text(
+            encoding="utf-8", errors="replace")
+
+    def test_no_bare_create_connection_assignment(self):
+        """不得存在 `upstream = ws_client.create_connection(` 这种同步直调写法。"""
+        self.assertNotIn("= ws_client.create_connection(", self.src,
+                         "WS 建连仍同步直调，会阻塞事件循环")
+
+    def test_all_create_connection_wrapped_in_threadpool(self):
+        """每处 create_connection 都要出现在 run_in_threadpool 的调用里。"""
+        import re as _re
+        total = len(_re.findall(r"ws_client\.create_connection\(", self.src))
+        wrapped = len(_re.findall(
+            r"run_in_threadpool\(\s*(?:lambda:\s*)?ws_client\.create_connection\(", self.src))
+        self.assertEqual(wrapped, total,
+                         "有 create_connection 未包进 run_in_threadpool：%d/%d" % (wrapped, total))
+
+    def test_ws_routes_do_not_call_blocking_docker_in_body(self):
+        """WS 路由体内不应直接调阻塞的 Docker IP 查询（此路径在事件循环上）。"""
+        import re as _re
+        # 允许：变量赋值来自线程池结果。这里只做“裸调用容器 API”的粗筛。
+        self.assertIsNone(
+            _re.search(r"^\s*(?:ip\s*=\s*)client\.containers\.get\(", self.src, _re.M))
+
+
+class DirtyStoreAndBadInputTests(unittest.TestCase):
+    """存量脏数据 / 畸形入参不得 500、不得静默写坏数据（第 11 轮审计）。
+
+    覆盖的真实缺陷：
+      - monitor_sids.json 的 ops 值为 NaN/Infinity → import 期 int() 崩溃（服务起不来）
+      - link_tokens.json 的 created 为字符串 → /api/link/token 500
+      - instances.json 的 debug_port 非数字 → /devtools 页面 500（页面壳打不开）
+      - instance_tags.json 被改成数组 → 标签保存/删除 500
+      - snippets/templates/recordings/schedules.json 被改成对象 → 保存 500
+      - tags 入参传字符串被逐字符拆成标签、传数字直接 500
+      - 标签页列表里出现非对象元素 → /api/instance/*/targets 500
+      - /api/instance/*/logs 的 tail 不做上限 → docker 一次读进整份日志
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if not HAS_TESTCLIENT:
+            raise unittest.SkipTest("需要 fastapi + httpx")
+        cls.client = TestClient(main.app)
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="cdpmgr-dirty-"))
+        self._patches = []
+        # STORE_FILES 是 store_core 与 main 共享的同一个 dict，就地替换后两边同时生效。
+        files = {k: self.tmp / ("%s.json" % k) for k in
+                 ("tags", "snippets", "templates", "recordings", "schedules", "audit")}
+        p = patch.dict(main.STORE_FILES, files)
+        p.start()
+        self._patches.append(p)
+        self._inst_bak = dict(main.INSTANCES)
+        self._tok_bak = dict(main.LINK_TOKENS)
+
+    def tearDown(self):
+        for p in reversed(self._patches):
+            p.stop()
+        main.INSTANCES.clear()
+        main.INSTANCES.update(self._inst_bak)
+        main.LINK_TOKENS.clear()
+        main.LINK_TOKENS.update(self._tok_bak)
+
+    # ---- import 期脏数据 ----
+    def test_monitor_ops_nan_does_not_crash_load(self):
+        """ops 里的 NaN/Infinity 是合法 JSON 数字（json.loads 默认接受），
+        int() 会抛 ValueError/OverflowError；本函数在 import 期执行，必须过滤。"""
+        raw = {"sids": ["a", "b"], "rev": 5,
+               "ops": {"a": float("nan"), "b": float("inf"), "c": 7, "d": "x"}}
+        with patch.object(main, "_load_json", return_value=raw):
+            main.load_monitor_sids()  # 不得抛异常
+        self.assertEqual(main.MONITOR_SIDS_STATE["ops"], {"c": 7})
+        self.assertEqual(sorted(main.MONITOR_SIDS_STATE["sids"]), ["a", "b"])
+
+    # ---- 令牌 ----
+    def test_link_token_dirty_created_is_500_free(self):
+        main.LINK_TOKENS.clear()
+        main.LINK_TOKENS["tok-a"] = {"created": "not-a-number"}
+        main.LINK_TOKENS["tok-b"] = {"created": 1700000000}
+        r = self.client.get("/api/link/token")
+        self.assertEqual(r.status_code, 200, r.text)
+        rows = {t["token"]: t["created"] for t in r.json()["tokens"]}
+        self.assertEqual(rows["tok-a"], 0)
+        self.assertEqual(rows["tok-b"], 1700000000)
+
+    # ---- /devtools 页面壳 ----
+    def test_devtools_page_survives_bad_debug_port(self):
+        main.INSTANCES["dirty-sid"] = {
+            "sid": "dirty-sid", "status": "running",
+            "debug_port": "not-a-port", "container_id": "cid-x",
+        }
+        r = self.client.get("/devtools?sid=dirty-sid")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn("<html", r.text.lower())
+
+    # ---- 标签存储 ----
+    def test_tags_set_rejects_non_list_tags(self):
+        r = self.client.post("/api/tags/sid-a", json={"label": "x", "tags": "ab"})
+        self.assertEqual(r.status_code, 400, r.text)
+        r = self.client.post("/api/tags/sid-a", json={"label": "x", "tags": 5})
+        self.assertEqual(r.status_code, 400, r.text)
+
+    def test_tags_string_no_longer_split_into_chars(self):
+        r = self.client.post("/api/tags/sid-a", json={"label": "x", "tags": ["正常"]})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["entry"]["tags"], ["正常"])
+
+    def test_tags_corrupt_file_save_and_delete(self):
+        (self.tmp / "tags.json").write_text('["broken"]', encoding="utf-8")
+        r = self.client.post("/api/tags/sid-a", json={"label": "x"})
+        self.assertEqual(r.status_code, 200, r.text)
+        r = self.client.delete("/api/tags/sid-a")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(json.loads((self.tmp / "tags.json").read_text(encoding="utf-8")), {})
+
+    # ---- 列表型存储 ----
+    def test_list_stores_survive_object_file(self):
+        for kind, url, payload, get_url in (
+            ("snippets", "/api/snippets", {"name": "n", "code": "1"}, "/api/snippets"),
+            ("templates", "/api/templates", {"name": "t"}, "/api/templates"),
+            ("recordings", "/api/recordings", {"name": "r", "events": []}, "/api/recordings"),
+        ):
+            with self.subTest(kind=kind):
+                (self.tmp / ("%s.json" % kind)).write_text('{"a": 1}', encoding="utf-8")
+                g = self.client.get(get_url)
+                self.assertEqual(g.status_code, 200, g.text)
+                key = {"snippets": "snippets", "templates": "templates",
+                       "recordings": "recordings"}[kind]
+                self.assertEqual(g.json()[key], [])
+                r = self.client.post(url, json=payload)
+                self.assertEqual(r.status_code, 200, r.text)
+                saved = json.loads((self.tmp / ("%s.json" % kind)).read_text(encoding="utf-8"))
+                self.assertIsInstance(saved, list)
+                self.assertEqual(len(saved), 1)
+
+    def test_schedules_corrupt_file_save_and_list(self):
+        (self.tmp / "schedules.json").write_text('{"a": 1}', encoding="utf-8")
+        g = self.client.get("/api/schedules")
+        self.assertEqual(g.status_code, 200, g.text)
+        self.assertEqual(g.json()["schedules"], [])
+        r = self.client.post("/api/schedules", json={
+            "name": "任务", "interval_sec": 60, "expression": "1+1",
+            "targets": [{"sid": "s", "tid": "a" * 32}],
+        })
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsInstance(
+            json.loads((self.tmp / "schedules.json").read_text(encoding="utf-8")), list)
+
+    # ---- 标签页列表 / 日志 tail ----
+    def test_targets_tolerates_non_object_entries(self):
+        main.INSTANCES["s-dirty"] = {
+            "sid": "s-dirty", "status": "running",
+            "debug_port": 9222, "container_id": "cid-y",
+        }
+        fake = ["junk", None, 7, {"id": "b" * 32, "type": "page", "title": "t", "url": "u"}]
+        with patch.object(main, "cdp_http", return_value=fake):
+            r = self.client.get("/api/instance/s-dirty/targets")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual([t["id"] for t in r.json()["targets"]], ["b" * 32])
+
+    def test_instance_logs_tail_is_clamped(self):
+        main.INSTANCES["s-dirty"] = {
+            "sid": "s-dirty", "status": "running",
+            "debug_port": 9222, "container_id": "cid-y",
+        }
+        fake_client = MagicMock()
+        container = MagicMock()
+        container.logs.return_value = b"line\n"
+        fake_client.containers.get.return_value = container
+        with patch.object(main, "client", fake_client), \
+                patch.object(main, "container_diagnostics", return_value={}):
+            r = self.client.get("/api/instance/s-dirty/logs?tail=99999999")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(container.logs.call_args.kwargs.get("tail"), 120)
+
+    # ---- CDP 帧泵对非对象帧的容错 ----
+    def test_cdp_pumps_drop_non_object_frames(self):
+        """帧泵里的 msg.get() 若收到 JSON 数组会 AttributeError 打死线程，
+        画面/命令永久静默。两条泵（抓屏 + 检查器）都必须先判 isinstance(dict)。"""
+        src = (Path(ROOT) / "app" / "main.py").read_text(encoding="utf-8", errors="replace")
+        self.assertGreaterEqual(
+            src.count("if not isinstance(msg, dict):"), 2,
+            "CDP 帧泵缺少非对象帧守卫")
+
+
+class _FakeWs:
+    """最小 WebSocket 替身：query_params/headers/receive 可控，记录 accept/close/send。"""
+
+    def __init__(self, params):
+        from starlette.datastructures import Headers, QueryParams
+        self.query_params = QueryParams(params)
+        self.headers = Headers({})
+        self.accepted = False
+        self.closed = None
+        self.sent = []
+
+    async def accept(self, subprotocol=None):
+        self.accepted = True
+
+    async def close(self, code=None, reason=None):
+        self.closed = code
+
+    async def send_json(self, payload):
+        self.sent.append(payload)
+
+    async def send_text(self, text):
+        self.sent.append(text)
+
+    async def send_bytes(self, data):
+        self.sent.append(data)
+
+    async def receive(self):
+        return {"type": "websocket.disconnect"}
+
+
+class ShareScopeAndProfileNameTests(unittest.TestCase):
+    """分享令牌的权限边界 / 持久目录名归一化（第 12 轮审计）。
+
+    覆盖的真实缺陷：
+      - 只读分享令牌能连 /remote/<host>/9222/devtools/browser：分享页只展示
+        抓屏，但令牌本身被当成「任意远端 WS 通行证」，等于只读链接拿到 browser
+        级 CDP（Runtime.evaluate 可任意执行脚本）。
+      - profile_volume_name() 会 strip 首尾 ".-"，于是 "prof1"、"prof1."、
+        "prof1-" 派生出同一个 volume；占用检查按原始名字比较 → 两个实例同时
+        挂同一个 user-data-dir（SingletonLock 冲突 + 写坏 Cookie/SQLite）。
+      - _save_json 写失败（磁盘满 / 不可序列化）残留 .tmp，磁盘越满积得越多。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if not HAS_TESTCLIENT:
+            raise unittest.SkipTest("需要 fastapi + httpx")
+        cls.client = TestClient(main.app)
+
+    def setUp(self):
+        self._api_key = main.API_KEY
+        self._share = dict(main.SHARE_STATE)
+        self._sids = list(main.SHARE_STATE.get("sids") or [])
+        main.API_KEY = "round12-secret"
+        main.SHARE_STATE["token"] = "t" * 48
+        main.SHARE_STATE["expires"] = int(time.time()) + 3600
+        main.SHARE_STATE["sids"] = ["s-allowed"]
+        main.SHARE_STATE["ttl"] = 3600
+
+    def tearDown(self):
+        main.API_KEY = self._api_key
+        main.SHARE_STATE.clear()
+        main.SHARE_STATE.update(self._share)
+        main.SHARE_STATE["sids"] = self._sids
+
+    def _call_remote_ws(self, params, rest, host="somehost"):
+        import asyncio
+        ws = _FakeWs(params)
+        asyncio.run(main.remote_ws_proxy.__wrapped__(ws, host, rest))
+        return ws
+
+    # ---- 分享令牌只能走抓屏，且 sid 必须在清单里 ----
+    def test_share_token_cannot_reach_remote_devtools_ws(self):
+        for rest in ("9222/devtools/browser", "9222/websockify",
+                     "9222/devtools/page/" + "a" * 32):
+            with self.subTest(rest=rest):
+                ws = self._call_remote_ws({"share": "t" * 48}, rest)
+                self.assertEqual(ws.closed, 4401, "分享令牌不应能打开 " + rest)
+                self.assertFalse(ws.accepted)
+
+    def test_share_token_cannot_cast_unshared_sid(self):
+        ws = self._call_remote_ws({"share": "t" * 48}, "ws/cast/other-sid/" + "b" * 32)
+        self.assertEqual(ws.closed, 4401)
+        self.assertFalse(ws.accepted)
+
+    def test_share_token_still_allows_shared_cast(self):
+        """清单内 sid 的抓屏必须照旧放行（未知主机分支说明鉴权已通过）。"""
+        ws = self._call_remote_ws({"share": "t" * 48}, "ws/cast/s-allowed/" + "b" * 32)
+        self.assertIsNone(ws.closed)
+        self.assertTrue(ws.accepted)
+        self.assertIn("未知主机", json.dumps(ws.sent, ensure_ascii=False))
+
+    def test_owner_key_still_full_access(self):
+        ws = self._call_remote_ws({"key": "round12-secret"}, "9222/devtools/browser")
+        self.assertIsNone(ws.closed)
+        self.assertTrue(ws.accepted)
+
+    # ---- 目录名：名字与 volume 名必须一一对应 ----
+    def test_profile_name_rejects_trailing_dot_or_hyphen(self):
+        for name in ("prof1.", "prof1-", ".prof1", "-prof1", "..", ".", "-"):
+            with self.subTest(name=name):
+                self.assertFalse(main.valid_profile_name(name))
+        for name in ("prof1", "p.1", "p-1", "_p", "A1"):
+            with self.subTest(name=name):
+                self.assertTrue(main.valid_profile_name(name))
+
+    def test_accepted_profile_names_never_collide(self):
+        """凡是校验通过的名字，volume 名必须原样带上它——否则就会撞卷。"""
+        candidates = ["prof1", "prof1.", "prof1-", "prof_1", "PROF1", "a.b"]
+        seen = {}
+        for name in candidates:
+            if not main.valid_profile_name(name):
+                continue
+            vol = main.profile_volume_name(name)
+            self.assertTrue(vol.endswith("-" + name), "%s -> %s" % (name, vol))
+            self.assertNotIn(vol, seen, "两个名字派生出同一个 volume: %s" % vol)
+            seen[vol] = name
+
+    def test_profile_routes_reject_bad_name(self):
+        hdr = {"x-api-key": "round12-secret"}
+        r = self.client.delete("/profile/prof1.", headers=hdr)
+        self.assertEqual(r.status_code, 400, r.text)
+        r = self.client.get("/profile/prof1-/export", headers=hdr)
+        self.assertEqual(r.status_code, 400, r.text)
+
+    def test_frontend_profile_check_matches_backend(self):
+        js = (Path(ROOT) / "app" / "static" / "js" / "03-instances.js").read_text(
+            encoding="utf-8", errors="replace")
+        self.assertIn("function profileNameOk", js)
+        self.assertIn("!/^[.-]/", js)
+        self.assertIn("!/[.-]$/", js)
+        # 旧的四不像校验（只判白名单）不得再出现在提交路径上
+        self.assertNotIn('if (!/^[A-Za-z0-9_.-]{1,48}$/.test(profileName))', js)
+
+    # ---- 保存失败不留 .tmp ----
+    def test_save_json_leaves_no_tmp_on_failure(self):
+        tmpdir = Path(tempfile.mkdtemp(prefix="cdpmgr-savefail-"))
+        target = tmpdir / "x.json"
+        self.assertFalse(main._save_json(target, {"a": object()}))
+        self.assertEqual(sorted(p.name for p in tmpdir.iterdir()), [])
+        self.assertTrue(main._save_json(target, {"a": 1}))
+        self.assertTrue(target.exists())
+
+    # ---- CDP 单命令对非对象帧的容错 ----
+    def test_cdp_command_skips_non_object_frames(self):
+        """上游推来 JSON 数组/标量时，msg.get() 会 AttributeError 让命令 502；
+        正确行为是丢掉畸形帧，继续等真正的响应。"""
+        frames = ['["junk"]', '5', '{"id":1,"result":{"ok":true}}']
+        fake = MagicMock()
+        fake.recv.side_effect = lambda: frames.pop(0)
+        main.INSTANCES["s-frame"] = {
+            "sid": "s-frame", "status": "running",
+            "debug_port": 9222, "container_id": "cid-frame",
+        }
+        try:
+            with patch.object(main, "container_ip_by_id", return_value="127.0.0.1"), \
+                    patch("websocket.create_connection", return_value=fake):
+                out = main.cdp_command("s-frame", "a" * 32, "Page.reload", {})
+            self.assertEqual(out, {"ok": True})
+        finally:
+            main.INSTANCES.pop("s-frame", None)
+
+    def test_long_running_cdp_clients_guard_object_frames(self):
+        """注入守护 / 身份伪装守护都是长跑线程：非对象帧打断接收循环会触发
+        无谓重连（伪装重连还会撤销已下发的身份覆盖）。"""
+        for rel, name in (
+            ("app/scripts_core.py", "注入守护"),
+            ("app/stealth.py", "身份伪装守护"),
+        ):
+            with self.subTest(module=rel):
+                src = (Path(ROOT) / rel).read_text(encoding="utf-8", errors="replace")
+                self.assertIn("isinstance(msg, dict)", src, name + " 缺少非对象帧守卫")
+
+    # ---- 资源指标不得为负 ----
+    def test_metrics_never_negative_after_container_restart(self):
+        """容器重启后 precpu_stats 属于上一个容器实例，两个计数器各自从 0 开始，
+        差值成负数——面板会显示 -400.0% 的 CPU 占用。"""
+        stats = {
+            "cpu_stats": {"cpu_usage": {"total_usage": 100, "percpu_usage": [1, 2]},
+                          "system_cpu_usage": 500},
+            "precpu_stats": {"cpu_usage": {"total_usage": 900},
+                             "system_cpu_usage": 100},
+            "memory_stats": {"usage": 10, "limit": 100},
+        }
+        container = MagicMock()
+        container.stats.return_value = stats
+        fake_client = MagicMock()
+        fake_client.containers.get.return_value = container
+        with patch.object(main, "client", fake_client):
+            out = main._collect_local_metrics([{"sid": "s1", "container_id": "cid"}])
+        self.assertEqual(out["metrics"][0]["cpu_pct"], 0)
+        self.assertGreaterEqual(out["metrics"][0]["mem_pct"], 0)
+
+
+class InstanceRuntimeCleanupTests(unittest.TestCase):
+    """实例消失后的运行时状态收尾（第 13 轮审计）。
+
+    覆盖的真实缺陷：
+      - 容器被外部删除（docker rm / compose down）时 sync_instances 只把实例
+        从 INSTANCES 里 pop 掉，伪装守护线程/注入记录/标签顺序/DT 缓存全留在
+        原地。守护线程会对着已经不存在的容器按 15s 退避无限重连，日志每 15
+        秒刷一条，且面板里已没有该实例、用户点不到「停止」——彻底僵尸化。
+      - stop_instance 在删容器之前就把守护停掉、把注入记录清掉；删除失败时
+        容器还在跑，实例却永久失去身份伪装（无头模式直接暴露 HeadlessChrome），
+        注入记录也从面板上消失。
+      - dt_purge_port 拿到字符串端口（instances.json 被改脏）时永远匹配不上
+        int 键，等于没清。
+      - restore_instances 裸写 INSTANCES：它跑在池线程里，与并发创建/停止
+        同时发生会让对方的 items() 迭代抛 "dictionary changed size"。
+    """
+
+    def setUp(self):
+        self._inst = dict(main.INSTANCES)
+        self._guards = dict(main.STEALTH_GUARDS)
+        self._inj = dict(main.INJECTIONS)
+        self._tab = dict(main.TAB_ORDER)
+        self._client = main.client
+
+    def tearDown(self):
+        main.client = self._client
+        main.INSTANCES.clear()
+        main.INSTANCES.update(self._inst)
+        main.STEALTH_GUARDS.clear()
+        main.STEALTH_GUARDS.update(self._guards)
+        main.INJECTIONS.clear()
+        main.INJECTIONS.update(self._inj)
+        main.TAB_ORDER.clear()
+        main.TAB_ORDER.update(self._tab)
+
+    def test_externally_removed_container_forgets_runtime_state(self):
+        guard = MagicMock()
+        main.INSTANCES.clear()
+        main.INSTANCES["gone-x"] = {"sid": "gone-x", "container_id": "cid-x",
+                                    "status": "running", "debug_port": 9222}
+        main.STEALTH_GUARDS["gone-x"] = guard
+        main.INJECTIONS["gone-x"] = [{"id": "i1"}]
+        main.TAB_ORDER["gone-x"] = ["a" * 32]
+
+        fake = MagicMock()
+        fake.containers.get.side_effect = main.docker.errors.NotFound("gone")
+        with patch.object(main, "client", fake), \
+                patch.object(main, "save_tab_order", return_value=True):
+            main.sync_instances()
+
+        self.assertNotIn("gone-x", main.INSTANCES)
+        guard.stop.assert_called_once()          # 守护线程必须被停，否则永不退出
+        self.assertNotIn("gone-x", main.STEALTH_GUARDS)
+        self.assertNotIn("gone-x", main.INJECTIONS)
+        self.assertNotIn("gone-x", main.TAB_ORDER)   # 标签顺序不再无限累积
+
+    def test_stop_failure_keeps_guard_and_injections(self):
+        """删除失败 = 容器还在跑：伪装必须救回来，注入记录不能丢。"""
+        main.INSTANCES.clear()
+        main.INSTANCES["s-fail"] = {"sid": "s-fail", "container_id": "cid-f",
+                                    "status": "running", "debug_port": 9222,
+                                    "browser_stealth": True}
+        main.STEALTH_GUARDS["s-fail"] = MagicMock()
+        main.INJECTIONS["s-fail"] = [{"id": "i1"}]
+
+        class _C:
+            def __init__(self):
+                pass
+
+            def get(self, cid):
+                return self
+
+            def remove(self, force=False):
+                raise main.docker.errors.APIError("daemon busy")
+
+        fake = MagicMock()
+        fake.containers = _C()
+        started = []
+        with patch.object(main, "client", fake), \
+                patch.object(main, "container_ip_by_id", return_value="127.0.0.1"), \
+                patch.object(main, "start_stealth_guard",
+                             side_effect=lambda sid, ip: started.append(sid)):
+            ok = main.stop_instance("s-fail")
+
+        self.assertFalse(ok)
+        self.assertEqual(main.INSTANCES["s-fail"]["status"], "stop_failed")
+        self.assertEqual(started, ["s-fail"], "删除失败后必须重启身份伪装守护")
+        self.assertEqual(main.INJECTIONS["s-fail"], [{"id": "i1"}],
+                         "删除失败不得清掉仍在运行实例的注入记录")
+
+    def test_dt_purge_port_coerces_string_port(self):
+        from collections import deque
+        cache = main._dt_core._dt_event_cache
+        cache[(9222, "tid" * 8)] = deque()
+        try:
+            main._dt_core.dt_purge_port("9222")   # instances.json 里的脏值形态
+            self.assertNotIn((9222, "tid" * 8), cache)
+            self.assertEqual(main._dt_core.dt_purge_port("not-a-port"), 0)
+        finally:
+            cache.pop((9222, "tid" * 8), None)
+
+    # ---- 源码级约定 ----
+    def test_restore_instances_insert_under_lock(self):
+        src = Path(main.__file__).read_text(encoding="utf-8")
+        fn = src.split("def restore_instances():")[1].split("\n\ndef ")[0]
+        self.assertIn("with LOCK:", fn,
+                      "恢复实例的 INSTANCES 写入必须持锁，否则并发迭代会抛 "
+                      "dictionary changed size during iteration")
+
+    def test_devtools_ws_keeps_replay_task_reference(self):
+        src = Path(main.__file__).read_text(encoding="utf-8")
+        self.assertIn("replay_tasks.add(", src,
+                      "回放任务必须保存强引用，否则可能跑完前被 GC 回收")
+        self.assertIn("for _rt in list(replay_tasks):", src,
+                      "连接断开时应取消仍在等待的回放任务")
+
+
+class BodyLimitAndConfigParsingTests(unittest.TestCase):
+    """入站请求体上限、畸形 CDP 参数与配置解析（第 14 轮审计）。
+
+    覆盖的真实缺陷：
+      - uvicorn 不限制请求体。一个 Content-Length 上 GB 的 POST 会把整份 body
+        读进内存，manager 被 OOM 杀掉后所有实例一起失管。
+      - 上限走 chunked（无 Content-Length）分片时，只看头的实现形同虚设。
+      - 上限类环境变量裸 int()：写好 "64MB"/留空（compose 变量未定义展开为空串）
+        会让 import 期抛 ValueError，整个面板起不来，且报错里没有变量名。
+      - navigation_url_from_cdp 跑在抓屏帧泵里且调用点无 try：上游注入
+        params=[] 时 .get 抛 AttributeError 直接打死帧泵线程，画面永久冻结。
+      - vnc_refresh 存量文件被改成数组时 .get 抛错，面板接口 500。
+    """
+
+    def test_env_bytes_parses_and_falls_back(self):
+        """合法的带单位写法要认；非法/空/非正数一律退回默认，绝不抛异常。"""
+        cases = {
+            "67108864": 67108864,
+            "64MB": 64 * 1024 * 1024,
+            "64mb": 64 * 1024 * 1024,
+            "1.5MiB": 1572864,
+            "2GB": 2 * 1024 ** 3,
+            "": 1234,
+            "64 MegaBytes": 1234,
+            "abc": 1234,
+            "0": 1234,
+            "-8": 1234,
+            "1e400": 1234,
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                with patch.dict(os.environ, {"CDPMGR_TEST_BYTES": raw}):
+                    self.assertEqual(
+                        main._env_bytes("CDPMGR_TEST_BYTES", 1234), expected)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CDPMGR_TEST_BYTES", None)
+            self.assertEqual(main._env_bytes("CDPMGR_TEST_BYTES", 99), 99)
+
+    def test_limits_are_derived_from_safe_parser(self):
+        src = read_main_source()
+        for name in ("REMOTE_MAX_BODY_BYTES", "MAX_REQUEST_BODY_BYTES",
+                     "PROFILE_MAX_BYTES"):
+            with self.subTest(name=name):
+                self.assertRegex(
+                    src, r"%s = _env_bytes\(" % name,
+                    "上限配置必须走 _env_bytes，裸 int() 会让非法环境变量在 "
+                    "import 期炸掉整个进程")
+
+    def _limited_app(self):
+        from fastapi import FastAPI, Request
+        app = FastAPI()
+        app.add_middleware(main.RequestBodyLimitMiddleware)
+
+        @app.post("/echo")
+        async def echo(request: Request):  # noqa: ANN202
+            body = await request.body()
+            return {"n": len(body)}
+
+        return app
+
+    def test_declared_oversize_body_is_413_before_read(self):
+        if not HAS_TESTCLIENT:
+            raise unittest.SkipTest("需要 fastapi + httpx")
+        app = self._limited_app()
+        with patch.object(main, "MAX_REQUEST_BODY_BYTES", 1024):
+            r = TestClient(app).post("/echo", content=b"x" * 4096)
+        self.assertEqual(r.status_code, 413, r.text)
+        self.assertIn("上限", r.text)
+
+    def test_chunked_oversize_body_is_truncated_not_buffered(self):
+        """没有 Content-Length 时按实际累计字节截断——端点绝不能收到全量。"""
+        if not HAS_TESTCLIENT:
+            raise unittest.SkipTest("需要 fastapi + httpx")
+
+        def chunks():
+            for _ in range(64):
+                yield b"y" * 256
+
+        app = self._limited_app()
+        with patch.object(main, "MAX_REQUEST_BODY_BYTES", 1024):
+            r = TestClient(app).post("/echo", content=chunks())
+        self.assertIn(r.status_code, (200, 400, 413), r.text)
+        if r.status_code == 200:
+            self.assertLessEqual(r.json()["n"], 1024,
+                                 "超限分片必须被丢弃，不能把整份 chunked body 读进内存")
+
+    def test_body_under_limit_passes_through(self):
+        if not HAS_TESTCLIENT:
+            raise unittest.SkipTest("需要 fastapi + httpx")
+        app = self._limited_app()
+        with patch.object(main, "MAX_REQUEST_BODY_BYTES", 1024):
+            r = TestClient(app).post("/echo", content=b"z" * 512)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["n"], 512)
+
+    # ---- 抓屏帧泵里的畸形 CDP 事件 ----
+    def test_navigation_url_ignores_malformed_params(self):
+        mf = {}
+        for params in ([], "junk", 5, None, {"frame": "not-a-dict"}):
+            with self.subTest(params=params):
+                msg = {"method": "Page.frameNavigated", "params": params}
+                self.assertEqual(main.navigation_url_from_cdp(msg, mf), "")
+                msg = {"method": "Page.navigatedWithinDocument", "params": params}
+                self.assertEqual(main.navigation_url_from_cdp(msg, mf), "")
+
+    def test_navigation_url_drops_non_string_url(self):
+        mf = {}
+        msg = {"method": "Page.frameNavigated",
+               "params": {"frame": {"id": "F1", "url": 12345}}}
+        self.assertEqual(main.navigation_url_from_cdp(msg, mf), "")
+        self.assertEqual(mf.get("id"), "F1", "主 frame id 仍应被记住")
+        msg = {"method": "Page.navigatedWithinDocument",
+               "params": {"frameId": "F1", "url": {"a": 1}}}
+        self.assertEqual(main.navigation_url_from_cdp(msg, mf), "")
+
+    def test_navigation_url_normal_path_still_works(self):
+        mf = {}
+        msg = {"method": "Page.frameNavigated",
+               "params": {"frame": {"id": "F1", "url": "https://a.example/x"}}}
+        self.assertEqual(main.navigation_url_from_cdp(msg, mf),
+                         "https://a.example/x")
+        msg = {"method": "Page.navigatedWithinDocument",
+               "params": {"frameId": "F1", "url": "/next"}}
+        self.assertEqual(main.navigation_url_from_cdp(msg, mf), "/next")
+
+    def test_cdp_request_id_handles_non_dict_params(self):
+        for params in ([], "junk", 0, None):
+            with self.subTest(params=params):
+                self.assertEqual(
+                    main._cdp_request_id({"method": "x", "params": params}), "")
+        self.assertEqual(main._cdp_request_id({"params": {"requestId": "R1"}}), "R1")
+        self.assertEqual(main._cdp_request_id({}), "")
+
+    # ---- 目录迁移接口的错误语义 ----
+    def test_import_profile_rejects_bad_names_before_transfer(self):
+        """非法源/目标目录名必须当场 400，不能先拉完整份 tar 再拒。"""
+        if not HAS_TESTCLIENT:
+            raise unittest.SkipTest("需要 fastapi + httpx")
+        calls = []
+        with patch.object(main, "get_remote", return_value={"id": "h1"}), \
+                patch.object(main, "remote_request",
+                             side_effect=lambda *a, **k: calls.append(a) or (200, b"", "")):
+            r = TestClient(main.app).post("/profile/import", json={
+                "host": "h1", "source_name": "ok-name", "name": "bad."})
+            self.assertEqual(r.status_code, 400, r.text)
+            r = TestClient(main.app).post("/profile/import", json={
+                "host": "h1", "source_name": "bad-", "name": "ok-name"})
+            self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(calls, [], "名字非法时不得发起远端传输")
+
+    def test_import_profile_passes_remote_413_through(self):
+        """远端 413（目录超上限）必须透传 413，不能被说成 502「连不上」。"""
+        if not HAS_TESTCLIENT:
+            raise unittest.SkipTest("需要 fastapi + httpx")
+        import io
+        import urllib.error
+        err = urllib.error.HTTPError(
+            "http://127.0.0.1/profile/x/export", 413, "too large", {},
+            io.BytesIO(json.dumps({"detail": "目录过大"}).encode()))
+        with patch.object(main, "get_remote", return_value={"id": "h1"}), \
+                patch.object(main, "remote_request", side_effect=err):
+            r = TestClient(main.app).post("/profile/import", json={
+                "host": "h1", "source_name": "src", "name": "dst"})
+        self.assertEqual(r.status_code, 413, r.text)
+        self.assertIn("目录过大", r.text)
+
+    def test_import_profile_keeps_409_and_502(self):
+        if not HAS_TESTCLIENT:
+            raise unittest.SkipTest("需要 fastapi + httpx")
+        import io
+        import urllib.error
+
+        def _err(code):
+            return urllib.error.HTTPError(
+                "http://127.0.0.1/profile/x/export", code, "e", {}, io.BytesIO(b"{}"))
+
+        for code, expected in ((409, 409), (500, 502), (404, 502)):
+            with self.subTest(code=code):
+                with patch.object(main, "get_remote", return_value={"id": "h1"}), \
+                        patch.object(main, "remote_request", side_effect=_err(code)):
+                    r = TestClient(main.app).post("/profile/import", json={
+                        "host": "h1", "source_name": "src", "name": "dst"})
+                self.assertEqual(r.status_code, expected, r.text)
+
+    def test_map_unexpected_keeps_semantic_http_error(self):
+        """兜底层不得把已分类的 HTTPException 改写成 500。"""
+        original = main.HTTPException(status_code=503, detail="Docker 暂不可用")
+        mapped = main._map_unexpected(original, 500)
+        self.assertIs(mapped, original)
+        self.assertEqual(mapped.status_code, 503)
+        other = main._map_unexpected(RuntimeError("boom"), 502)
+        self.assertEqual(other.status_code, 502)
+        self.assertIn("boom", other.detail)
+
+    def test_docker_unavailable_is_503_not_500(self):
+        """Docker 守护进程不可用时，profile 接口必须回 503（可重试），不是 500。"""
+        if not HAS_TESTCLIENT:
+            raise unittest.SkipTest("需要 fastapi + httpx")
+        with patch.object(main, "client", main._LazyDockerClient()), \
+                patch.object(main.docker, "from_env",
+                             side_effect=RuntimeError("daemon down")):
+            with TestClient(main.app, raise_server_exceptions=False) as c:
+                r = c.get("/profile/prof1/export")
+                self.assertEqual(r.status_code, 503, r.text)
+                r = c.delete("/profile/prof1")
+                self.assertEqual(r.status_code, 503, r.text)
+
+    def test_global_vnc_refresh_survives_corrupt_store(self):
+        tmpdir = Path(tempfile.mkdtemp(prefix="cdpmgr-vnc-"))
+        target = tmpdir / "vnc_refresh.json"
+        target.write_text("[1, 2, 3]", encoding="utf-8")
+        with patch.object(main, "VNC_REFRESH_FILE", target):
+            self.assertEqual(main.get_global_vnc_refresh(), "standard")
+        target.write_text('{"refresh": "ultra"}', encoding="utf-8")
+        with patch.object(main, "VNC_REFRESH_FILE", target):
+            self.assertEqual(main.get_global_vnc_refresh(), "ultra")
+        # 合法 JSON 但档位名不认识（手工改错）时同样退回标准档，而不是原样返回
+        target.write_text('{"refresh": "smooth"}', encoding="utf-8")
+        with patch.object(main, "VNC_REFRESH_FILE", target):
+            self.assertEqual(main.get_global_vnc_refresh(), "standard")
+
 
 if __name__ == "__main__":
     print("集成测试:", "启用" if HAS_TESTCLIENT else "跳过（本地缺少 fastapi/httpx）")

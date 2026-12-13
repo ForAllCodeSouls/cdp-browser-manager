@@ -102,12 +102,28 @@ def load_monitor_sids():
     except Exception:
         rev = 0
     MONITOR_SIDS_STATE["rev"] = max(0, rev)
-    MONITOR_SIDS_STATE["sids"] = [str(x) for x in (raw.get("sids") or []) if x]
+    # load_monitor_sids() 在模块 import 期无条件调用；存量文件里 sids 若被
+    # 篡改成非数组（如 int），直接迭代会抛 TypeError 导致服务无法启动。
+    sids = raw.get("sids")
+    if not isinstance(sids, list):
+        sids = []
+    MONITOR_SIDS_STATE["sids"] = [str(x) for x in sids if x]
     # 老数据没有 ops：把当前清单当作同一批写入，ops 全记为当前 rev，向后兼容。
     ops = raw.get("ops")
     if isinstance(ops, dict):
-        MONITOR_SIDS_STATE["ops"] = {str(k): int(v) for k, v in ops.items()
-                                     if isinstance(k, str) and isinstance(v, (int, float))}
+        # 逐条转换：JSON 标准只允许数字，但 json.loads 默认接受 NaN/Infinity，
+        # 而 int(float("nan")) 会抛 ValueError、int(float("inf")) 会抛 OverflowError。
+        # 本函数在 import 期无条件执行，一条畸形 ops 值就能让服务起不来，
+        # 因此非有限值一律丢弃（等价于「该 sid 没有操作时钟」）。
+        clean_ops = {}
+        for k, v in ops.items():
+            if not isinstance(k, str) or not isinstance(v, (int, float)):
+                continue
+            try:
+                clean_ops[k] = int(v)
+            except (ValueError, OverflowError):
+                continue
+        MONITOR_SIDS_STATE["ops"] = clean_ops
     else:
         MONITOR_SIDS_STATE["ops"] = {s: int(rev) for s in MONITOR_SIDS_STATE["sids"]}
 
