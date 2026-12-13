@@ -501,6 +501,21 @@ class InvalidJsonShapeTests(_PatchedMainTest):
         for bad in ([], "x", 123):
             self._assert_400_not_500("post", "/api/instance/fakesid/cmd", bad)
 
+    def test_new_instance_rejects_non_dict_body(self):
+        # new_instance 的 proxy 读取在 try 之外，[] body 曾触发 AttributeError 500。
+        # mock 掉创建函数抛标记异常：能进入创建逻辑即证明 body 校验已通过。
+        def marker(*a, **k):
+            raise ValueError("BODY_CHECK_PASSED")
+
+        self.patch(APPMain, "start_browser_instance", marker)
+        self.patch(APPMain, "run_in_threadpool", lambda f, *a, **k: f(*a, **k))
+        for bad in ([], "x", 123):
+            r = self.client.post("/instance/new", json=bad)
+            self.assertNotEqual(r.status_code, 500,
+                                f"/instance/new 不得因请求体类型 500: {r.text}")
+            self.assertIn("BODY_CHECK_PASSED", r.text,
+                          "非法 body 应回退默认值并进入创建逻辑")
+
     def test_bad_json_still_400(self):
         # 非法 JSON 本体（非对象也非合法值）同样 400，不 500
         r = self.client.post("/profile/import", content=b"not json",

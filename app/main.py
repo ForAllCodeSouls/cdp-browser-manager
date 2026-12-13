@@ -3505,7 +3505,9 @@ async def new_instance(request: Request):
         pass
     vnc_refresh = normalize_vnc_refresh(vnc_refresh)
     browser_launcher = str(browser_launcher or "").strip().lower() or DEFAULT_BROWSER_LAUNCHER
-    proxy = str(payload.get("proxy") or "").strip()
+    # payload 可能是合法 JSON 但非对象（如 []）：try 内的读取有 isinstance 保护，
+    # 但这里在 try 之外，必须同样保护，否则 [].get() → AttributeError 500。
+    proxy = str(payload.get("proxy") or "").strip() if isinstance(payload, dict) else ""
 
     # 远端主机：由本机代理转发创建，密钥只在本机使用。
     if host_id != "local":
@@ -3574,7 +3576,6 @@ async def new_instance(request: Request):
         raise HTTPException(status_code=409, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-        raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         log.warning("创建实例失败: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
