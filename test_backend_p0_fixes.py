@@ -491,6 +491,16 @@ class InvalidJsonShapeTests(_PatchedMainTest):
     def test_share_update_rejects_array(self):
         self._assert_400_not_500("post", "/api/share", [])
 
+    def test_new_target_rejects_array_and_scalar(self):
+        # api_new_target 曾漏检：非对象 body 触发 AttributeError 500
+        for bad in ([], "x", 123):
+            self._assert_400_not_500("post", "/api/instance/fakesid/targets", bad)
+
+    def test_cdp_cmd_rejects_array_and_scalar(self):
+        # api_cdp_cmd 曾漏检：非对象 body 触发 AttributeError 500
+        for bad in ([], "x", 123):
+            self._assert_400_not_500("post", "/api/instance/fakesid/cmd", bad)
+
     def test_bad_json_still_400(self):
         # 非法 JSON 本体（非对象也非合法值）同样 400，不 500
         r = self.client.post("/profile/import", content=b"not json",

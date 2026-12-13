@@ -3669,6 +3669,8 @@ async def api_new_target(sid: str, request: Request):
         payload = await request.json()
     except Exception:
         payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
     url = normalize_target_url(payload.get("url", "about:blank"))
     # Chrome 要求 /json/new 使用 PUT，且 URL 必须放在查询串里
     # 返回值是新标签的描述（含 id），前端据此自动切到新标签
@@ -3837,6 +3839,8 @@ async def api_cdp_cmd(sid: str, request: Request):
         payload = await request.json()
     except Exception:
         payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
     tid = str(payload.get("target_id", "") or "")
     method = str(payload.get("method", "") or "")
     params = payload.get("params") or {}
