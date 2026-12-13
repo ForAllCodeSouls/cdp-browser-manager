@@ -637,6 +637,29 @@ class SmallItemsTests(_PatchedMainTest):
         # 写入后目录里不应残留 .tmp（原子替换已生效）
         self.assertEqual([p.name for p in d.iterdir()], ["remote_hosts.json"])
 
+    def test_corrupt_file_backed_up_before_overwrite(self):
+        """R4-05：损坏 JSON 文件被新数据覆盖前必须备份为 .bad，保留原始数据。"""
+        d = Path(tempfile.mkdtemp(prefix="cdp-batch4-badjson-"))
+        f = d / "js_snippets.json"
+        original = '[{"name":"用户积累的重要片段",'  # 截断的坏 JSON
+        f.write_text(original, encoding="utf-8")
+        # 先读取以在 _LOAD_ERRORS 中登记损坏
+        self.assertEqual(APPMain._load_json(f, []), [])
+        self.assertIn("解析失败", APPMain.load_json_error(f))
+        try:
+            self.assertTrue(APPMain._save_json(f, []))
+            backups = list(d.glob("js_snippets.json.*.bad"))
+            self.assertEqual(len(backups), 1, "应生成且仅生成一个 .bad 备份")
+            self.assertEqual(backups[0].read_text(encoding="utf-8"), original,
+                             "备份须逐字节保留原始损坏数据")
+            # 新文件已是正常空数据
+            self.assertEqual(json.loads(f.read_text(encoding="utf-8")), [])
+            # 正常保存不再追加备份
+            APPMain._save_json(f, [{"name": "new"}])
+            self.assertEqual(len(list(d.glob("js_snippets.json.*.bad"))), 1)
+        finally:
+            APPMain._LOAD_ERRORS.pop(str(f), None)
+
     def test_m43_single_flight_second_call_returns_without_remote_hits(self):
         """check_images_status：并发第二个调用直接拿缓存/检查中，不再发起远端采样（M-43）。"""
         release = threading.Event()

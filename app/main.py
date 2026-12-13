@@ -555,6 +555,19 @@ def _load_json(path: Path, default):
 def _save_json(path: Path, data) -> bool:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        # R4-05：若该文件此前读取时报「内容损坏」，覆盖前先把坏文件备份为
+        # <name>.<timestamp>.bad，保留用户原始数据供抢救；否则下一次保存会
+        # 用新数据静默覆盖坏文件，用户积累的数据永久丢失且无从恢复。
+        # 只在确认损坏时备份，正常保存不产生额外文件；备份失败不阻断保存。
+        if "解析失败" in _LOAD_ERRORS.get(str(path), ""):
+            try:
+                import datetime as _dt
+                stamp = _dt.datetime.now().strftime("%Y%m%d%H%M%S")
+                bad_backup = path.with_name(path.name + f".{stamp}.bad")
+                if not bad_backup.exists():
+                    os.replace(str(path), str(bad_backup))
+            except Exception as _be:
+                log.warning("备份损坏文件 %s 失败: %s", path, _be)
         # tmp 名带 pid+随机串（M-41）：多个 manager 进程共享 DATA_DIR 时不会互覆
         tmp = path.with_name(path.name + f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
