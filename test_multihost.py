@@ -2467,6 +2467,51 @@ class DirtyStoreAndBadInputTests(unittest.TestCase):
                 self.assertIsInstance(saved, list)
                 self.assertEqual(len(saved), 1)
 
+    def test_list_endpoints_drop_non_object_entries(self):
+        """混合数组里的 null / 标量不能原样返回给面板。
+
+        后端 tick 与写路径早已用 isinstance 守住，但 GET 把脏元素原样吐出，
+        前端 `list.map(x => esc(x.name))` 遇到 null 直接抛 TypeError：整块
+        「脚本片段 / 模板 / 录制 / 审计 / 任务」列表白屏，而用户恰好没法在
+        界面上删掉那条脏数据。读取侧必须统一过滤。
+        """
+        dirty = '[null, {"id":"s1","name":"n","code":"c"}, 5, "x"]'
+        for kind, url, key in (
+            ("snippets", "/api/snippets", "snippets"),
+            ("templates", "/api/templates", "templates"),
+            ("recordings", "/api/recordings", "recordings"),
+            ("audit", "/api/audit", "rows"),
+            ("schedules", "/api/schedules", "schedules"),
+        ):
+            with self.subTest(kind=kind):
+                (self.tmp / ("%s.json" % kind)).write_text(dirty, encoding="utf-8")
+                r = self.client.get(url)
+                self.assertEqual(r.status_code, 200, r.text)
+                rows = r.json()[key]
+                self.assertEqual(len(rows), 1, r.text)
+                self.assertTrue(all(isinstance(x, dict) for x in rows), r.text)
+
+    def test_dirty_entries_survive_write_but_stay_hidden(self):
+        """响应侧过滤，磁盘侧保留：编辑/删除不能顺手清掉用户的其它条目。"""
+        (self.tmp / "snippets.json").write_text(
+            '[null, {"id":"s1","name":"n","code":"c"}, 5]', encoding="utf-8")
+        r = self.client.post("/api/snippets", json={"id": "s2", "name": "n2", "code": "c2"})
+        self.assertEqual(r.status_code, 200, r.text)
+        saved = json.loads((self.tmp / "snippets.json").read_text(encoding="utf-8"))
+        self.assertIn(None, saved)
+        self.assertIn(5, saved)
+        shown = self.client.get("/api/snippets").json()["snippets"]
+        self.assertEqual({x["id"] for x in shown}, {"s1", "s2"})
+
+    def test_audit_recovers_after_store_shaped_as_object(self):
+        """审计文件被改成对象后，写操作必须能继续留痕（原来静默全丢）。"""
+        (self.tmp / "audit.json").write_text('{"rows": []}', encoding="utf-8")
+        r = self.client.post("/api/tags/s-audit", json={"tags": ["x"]})
+        self.assertEqual(r.status_code, 200, r.text)
+        rows = json.loads((self.tmp / "audit.json").read_text(encoding="utf-8"))
+        self.assertIsInstance(rows, list)
+        self.assertTrue(any(row.get("action") == "tag.set" for row in rows))
+
     def test_schedules_corrupt_file_save_and_list(self):
         (self.tmp / "schedules.json").write_text('{"a": 1}', encoding="utf-8")
         g = self.client.get("/api/schedules")

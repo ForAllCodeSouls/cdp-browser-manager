@@ -43,6 +43,8 @@ def _load_jobs() -> list:
     整轮调度抛错（schedule_tick 每 5 秒重试）或写接口 500。
     """
     data = _m().store_load("schedules", [])
+    # 保留非 dict 元素：tick 会跳过它们，但删除任务只针对目标 id，不能顺手
+    # 清掉文件里的其它条目。面板侧的过滤在 api_schedules_get 做。
     return data if isinstance(data, list) else []
 
 
@@ -243,7 +245,10 @@ threading.Thread(target=schedule_loop, name="schedule-loop", daemon=True).start(
 
 
 async def api_schedules_get():
-    result = {"schedules": _load_jobs()}
+    # 响应边界过滤：历史文件里混进 null / 标量时 tick 会跳过，但前端
+    # `schedules.map(s => esc(s.name))` 遇到 null 会抛 TypeError 导致整个列表
+    # 白屏，且界面里恰好没有那条脏数据可删。磁盘原数据保持不动。
+    result = {"schedules": [x for x in _load_jobs() if isinstance(x, dict)]}
     # 文件损坏时明确告诉前端「读不出来」，而不是显示「暂无任务」。
     load_error = _m().load_json_error(_m().STORE_FILES["schedules"])
     if load_error:

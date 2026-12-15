@@ -80,9 +80,23 @@ def _load_list(kind: str) -> list:
 
     否则 tags/snippets 等端点会在 `items[idx] = ...`、`items.append(...)`
     上抛 TypeError/AttributeError，用户看到的是 500 而不是「数据坏了」。
+
+    注意这里**保留**非 dict 元素：批量删除只针对目标 id，不能顺手清掉用户
+    文件里的其它条目。要展示给面板时用 _public_list 过滤，不能在读取层丢。
     """
     data = store_load(kind, [])
     return data if isinstance(data, list) else []
+
+
+def _public_list(rows: list) -> list:
+    """面向面板的列表：剔除 null/标量，前端 map 才不会抛 TypeError。
+
+    历史文件里常混有 `[null, {...}, 5]`。后端写路径虽已用 isinstance 守住，
+    GET 若原样吐出，前端 `list.map(x => esc(x.name))` 遇到 null 直接抛错，
+    整块列表白屏——而用户恰好没法在界面删掉那条脏数据。这里只在**响应边界**
+    过滤：磁盘原数据保留，后续删除/保存不会误伤其它条目。
+    """
+    return [x for x in rows if isinstance(x, dict)]
 
 
 def _load_dict(kind: str) -> dict:
@@ -121,7 +135,11 @@ def _audit_append_locked(action: str, sid: str, host: str, detail: str) -> None:
     try:
         mask = _m()._mask_secrets_text
         with _m()._STORE_LOCK:
-            rows = _m()._load_json(STORE_FILES["audit"], [])
+            # 必须走 _load_list：audit_log.json 被改成对象/标量时，裸
+            # _load_json 会把它原样返回，rows.append 抛 AttributeError 被
+            # 外层 except 吞掉——之后每一次写操作的审计都静默丢失，而面板
+            # 因为 GET 侧走了 _load_list 只显示「暂无记录」，用户毫不知情。
+            rows = _load_list("audit")
             rows.append({
                 "ts": time.time(),
                 "action": mask(action),
@@ -155,7 +173,7 @@ async def audit_async(action: str, sid: str = "", host: str = "local", detail: s
 
 async def api_audit_get(limit: int = 200):
     # 审计文件被改成对象/标量时 _load_list 回落空列表，切片不再 TypeError。
-    rows = _load_list("audit")
+    rows = _public_list(_load_list("audit"))
     return {"rows": rows[-max(1, min(limit, 2000)):][::-1]}
 
 
@@ -198,7 +216,7 @@ async def api_tags_delete(sid: str):
 
 # ---- 脚本片段库 ----
 async def api_snippets_get():
-    return {"snippets": _load_list("snippets")}
+    return {"snippets": _public_list(_load_list("snippets"))}
 
 
 async def api_snippets_save(request: Request):
@@ -228,7 +246,7 @@ async def api_snippets_delete(sid: str):
 
 # ---- 实例配置模板 ----
 async def api_templates_get():
-    return {"templates": _load_list("templates")}
+    return {"templates": _public_list(_load_list("templates"))}
 
 
 async def api_templates_save(request: Request):
@@ -258,7 +276,7 @@ async def api_templates_delete(tid: str):
 
 # ---- 录制脚本（前端事件序列，后端只存取） ----
 async def api_recordings_get():
-    return {"recordings": _load_list("recordings")}
+    return {"recordings": _public_list(_load_list("recordings"))}
 
 
 async def api_recordings_save(request: Request):
