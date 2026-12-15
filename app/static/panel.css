@@ -1165,3 +1165,80 @@
             .mon-card { width: 100%; min-width: 0; }
             .item, .share-item { min-width: 0; overflow-wrap: anywhere; }
         }
+
+        /* ============================================================
+           视觉打磨（UI polish）：只覆盖外观，不改任何 DOM / 布局结构。
+           深浅主题共用同一组变量，切换后自动适配；所有效果保持克制，
+           避免与画面（canvas / iframe）抢占注意力。
+           ============================================================ */
+        /* 顶栏：标题左侧加一道品牌色竖条，强化视觉锚点 */
+        header h1 {
+            position: relative;
+            padding-left: 13px;
+        }
+        header h1::before {
+            content: "";
+            position: absolute; left: 0; top: 50%; transform: translateY(-50%);
+            width: 4px; height: 19px; border-radius: 3px;
+            background: linear-gradient(180deg, var(--accent), var(--accent-hover));
+            box-shadow: 0 0 10px var(--accent-soft);
+        }
+        /* 副标题与免责声明：降低存在感但不丢信息 */
+        .subtitle { letter-spacing: .25px; }
+        .disclaimer-note {
+            background: rgba(247, 185, 85, .07);
+            border-color: rgba(247, 185, 85, .18);
+            transition: background .16s, border-color .16s;
+        }
+        .disclaimer-note:hover { background: rgba(247, 185, 85, .13); }
+        /* 实例卡片：sid 更清晰、状态徽章更立体、hover 与选中更分明 */
+        .item .sid { letter-spacing: .2px; }
+        .item:hover { background: var(--surface-2); }
+        .item.active { box-shadow: inset 3px 0 0 var(--accent), 0 1px 10px var(--accent-soft); }
+        .badge {
+            box-shadow: inset 0 1px 0 rgba(255,255,255,.04);
+            letter-spacing: .2px;
+        }
+        .badge.running { box-shadow: 0 0 10px rgba(62,207,142,.14), inset 0 1px 0 rgba(255,255,255,.05); }
+        /* 分组头：更清晰的分隔与层次 */
+        .group-head { letter-spacing: .3px; }
+        .group-head .gname { text-transform: none; }
+        /* 空状态：更居中的引导感 */
+        .side-empty { line-height: 1.7; }
+        .viewer .side-empty, .viewer .empty-hint {
+            border-radius: var(--radius);
+        }
+        /* 按钮：主按钮增加轻微高光，提升质感 */
+        .btn-primary {
+            background-image: linear-gradient(180deg, rgba(255,255,255,.10), rgba(255,255,255,0) 55%);
+        }
+        .btn-primary:hover:not(:disabled) {
+            background-image: linear-gradient(180deg, rgba(255,255,255,.14), rgba(255,255,255,0) 55%);
+        }
+
+        /* 画面空态：用纯 CSS 画一个抽象的「浏览器窗口」，让大块留白有视觉落点。
+           不引入 DOM 节点，不改变文案（文案仍走 i18n），深浅主题自动适配。
+           三个窗口圆点直接画在图标自身的多重背景里，避免伪元素间定位错位。 */
+        .empty-view {
+            display: flex; flex-direction: column;
+            align-items: center; justify-content: center;
+            gap: 6px; text-align: center; color: var(--muted);
+        }
+        .empty-view::before {
+            content: "";
+            width: 78px; height: 58px; margin-bottom: 12px;
+            border: 2px solid var(--border);
+            border-radius: 9px;
+            background:
+                radial-gradient(circle, var(--accent) 50%, transparent 58%) 14px 9px / 8px 8px no-repeat,
+                radial-gradient(circle, var(--muted) 50%, transparent 58%) 27px 9px / 8px 8px no-repeat,
+                radial-gradient(circle, var(--muted) 50%, transparent 58%) 40px 9px / 8px 8px no-repeat,
+                linear-gradient(var(--border), var(--border)) 6px 21px / calc(100% - 12px) 1px no-repeat,
+                linear-gradient(180deg, var(--surface-2), var(--surface));
+            box-shadow: var(--shadow-sm), inset 0 1px 0 rgba(255,255,255,.05);
+        }
+        .empty-view h2 {
+            margin: 0; font-size: 17px; font-weight: 650;
+            color: var(--text); letter-spacing: .3px;
+        }
+        .empty-view > div { font-size: 12px; line-height: 1.6; }
