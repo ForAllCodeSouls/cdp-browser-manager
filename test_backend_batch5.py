@@ -162,6 +162,23 @@ class SwallowedCounterTests(unittest.TestCase):
             mod._note_swallowed("test.scope", ValueError("demo"))
             self.assertEqual(mod.SWALLOWED_ERRORS.get("test.scope"), before + 1)
 
+    def test_http_aggregation_dedupes_shared_dict(self):
+        """GET /api/logs/global 的 swallowed 汇总：同一 dict 被多模块引用只算一次。
+
+        deps.bind_core_deps 把 main 的 SWALLOWED_ERRORS 绑进 core 命名空间，
+        sys.modules 里同一对象有多个名字；不去重会把一个异常记成 N 次。
+        这里只写 appmain 一份，断言快照里恰好是 1。
+        """
+        marker = "test.http_aggregation_dedupe"
+        appmain.SWALLOWED_ERRORS.pop(marker, None)
+        appmain._note_swallowed(marker, ValueError("demo"))
+        try:
+            snap = appmain._swallowed_errors_snapshot()
+            self.assertEqual(snap.get(marker), 1,
+                             f"同一计数器被重复汇总: {snap.get(marker)}")
+        finally:
+            appmain.SWALLOWED_ERRORS.pop(marker, None)
+
     def test_known_silent_spots_now_counted(self):
         """审计点名的静默 except 已不再裸 pass。"""
         main_src = Path(appmain.__file__).read_text(encoding="utf-8")

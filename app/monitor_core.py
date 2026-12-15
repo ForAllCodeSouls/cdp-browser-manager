@@ -224,8 +224,9 @@ async def ws_state(websocket: WebSocket):
                 msg = await asyncio.wait_for(websocket.receive_text(),
                                              timeout=_m().STATE_WS_HEARTBEAT_SEC)
                 missed = 0  # 收到任何消息（含 pong）都说明链路存活
-                # 前端回 pong 时顺便携带最新本地 rev：服务端可据此补发状态，
-                # 覆盖"广播发出时断线、重连后状态已变"的空窗。
+                # pong 仅用于重置心跳计数（上面的 missed = 0 已完成），
+                # 这里只是把它识别出来、跳过后续解析，不再触发状态补发。
+                # 重连后的状态空窗由连上时的首帧 state_event_payload() 覆盖。
                 if msg:
                     try:
                         pong = json.loads(msg)

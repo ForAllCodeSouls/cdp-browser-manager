@@ -46,6 +46,11 @@ services:
       # CAST_MAX_HEIGHT: "1080"
       # CAST_KEEPALIVE_SEC: "1.5"  # 旧客户端未传 snap 档位时的兜底抓帧间隔；新面板用下方档位控制
       # BROWSER_SHM_SIZE: 512m
+      # 可选：请求体 / 代理响应 / 目录迁移的体积上限，支持 64MB / 512MB 等后缀写法。
+      # 留空或写错一律回退默认（入站 64MB、代理 64MB、目录 512MB），不会让进程起不来。
+      # MAX_REQUEST_BODY_BYTES: ${MAX_REQUEST_BODY_BYTES:-67108864}
+      # REMOTE_MAX_BODY_BYTES: ${REMOTE_MAX_BODY_BYTES:-67108864}
+      # PROFILE_MAX_BYTES: ${PROFILE_MAX_BYTES:-536870912}
     healthcheck:
       test: ["CMD", "python3", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2).status == 200 else 1)"]
       interval: 30s

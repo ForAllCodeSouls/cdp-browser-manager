@@ -1306,6 +1306,19 @@
                 const data = await api("/api/logs/global?tail=300", {}, 15000);
                 if (!logsOpen) return; // 期间抽屉被收起，丢弃结果
                 $("logInfo").textContent = "来源: " + (data.source || "-") + " · 每 10 秒自动刷新";
+                // 静默异常计数：后端按位置键名汇总，无异常时不返回该字段。
+                const swBox = $("logSwallowed");
+                const sw = data.swallowed || null;
+                const swKeys = sw ? Object.keys(sw) : [];
+                if (swBox) {
+                    if (swKeys.length) {
+                        swBox.textContent = "已忽略的异常（按位置）: " +
+                            swKeys.map(k => k + "×" + sw[k]).join(" · ");
+                        swBox.hidden = false;
+                    } else {
+                        swBox.hidden = true;
+                    }
+                }
                 const atBottom = body.scrollTop + body.clientHeight >= body.scrollHeight - 40;
                 body.textContent = data.logs || "(无日志输出)";
                 if (atBottom || force) body.scrollTop = body.scrollHeight;

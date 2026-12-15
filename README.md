@@ -146,6 +146,10 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 | `CAST_KEEPALIVE_SEC` | `1.5` | 旧版兜底抓帧间隔（秒），仅当客户端未传 `snap` 参数时生效；新版面板始终传档位（默认 0.5 秒），此变量一般无需配置 |
 | `LOG_LEVEL` | `INFO` | manager 日志级别；`DEBUG` 可看到被防御性 except 忽略的异常（按位置记入 `SWALLOWED_ERRORS` 计数器，控制流不变） |
 | `REMOTE_MAX_BODY_BYTES` | `67108864`（64MB） | manager 代理远端响应的单次读取上限，超限返回 413；DevTools 事件缓存回源超限按「回源失败」回退已有缓存 |
+| `MAX_REQUEST_BODY_BYTES` | 同 `REMOTE_MAX_BODY_BYTES`（64MB） | **入站**请求体上限（所有 JSON / 上传接口）。uvicorn 本身不限 body，超大 `Content-Length` 的 POST 能把 manager 读爆；本上限先按 `Content-Length` 预检、无该头时按分片累计，超限返回 413 |
+| `PROFILE_MAX_BYTES` | `536870912`（512MB） | 持久目录导出/导入的 tar 体积上限。profile 含 Chrome 缓存通常远超 64MB，故单独放宽，避免目录迁移对大目录静默失败 |
+
+> 上述三个字节上限都支持人类可读后缀：`64MB`/`64mib`/`64kb`/`2GB` 等（大小写不敏感，1024 进制）。留空、非数字、`0`、负数一律回落到默认值，不会让进程在启动时崩溃——写错配置最坏是上限回到默认值，而不是面板起不来。
 | `REMOTE_HOSTS_DENY_PRIVATE` | `0` | 设 `1` 时远端 base 校验**额外**拒绝私网地址；环回 / 链路本地 / `.internal` 主机名始终默认拒绝 |
 | `REMOTE_HOSTS_ALLOW_LOOPBACK` | `0` | 设 `1` 时允许环回 base（本机联调、嵌套 manager 用） |
 | `WS_MAX_CONNECTIONS` | `64` | 画面 / 远程 / DevTools / noVNC / 监控 / `/ws/state` 全局共享连接上限（最小 1，R3-03 起 `/ws/state` 也纳入）；超限以 close 1013 关闭，异常退出自动归还名额 |
@@ -756,7 +760,7 @@ curl -fsS http://127.0.0.1:8000/api/health        # 启动后探针
 | 后端重启后前端每秒疯狂重连刷屏 | 旧版固定间隔重连 | 已改为**指数退避** 1s→2s→4s→8s→16s→30s 封顶（状态 WS 与抓屏页共用策略），连上即归零；抓屏页最多重试 5 次 |
 | 面板列表 / 画面偶发连不上（刷新后恢复） | 旧版启动时可能拿过期票据连状态 WS | 已修复：主面板先确保持有效短期票据再建连（含续期守卫）；重建 manager 并强刷页面 |
 | 快速连点同屏工具页标签，画面停在上一个标签 | 旧版 activate 请求未取消，晚到的旧响应把画面拽回旧标签 | 已修复：连点标签时用 AbortController 取消未返回的 activate 请求；重建 manager / 强刷页面 |
-| 想排查某个功能「好像没生效但没报错」 | 防御性 except 静默吞异常 | 已统一改为 `LOG_LEVEL=DEBUG` 可见 + `SWALLOWED_ERRORS` 计数器（按位置键名，如 `ws_state.ping_send`）；控制流不变，INFO 级别不增加噪音 |
+| 想排查某个功能「好像没生效但没报错」 | 防御性 except 静默吞异常 | 已统一改为 `LOG_LEVEL=DEBUG` 可见 + `SWALLOWED_ERRORS` 计数器（按位置键名，如 `ws_state.ping_send`）；控制流不变，INFO 级别不增加噪音。计数可在「工具 → 全局日志」抽屉底部或 `GET /api/logs/global` 返回的 `swallowed` 字段按位置查看，无异常时该字段不出现 |
 | 录制回放缺按键 / 结果不符 | `Ctrl+V` / 输入法组合输入无法完整录制 | 录制时已有提示；回放自动跳过并提示「已跳过 N 个无法回放的按键」，属预期行为 |
 | 审计日志 / 运行日志里疑似出现凭据 | 旧版个别路径可能带出 | 已在审计写入单点统一掩码（`token=` / `api_key:` / `Authorization: Bearer` 等形态；≤16 字符全掩，长值保留前 10 后 6 位），前端令牌列表同步复用该格式 |
 | 写接口报 500「内部异常」 | 旧版非法 JSON / 非对象 body 直接抛异常 | 已统一契约化 400（「请求体不是合法 JSON」/「请求体必须是 JSON 对象」），不再暴露内部异常 |

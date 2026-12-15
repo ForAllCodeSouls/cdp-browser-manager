@@ -111,17 +111,33 @@ class AuditMiddlewareTests(unittest.TestCase):
         self.assertIn("http.post", self._actions())
 
     def test_08_middleware_registered_on_both_mains(self):
-        """鉴权 + 审计 + 限流 + 请求体上限四个中间件都必须注册。
+        """鉴权 + 审计 + 限流 + 请求体上限 + 安全头五个中间件都必须注册。
 
-        第 14 轮新增 RequestBodyLimitMiddleware（uvicorn 不限 body，超大
-        Content-Length 的 POST 能把 manager 读爆）。这里按类名断言而不是只数
-        个数——数量断言在增删中间件时只会报「4 != 3」，看不出少了谁。
+        这里按类名断言而不是只数个数——数量断言在增删中间件时只会报
+        「5 != 4」，看不出少了谁。
         """
         names = {getattr(m, "cls", None).__name__
                  for m in self.appmain.app.user_middleware}
         for expected in ("ApiKeyGuardMiddleware", "AuditWriteMiddleware",
-                         "RateLimitMiddleware", "RequestBodyLimitMiddleware"):
+                         "RateLimitMiddleware", "RequestBodyLimitMiddleware",
+                         "SecurityHeadersMiddleware"):
             self.assertIn(expected, names, f"缺少中间件 {expected}，实际 {sorted(names)}")
+
+    @unittest.skipIf(TestClient is None, "缺少 fastapi/httpx")
+    def test_09_security_headers_on_all_responses(self):
+        """安全响应头覆盖正常页、404 与中间件直接生成的响应；HTML 注入点不受影响。"""
+        with TestClient(self.appmain.app, raise_server_exceptions=False) as c:
+            for resp in (c.get("/"), c.get("/nonexistent-xyz")):
+                self.assertEqual(resp.headers.get("x-frame-options"), "SAMEORIGIN")
+                self.assertEqual(resp.headers.get("x-content-type-options"), "nosniff")
+                self.assertEqual(resp.headers.get("referrer-policy"),
+                                 "strict-origin-when-cross-origin")
+        # DevTools 同屏页仍可正常返回（同源 iframe 不被 SAMEORIGIN 拦），
+        # 且后端剥离 <meta CSP> 的注入逻辑不受新增响应头影响。
+        with TestClient(self.appmain.app, raise_server_exceptions=False) as c:
+            resp = c.get("/devtools")
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.headers.get("x-frame-options"), "SAMEORIGIN")
 
 
 if __name__ == "__main__":

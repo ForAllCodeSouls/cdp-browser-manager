@@ -912,6 +912,17 @@
             border-bottom: 1px solid var(--border);
             background: #14171f;
         }
+        .log-swallowed {
+            flex: 0 0 auto;
+            padding: 6px 14px;
+            font-size: 11px;
+            color: var(--warn);
+            background: #1c190f;
+            border-bottom: 1px solid #4a3d1c;
+            line-height: 1.5;
+            word-break: break-all;
+        }
+        .log-swallowed[hidden] { display: none; }
         .log-body {
             flex: 1;
             margin: 0;

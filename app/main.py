@@ -1201,6 +1201,52 @@ class RequestBodyLimitMiddleware:
 app.add_middleware(RequestBodyLimitMiddleware)
 
 
+class SecurityHeadersMiddleware:
+    """给所有 HTTP 响应补基础安全响应头（纯 ASGI）。
+
+    只加这三项，CSP 有意不加：原生 DevTools frontend 重度依赖 inline script /
+    eval，任何可用 CSP 都会让 inspector.html 白屏（历史踩坑，见 devtools_core
+    里对 <meta http-equiv=CSP> 的剥离）。三项对现有页面均兼容：
+
+    - X-Frame-Options: SAMEORIGIN —— /devtools 同屏页与抓屏页的同源 iframe 正常，
+      但第三方站点无法把管理面板 / 分享页 frame 进去做点击劫持。
+    - X-Content-Type-Options: nosniff —— 阻止浏览器把响应当成声明之外的 MIME 执行。
+    - Referrer-Policy: strict-origin-when-cross-origin —— 跨域只带 origin，
+      避免把带 ticket 的完整 URL 泄漏给外部资源；同源保留完整路径。
+
+    放在中间件栈最外层，连 401 / 413 / 429 这类中间件直接生成的响应也覆盖到。
+    端点若已显式给出同名头则不覆盖（保留代理响应自带的策略）。
+    """
+
+    _HEADERS = (
+        (b"x-content-type-options", b"nosniff"),
+        (b"referrer-policy", b"strict-origin-when-cross-origin"),
+        (b"x-frame-options", b"SAMEORIGIN"),
+    )
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        async def send_with_headers(message):
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers") or [])
+                present = {k.lower() for k, _ in headers}
+                for key, value in self._HEADERS:
+                    if key not in present:
+                        headers.append((key, value))
+                message = dict(message, headers=headers)
+            await send(message)
+
+        return await self.app(scope, receive, send_with_headers)
+
+
+app.add_middleware(SecurityHeadersMiddleware)
+
+
 # 用绝对路径定位模板，避免从别的目录启动 uvicorn 时找不到 templates。
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
 
@@ -3695,12 +3741,48 @@ async def api_images_status(force: bool = False):
     return await run_in_threadpool(check_images_status, force)
 
 
+def _swallowed_errors_snapshot() -> dict:
+    """汇总当前进程所有 core 副本里被防御性 except 吞掉的异常计数。
+
+    每个 core 模块（main / devtools_core / monitor_core / selftest）各自持有
+    SWALLOWED_ERRORS；且 `main` 与 `app.main` 两种导入形态各自有独立副本。
+    运维在 README 里被引导「按位置键名查 SWALLOWED_ERRORS」，但此前没有任何
+    HTTP 出口能读到它——这里从 sys.modules 逐个收集同名计数器合并，避免
+    只暴露 main 自己那一份而漏掉 core 里真正吞异常的位置。
+    只返回计数（不含异常原文），无错误时返回空 dict，不增加 INFO 日志噪音。
+
+    注意 deps.bind_core_deps 会把 main 的属性绑进 core 模块命名空间，同一份
+    SWALLOWED_ERRORS 会被多个模块名引用；这里按 dict 对象 id 去重，否则同一
+    异常会重复计数。真正独立的 core 副本（如 app.devtools_core 与顶层
+    devtools_core 同时被导入）id 不同，仍会被分别汇总。
+    """
+    merged: dict[str, int] = {}
+    seen_ids: set[int] = set()
+    for mod in list(sys.modules.values()):
+        counter = getattr(mod, "SWALLOWED_ERRORS", None)
+        if not isinstance(counter, dict) or id(counter) in seen_ids:
+            continue
+        seen_ids.add(id(counter))
+        for key, value in counter.items():
+            if isinstance(key, str) and isinstance(value, int) and value > 0:
+                merged[key] = merged.get(key, 0) + value
+    return dict(sorted(merged.items()))
+
+
 @app.get("/api/logs/global")
 async def api_global_logs(tail: int = 200):
-    """manager 自身的全局运行日志，用于整体排查（访问日志、异常堆栈等）。"""
+    """manager 自身的全局运行日志，用于整体排查（访问日志、异常堆栈、静默异常计数）。"""
     if tail < 1 or tail > 2000:
         tail = 200
-    return await run_in_threadpool(manager_container_logs, tail)
+
+    def _collect():
+        data = manager_container_logs(tail)
+        swallowed = _swallowed_errors_snapshot()
+        if swallowed:
+            data["swallowed"] = swallowed
+        return data
+
+    return await run_in_threadpool(_collect)
 
 
 def _instance_diag_sync(container_id: str) -> dict:
