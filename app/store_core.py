@@ -53,6 +53,10 @@ STORE_FILES = {
     "recordings": DATA_DIR / "recordings.json",
     # CDP 脚本注入：自定义脚本库（内置脚本在 scripts_builtin.py 里，不落盘）。
     "inject_scripts": DATA_DIR / "inject_scripts.json",
+    # 实例显示名/备注：sid -> {name, note}。与容器 label 解耦，运行中也改得动。
+    "instance_meta": DATA_DIR / "instance_meta.json",
+    # 异常主动通知配置：{enabled, url, events:[...]}，Webhook 推送目标。
+    "notify_config": DATA_DIR / "notify_config.json",
 }
 
 # CDP 脚本注入的运行态：注入记录 + 自动跟随新标签守护。

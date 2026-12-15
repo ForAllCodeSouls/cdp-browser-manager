@@ -1675,6 +1675,26 @@ BROWSER_MODE_LABEL = "cdp.browser.mode"
 BROWSER_LAUNCHER_LABEL = "cdp.browser.launcher"
 # 伪装开关（两种启动器都支持）：label 记成 "1"/"0"，老容器没有这个 label 即视作关闭。
 BROWSER_STEALTH_LABEL = "cdp.browser.stealth"
+# 时区（IANA 名，如 Asia/Shanghai）：启动层注入 TZ 环境变量，老容器没有该 label 即未设置。
+BROWSER_TIMEZONE_LABEL = "cdp.browser.timezone"
+TIMEZONE_RE = re.compile(r"^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}$")
+TIMEZONE_MAX_LEN = 48
+
+
+def normalize_timezone(raw) -> str:
+    """规范化时区名：合法 IANA 名原样返回（或空串表示跟随容器默认/UTC）。
+
+    只允许 `Area/Location` 形式的字符集，拒绝 `..`、前导斜杠等路径成分——
+    这个值会进容器启动环境变量并落到 label，必须严格白名单。
+    """
+    tz = str(raw or "").strip()
+    if not tz:
+        return ""
+    if len(tz) > TIMEZONE_MAX_LEN or ".." in tz or tz.startswith("/"):
+        return ""
+    if not TIMEZONE_RE.fullmatch(tz):
+        return ""
+    return tz
 MANAGER_ID = os.environ.get("MANAGER_ID", "default")
 # M-38：profile 导出/导入用的临时容器打专属 label，manager 启动时按 TTL 清残留。
 TEMP_PROFILE_LABEL = "cdp.manager.temp-profile"
@@ -2153,10 +2173,21 @@ def sync_instances():
                 current = INSTANCES.get(sid)
                 if current is None:
                     continue
+                prev_status = current.get("status")
                 current["status"] = status
                 current.update(ports)
                 if status != "running":
                     current["cdp_ready"] = False
+            # 实例从 running 变为退出/死亡：检查是否 OOM，触发主动通知（去重由冷却窗口保证）。
+            if prev_status == "running" and status in ("exited", "dead"):
+                try:
+                    state = (container.attrs or {}).get("State", {}) or {}
+                    if state.get("OOMKilled"):
+                        notify_event("oom", sid, f"实例 OOM 被杀（退出码 {state.get('ExitCode')}）")
+                    else:
+                        notify_event("exit", sid, f"实例意外退出（退出码 {state.get('ExitCode')}）")
+                except Exception as e:
+                    log.debug("异常通知判断失败 %s: %s", sid[:8], e)
         except docker.errors.NotFound:
             # 容器被外部删除（docker rm / compose down / 手工清理）。实例从面板
             # 消失后，它的伪装守护线程、注入记录、标签顺序、DT 缓存就再也没人
@@ -2218,6 +2249,7 @@ def restore_instances():
                 "profile_mode": c.labels.get("cdp.profile.mode", "ephemeral"),
                 "profile_name": c.labels.get("cdp.profile.name", ""),
                 "vnc_refresh": normalize_vnc_refresh(c.labels.get(VNC_REFRESH_LABEL, "")),
+                "timezone": normalize_timezone(c.labels.get(BROWSER_TIMEZONE_LABEL, "")),
             }
             # 全局档位是权威：manager 重启后，把持久化的档位覆盖回实例视图，
             # 这样界面显示与实际已热改的 x11vnc 参数保持一致。运行中实例在启动时
@@ -2461,8 +2493,10 @@ def start_browser_instance(
     proxy: str = "",
     browser_launcher: str = DEFAULT_BROWSER_LAUNCHER,
     browser_stealth: bool = False,
+    timezone: str = "",
 ) -> dict:
     persistent = profile_mode == "persistent"
+    timezone = normalize_timezone(timezone)
     # 启动器只影响容器内「谁拉起 chrome」，端口/参数/协议不变；非法值落回 chrome。
     launcher = normalize_browser_launcher(browser_launcher)
     # 伪装落在启动参数层，两种启动器都支持（start.sh 按 launcher 选落地方式）。
@@ -2512,8 +2546,13 @@ def start_browser_instance(
             "cdp.profile.mode": profile_mode,
             "cdp.profile.name": profile_name if persistent else "",
             VNC_REFRESH_LABEL: vnc_key,
+            BROWSER_TIMEZONE_LABEL: timezone,
         }
         environment = {"BROWSER_MODE": browser_mode}
+        # 时区一致化：注入 TZ，容器内 Chrome / 页面 Intl 都按这个时区走。
+        # 镜像已装 tzdata；空串表示不注入，沿用容器默认（UTC）。
+        if timezone:
+            environment["TZ"] = timezone
         # 显式下发启动器：老镜像的 start.sh 不认识这个变量，忽略即可，行为不变。
         environment["BROWSER_LAUNCHER"] = launcher
         # 伪装开关同理显式下发（"0"/"1"）；老镜像忽略，chrome 启动路径也不认。
@@ -2595,6 +2634,7 @@ def start_browser_instance(
             "profile_mode": profile_mode,
             "profile_name": profile_name if persistent else "",
             "vnc_refresh": vnc_key,
+            "timezone": timezone,
         }
         INSTANCES[sid] = info
 
@@ -3342,6 +3382,16 @@ else:
 bind_core_deps("hosts_core", sys.modules[__name__])
 _register_hosts_core(app)
 
+# 新增功能（实例显示名/备注、异常通知配置、配置备份/恢复）拆到 app/features_core.py。
+if __package__:
+    from .features_core import *  # noqa: F401,F403
+    from .features_core import register as _register_features_core
+else:
+    from features_core import *  # noqa: F401,F403
+    from features_core import register as _register_features_core
+bind_core_deps("features_core", sys.modules[__name__])
+_register_features_core(app)
+
 
 # 远端聚合并发上限（B-14）：串行时 N 台主机 = N×30s，最慢一台拖垮整个列表。
 # 可用环境变量覆盖；Semaphore 限流避免 fan-out 放大远端压力。
@@ -3365,11 +3415,21 @@ async def build_list_payload(request: Request) -> dict:
     with LOCK:
         snapshot = list(INSTANCES.items())
     profiles = await run_in_threadpool(list_profiles)
+    # 实例显示名/备注：一次读盘，注入到本机视图；远端视图由对方 /api/list 自带。
+    try:
+        meta_all = _load_json(STORE_FILES["instance_meta"], {})
+        if not isinstance(meta_all, dict):
+            meta_all = {}
+    except Exception:
+        meta_all = {}
     instances = {}
     for sid, item in snapshot:
         view = to_view(item, request)
         view["host"] = "local"
         view["host_name"] = "本机"
+        meta = meta_all.get(sid) if isinstance(meta_all.get(sid), dict) else {}
+        view["name"] = str(meta.get("name", "") or "")
+        view["note"] = str(meta.get("note", "") or "")
         instances[sid] = view
 
     async def fetch_host(host: dict):
@@ -3389,6 +3449,10 @@ async def build_list_payload(request: Request) -> dict:
             host_errors.append({
                 "host": host["id"], "name": host["name"], "error": str(err)[:200]
             })
+            try:
+                notify_event("offline", host["id"], f"主机 {host['name']} 拉取实例失败: {str(err)[:160]}")
+            except Exception as e:
+                log.debug("主机离线通知失败: %s", e)
             continue
         try:
             payload = json.loads(raw.decode("utf-8", "replace"))
@@ -3840,6 +3904,7 @@ async def new_instance(request: Request):
     browser_mode = "full"
     browser_launcher = DEFAULT_BROWSER_LAUNCHER
     browser_stealth = False
+    timezone = ""
     host_id = "local"
     # 全局档位：新建弹窗已不再让用户选 VNC 刷新，统一用面板当前保存的档位。
     # 仍接受 payload 里的 vnc_refresh（兼容旧前端 / 远端转发）。
@@ -3858,6 +3923,7 @@ async def new_instance(request: Request):
             # 伪装开关：不传 = 关（老前端行为不变）。两种启动器都支持，
             # 由 start.sh 按启动器决定落地方式（WebRTC 参数 + Preferences）。
             browser_stealth = parse_browser_stealth(payload.get("browser_stealth", False))
+            timezone = normalize_timezone(payload.get("timezone", ""))
             host_id = str(payload.get("host") or "local")
             if payload.get("vnc_refresh"):
                 vnc_refresh = normalize_vnc_refresh(payload["vnc_refresh"])
@@ -3879,6 +3945,7 @@ async def new_instance(request: Request):
             "browser_mode": browser_mode, "vnc_refresh": vnc_refresh,
             "browser_launcher": browser_launcher,
             "browser_stealth": browser_stealth,
+            "timezone": timezone,
             "proxy": proxy,
         }
         import urllib.error
@@ -3924,7 +3991,7 @@ async def new_instance(request: Request):
         sid = str(uuid.uuid4())
         data = await run_in_threadpool(
             start_browser_instance, sid, mode, name, browser_mode, vnc_refresh, proxy,
-            browser_launcher, browser_stealth=browser_stealth,
+            browser_launcher, browser_stealth=browser_stealth, timezone=timezone,
         )
         audit(
             "instance.create", sid,
@@ -5647,8 +5714,22 @@ async def api_batch_exec(request: Request):
         raise HTTPException(status_code=400, detail="targets 必须是数组")
     method = str(body.get("method") or "Runtime.evaluate")
     params = body.get("params") or {}
-    if method != "Runtime.evaluate":
-        raise HTTPException(status_code=400, detail="批量执行仅支持 Runtime.evaluate")
+    if method not in ("Runtime.evaluate", "Page.navigate"):
+        raise HTTPException(
+            status_code=400,
+            detail="批量执行仅支持 Runtime.evaluate 与 Page.navigate",
+        )
+    if method == "Page.navigate":
+        # 批量打开网址：把裸域名补成完整 URL，并对 params 做类型收敛。
+        if not isinstance(params, dict):
+            raise HTTPException(status_code=400, detail="params 必须是 JSON 对象")
+        raw_url = str(params.get("url") or "").strip()
+        if not raw_url:
+            raise HTTPException(status_code=400, detail="批量打开网址必须提供 url")
+        params = {"url": normalize_target_url(raw_url),
+                  "referrer": str(params.get("referrer") or "").strip()[:500] or None}
+        if params["referrer"] is None:
+            params.pop("referrer")
     results = []
     deadline = time.monotonic() + BATCH_EXEC_TIMEOUT
     selected = list(targets[:100])

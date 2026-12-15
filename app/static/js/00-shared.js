@@ -26,6 +26,8 @@ window.CDMP_CONST = Object.freeze({
         lang: "cdpLang",
         closedTabs: "cdpManagerClosedTabs",
         hostFilter: "cdpManagerHostFilter",
+        // 实例列表搜索关键字：不持久化到远端偏好，纯本地临时筛选，刷新可清空。
+        instanceSearch: "cdpManagerInstanceSearch",
         monitorSids: "cdpManagerMonitorSids",
         monitorView: "cdpManagerMonitorView",
         monitorRev: "cdpManagerMonitorRev",
@@ -36,6 +38,8 @@ window.CDMP_CONST = Object.freeze({
         qualitySuggested: "cdpManagerQualitySuggested",
         // 新建弹窗里「pydoll 伪装」复选框上次的勾选状态（"1"/"0"）。
         launcherStealth: "cdpManagerLauncherStealth",
+        // 新建弹窗里上次选择的时区（IANA 名，空串 = 跟随容器默认）。
+        createTimezone: "cdpManagerCreateTimezone",
     }),
 });
 

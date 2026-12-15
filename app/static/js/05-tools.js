@@ -162,6 +162,62 @@
             render();
             pushPrefs();
         }
+        // 实例搜索：按名称/sid/标签/主机/端口过滤左侧列表。空格分隔多关键字取交集。
+        // 纯前端临时筛选，不写 localStorage、不进跨主机偏好同步，刷新即清空。
+        function setInstanceSearch(value) {
+            instanceSearch = String(value == null ? "" : value);
+            const box = $("instanceSearch");
+            const clear = $("instanceSearchClear");
+            if (box && box.value !== instanceSearch) box.value = instanceSearch;
+            if (clear) clear.style.display = instanceSearch ? "block" : "none";
+            render();
+        }
+        // 提取一个实例可搜索的文本字段合集，供搜索过滤使用。
+        function instanceSearchText(i) {
+            const parts = [i.sid, i.profile_name, i.host_name, i.host,
+                i.debug_port, i.label, i.name, i.note];
+            // 标签：后端可能在 tags 字段给出字符串数组。
+            if (Array.isArray(i.tags)) parts.push(i.tags.join(" "));
+            else if (i.tags && typeof i.tags === "object") parts.push(Object.keys(i.tags).join(" "));
+            return parts.filter(x => x != null && x !== "").join(" ").toLowerCase();
+        }
+        // 关键字是否全部命中（AND）。空串视为不匹配任何关键字 → 全部通过。
+        function matchesInstanceSearch(i) {
+            const q = String(instanceSearch || "").trim().toLowerCase();
+            if (!q) return true;
+            const hay = instanceSearchText(i);
+            return q.split(/\s+/).every(token => hay.includes(token));
+        }
+        // ---- 实例重命名 / 备注 ----
+        let metaEditSid = null;
+        function openMetaEdit(sid) {
+            const it = instances[sid];
+            if (!it) return;
+            metaEditSid = sid;
+            $("metaName").value = it.name || "";
+            $("metaNote").value = it.note || "";
+            $("metaMask").classList.add("open");
+            setTimeout(() => { try { $("metaName").focus(); } catch (e) {} }, 0);
+        }
+        function closeMetaEdit() { $("metaMask").classList.remove("open"); metaEditSid = null; }
+        function saveMetaEdit() {
+            const sid = metaEditSid;
+            if (!sid) { closeMetaEdit(); return; }
+            const name = $("metaName").value.trim();
+            const note = $("metaNote").value.trim();
+            api("/api/instance/" + encodeURIComponent(sid) + "/meta", {
+                method: "PUT", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ name: name, note: note })
+            }).then(r => {
+                if (instances[sid]) {
+                    instances[sid].name = (r && r.name) || "";
+                    instances[sid].note = (r && r.note) || "";
+                }
+                closeMetaEdit();
+                render();
+                toast("已保存显示名/备注", "ok");
+            }).catch(e => toast("保存失败: " + e.message, "error"));
+        }
         function renderHostFilter(all) {
             // 统计各主机实例数（本机永远在第一个，远端按 hosts 顺序）。
             const counts = {};
@@ -230,7 +286,12 @@
                     ' data-sid="' + esc(i.sid) + '"' +
                     ' ondragstart="dragStart(event,' + jsArg(i.sid) + ')" ondragend="dragEnd(event)"' +
                     ' onclick="selectSid(' + jsArg(i.sid) + ')">' +
-                    '<div class="sid-row"><div class="sid">' + esc(i.sid.slice(0, 8)) + '</div>' +
+                    '<div class="sid-row"><div class="sid" title="' + esc(i.sid) + '">' +
+                        (i.name
+                            ? '<span class="inst-name">' + esc(i.name) + '</span>' +
+                              '<span class="sid-short">' + esc(i.sid.slice(0, 8)) + '</span>'
+                            : esc(i.sid.slice(0, 8))) +
+                    '</div>' +
                         '<label class="mon-toggle switch-wrap" title="加入/移出监控主面板"' +
                             ' onclick="event.stopPropagation()">' +
                             '<span>预览</span>' +
@@ -286,10 +347,11 @@
             });
             renderHostFilter(all);
             const list = all.filter(i =>
-                hostFilter === "all" ||
-                (hostFilter === CDMP_CONST.HOST_LOCAL
-                    ? (!i.host || i.host === CDMP_CONST.HOST_LOCAL)
-                    : i.host === hostFilter)
+                (hostFilter === "all" ||
+                 (hostFilter === CDMP_CONST.HOST_LOCAL
+                     ? (!i.host || i.host === CDMP_CONST.HOST_LOCAL)
+                     : i.host === hostFilter)) &&
+                matchesInstanceSearch(i)
             );
             $("sideStat").textContent = hostFilter === "all"
                 ? list.length
@@ -405,6 +467,13 @@
                 const pinfo = sel.profile_mode === "persistent"
                     ? '<span class="kv">目录 <b>' + esc(sel.profile_name) + '</b></span>'
                     : '';
+                const noteInfo = sel.note
+                    ? '<span class="kv" title="' + esc(sel.note) + '">备注 <b>' + esc(sel.note) + '</b></span>'
+                    : '';
+                // 启动层时区（创建时指定，非默认时展示，便于核对 JS Date / 日志时间）。
+                const tzInfo = sel.timezone
+                    ? '<span class="kv" title="启动层注入的 TZ 环境变量，创建后不可更改">时区 <b>' + esc(sel.timezone) + '</b></span>'
+                    : '';
                 // 点档位即全局热改：对所有主机所有运行实例生效，服务端记住选择。
                 const vncInfo = !headless
                     ? '<span class="kv">VNC 刷新 <select class="vnc-sel" title="全局档位，对所有实例生效；切换即刻热改，无需重建" onchange="setVncRefresh(this.value)">' +
@@ -488,7 +557,12 @@
                 $("detail").innerHTML =
                     '<div class="detail-main">' +
                         '<span class="detail-identity">' +
-                            '<span class="sid">' + esc(sel.sid.slice(0, 8)) + '</span>' +
+                            (sel.name
+                                ? '<span class="inst-name" title="' + esc(sel.sid) + '">' + esc(sel.name) + '</span>' +
+                                  '<span class="sid sid-short">' + esc(sel.sid.slice(0, 8)) + '</span>'
+                                : '<span class="sid">' + esc(sel.sid.slice(0, 8)) + '</span>') +
+                            '<button class="lk meta-edit-btn" onclick="openMetaEdit(' + jsArg(sel.sid) + ')"' +
+                                ' title="修改实例的显示名与备注">重命名</button>' +
                             statusBadge(sel) + kernelBadge(sel) + profileBadge(sel) +
                         '</span>' +
                         '<span class="detail-connection">' +
@@ -510,7 +584,7 @@
                                 ' title="在新窗口打开该实例的抓屏画面">抓屏画面 ↗</button>') +
                         '<button class="btn-danger" onclick="stop(' + jsArg(sel.sid) + ')">停止</button>' +
                     '</div>' +
-                    ((pinfo || vncInfo) ? '<div class="detail-meta">' + pinfo + vncInfo + '</div>' : '') +
+                    ((pinfo || vncInfo || noteInfo || tzInfo) ? '<div class="detail-meta">' + pinfo + vncInfo + noteInfo + tzInfo + '</div>' : '') +
                     linksHtml;
             }
 

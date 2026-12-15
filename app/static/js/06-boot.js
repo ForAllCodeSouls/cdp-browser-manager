@@ -166,11 +166,8 @@
         }
 
         // ---- 批量执行 ----
-        function openBatch() { $("toolMenu").classList.remove("open"); $("batchMask").classList.add("open"); }
-        function closeBatch() { $("batchMask").classList.remove("open"); }
-        function runBatch() {
-            const expr = $("batchCode").value.trim();
-            if (!expr) { toast("请输入 JS 代码"); return; }
+        // 收集当前已打开画面的实例标签作为批量目标（批量执行 / 批量打开网址共用）。
+        function collectBatchTargets() {
             const targets = [];
             for (const i of Object.values(instances)) {
                 let tids = [];
@@ -178,6 +175,14 @@
                 const tid = (tids[0] || {}).id;
                 if (tid) targets.push({ sid: i.sid, tid: tid });
             }
+            return targets;
+        }
+        function openBatch() { $("toolMenu").classList.remove("open"); $("batchMask").classList.add("open"); }
+        function closeBatch() { $("batchMask").classList.remove("open"); }
+        function runBatch() {
+            const expr = $("batchCode").value.trim();
+            if (!expr) { toast("请输入 JS 代码"); return; }
+            const targets = collectBatchTargets();
             if (!targets.length) { toast("暂无可用标签页，请先打开实例画面"); return; }
             $("batchResult").style.display = "block";
             $("batchResult").textContent = "执行中…";
@@ -192,6 +197,29 @@
                 ).join("\n");
                 toast("批量执行完成", "ok");
             }).catch(e => { $("batchResult").textContent = "失败: " + e.message; });
+        }
+        function openBatchUrl() { $("toolMenu").classList.remove("open"); $("batchUrlMask").classList.add("open"); }
+        function closeBatchUrl() { $("batchUrlMask").classList.remove("open"); }
+        function runBatchUrl() {
+            const url = $("batchUrlInput").value.trim();
+            if (!url) { toast("请输入要打开的网址"); return; }
+            const targets = collectBatchTargets();
+            if (!targets.length) { toast("暂无可用标签页，请先打开实例画面"); return; }
+            $("batchUrlResult").style.display = "block";
+            $("batchUrlResult").textContent = "执行中…";
+            api("/api/batch/exec", {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ targets: targets, method: "Page.navigate",
+                    params: { url: url } })
+            }).then(d => {
+                const results = d.results || [];
+                const okCount = results.filter(r => r.ok).length;
+                $("batchUrlResult").textContent = results.map(r =>
+                    (r.ok ? "✓ " : "✗ ") + r.sid.slice(0, 8) + " " +
+                    (r.ok ? "已跳转" : (r.error || "失败"))
+                ).join("\n");
+                toast("批量打开完成：" + okCount + "/" + results.length + " 成功", okCount === results.length ? "ok" : "error");
+            }).catch(e => { $("batchUrlResult").textContent = "失败: " + e.message; });
         }
 
         // ---- 脚本片段库 ----
@@ -251,6 +279,7 @@
                 browser_mode: $("createBrowser") ? $("createBrowser").value : "full",
                 browser_launcher: $("createLauncher") ? $("createLauncher").value : "chrome",
                 browser_stealth: !!($("createStealth") && $("createStealth").checked),
+                timezone: $("createTimezone") ? $("createTimezone").value : "",
                 quality: settings.quality, snapRate: settings.snapRate,
                 captureMode: settings.captureMode, proxy: $("createProxy") ? $("createProxy").value : "",
             };
@@ -277,6 +306,10 @@
                 // 「上次的选择」，先写会被它盖掉。模板里没这一项时保持回填结果。
                 if ($("createStealth") && c.browser_stealth != null) {
                     $("createStealth").checked = !!c.browser_stealth;
+                }
+                // 时区同样放在 openCreate() 之后，否则会被「上次选择」回填覆盖。
+                if ($("createTimezone") && c.timezone != null && tzValid(c.timezone)) {
+                    $("createTimezone").value = String(c.timezone || "").trim();
                 }
                 toast("模板已应用到新建弹窗", "ok");
             });
@@ -501,12 +534,34 @@
         }
         function recOnKey(e) {
             const ev = { t: "key", key: e.key };
-            // 记录修饰键，回放时才能识别 Ctrl+V 等无法精确还原的组合（R2-04）。
+            // 记录修饰键与 code：回放时用 modifiers 位掩码 + code 精确还原组合键。
+            // shiftKey 此前漏记，导致 Shift+字母 被当成小写单键回放（R-新增）。
             if (e.ctrlKey) ev.ctrlKey = true;
             if (e.metaKey) ev.metaKey = true;
             if (e.altKey) ev.altKey = true;
+            if (e.shiftKey) ev.shiftKey = true;
+            // code 是物理键位（KeyA/Digit1/…），组合键回放时比 key 更可靠。
+            if (e.code) ev.code = e.code;
             recEvents.push(ev);
             $("recCount").textContent = recEvents.length + " 个事件";
+        }
+        // 由修饰键布尔值生成 CDP Input.dispatchKeyEvent 的 modifiers 位掩码。
+        // CDP 约定：Alt=1, Ctrl=2, Meta=4, Shift=8。
+        function keyModifiers(ev) {
+            let m = 0;
+            if (ev && ev.altKey) m |= 1;
+            if (ev && ev.ctrlKey) m |= 2;
+            if (ev && ev.metaKey) m |= 4;
+            if (ev && ev.shiftKey) m |= 8;
+            return m;
+        }
+        // 剪贴板/系统级组合：CDP 派发 keyDown 不会访问系统剪贴板，粘贴不会真的发生；
+        // 这类组合宁可跳过并计数，也不静默变成普通打字。其余组合键（Ctrl+A 等）
+        // 页面 JS 能收到 keydown，可用 modifiers 精确回放。
+        function clipboardCombo(ev) {
+            const k = String((ev && ev.key) || "").toLowerCase();
+            const mod = ev && (ev.ctrlKey || ev.metaKey);
+            return !!(mod && (k === "v" || k === "c" || k === "x" || k === "insert"));
         }
         // 无法按原语义还原的按键：IME 组合（Process）、修饰键本身、带修饰键的组合、
         // 以及老数据里 Ctrl+V 退化成的单按 'v'（整段录制只有这一个按键时）。
@@ -514,8 +569,11 @@
         function unreplayableKey(ev, prevKey, soloV) {
             const key = String((ev && ev.key) || "");
             if (key === "Process" || key === "Dead" || key === "Unidentified") return true;
-            if (ev && (ev.ctrlKey || ev.metaKey || ev.altKey)) return true;
-            if (key === "Control" || key === "Meta" || key === "Alt") return true;
+            // 修饰键本身作为独立事件跳过（它们已并入后续按键的 modifiers 位掩码）。
+            if (key === "Control" || key === "Meta" || key === "Alt" || key === "Shift") return true;
+            // 剪贴板 / 系统级组合无法经 CDP 精确还原，跳过。
+            if (clipboardCombo(ev)) return true;
+            // 老数据里 Ctrl+V 退化成的单按 'v'（整段录制只有这一个按键）仍跳过。
             if (key === "v" && (prevKey === "Control" || soloV)) return true;
             return false;
         }
@@ -526,6 +584,11 @@
         function keyDispatchParams(ev, down) {
             const key = String(ev.key || "");
             const params = { type: down ? "keyDown" : "keyUp", key: key };
+            // 修饰键位掩码：组合键（Ctrl+A 等）精确还原的关键（老数据无修饰键 → 0）。
+            const mods = keyModifiers(ev);
+            if (mods) params.modifiers = mods;
+            // 优先使用录制时记下的物理 code（组合键更可靠），否则按 key 推导。
+            if (ev.code) params.code = ev.code;
             const special = {
                 "Enter": ["Enter", 13], "Backspace": ["Backspace", 8], "Tab": ["Tab", 9],
                 "Escape": ["Escape", 27], " ": ["Space", 32],
@@ -535,18 +598,26 @@
                 "PageUp": ["PageUp", 33], "PageDown": ["PageDown", 34],
             }[key];
             if (special) {
-                params.code = special[0];
+                if (!params.code) params.code = special[0];
                 params.windowsVirtualKeyCode = special[1];
-            } else if (/^[a-zA-Z]$/.test(key)) {
+            } else if (!params.code && /^[a-zA-Z]$/.test(key)) {
                 const up = key.toUpperCase();
                 params.code = "Key" + up;
                 params.windowsVirtualKeyCode = up.charCodeAt(0);
-            } else if (/^[0-9]$/.test(key)) {
+            } else if (!params.code && /^[0-9]$/.test(key)) {
                 params.code = "Digit" + key;
                 params.windowsVirtualKeyCode = key.charCodeAt(0);
+            } else if (!params.windowsVirtualKeyCode && ev.code) {
+                // 有录制 code 但推不出虚拟键码时，从常见 code 兜底推导。
+                const m = /^Key([A-Z])$/.exec(ev.code);
+                if (m) params.windowsVirtualKeyCode = m[1].charCodeAt(0);
+                else if (/^Digit\d$/.test(ev.code)) params.windowsVirtualKeyCode = ev.code.charCodeAt(5);
             }
             // 可打印字符由 keyDown 的 text 触发实际输入；keyUp 不带 text，避免重复输入。
-            if (down && key.length === 1 && key >= " ") params.text = key;
+            // 带 Ctrl/Meta/Alt 时不带 text（组合键不应插入字符）。
+            if (down && key.length === 1 && key >= " " && !(ev.ctrlKey || ev.metaKey || ev.altKey)) {
+                params.text = key;
+            }
             return params;
         }
         function saveRecording() {
@@ -974,3 +1045,78 @@
                 // 跨主机 WS 同步或页面自身流程管理，不在 storage 事件里处理，避免回环。
             } catch (err) { /* 外部写入脏数据不影响本页 */ }
         });
+
+        // ---- 配置备份 / 恢复 ----
+        function openBackup() {
+            $("toolMenu").classList.remove("open");
+            $("backupMask").classList.add("open");
+            const msg = $("backupMsg"); if (msg) { msg.style.display = "none"; msg.textContent = ""; }
+        }
+        function closeBackup() { $("backupMask").classList.remove("open"); }
+        function exportConfigBackup() {
+            const msg = $("backupMsg");
+            msg.style.display = "block";
+            msg.textContent = "正在导出…";
+            api("/api/config/export").then(data => {
+                const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = "cdp-manager-backup-" + new Date().toISOString().slice(0, 10) + ".json";
+                document.body.appendChild(a); a.click(); document.body.removeChild(a);
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+                msg.textContent = "已导出备份文件（含 " + Object.keys(data.data || {}).length + " 类配置）";
+            }).catch(e => { msg.textContent = "导出失败: " + e.message; });
+        }
+        function importConfigBackup(input) {
+            const msg = $("backupMsg");
+            msg.style.display = "block";
+            const file = input && input.files && input.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+                let parsed;
+                try { parsed = JSON.parse(reader.result); }
+                catch (e) { msg.textContent = "文件不是合法 JSON"; return; }
+                if (!parsed || parsed.format !== "cdp-manager-backup") {
+                    msg.textContent = "不是有效的配置备份文件";
+                    return;
+                }
+                msg.textContent = "正在导入…";
+                api("/api/config/import", { method: "POST", headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(parsed) }).then(r => {
+                    msg.textContent = "导入完成，已恢复: " + ((r.restored || []).join(", ") || "无") + "（刷新页面生效）";
+                    toast("配置已恢复，请刷新页面", "ok");
+                }).catch(e => { msg.textContent = "导入失败: " + e.message; });
+            };
+            reader.onerror = () => { msg.textContent = "读取文件失败"; };
+            reader.readAsText(file);
+            if (input) input.value = "";
+        }
+
+        // ---- 异常主动通知配置 ----
+        function openNotifyCfg() {
+            $("toolMenu").classList.remove("open");
+            $("notifyMask").classList.add("open");
+            api("/api/notify/config").then(cfg => {
+                $("notifyEnabled").checked = !!(cfg && cfg.enabled);
+                $("notifyUrl").value = (cfg && cfg.url) || "";
+                const evs = (cfg && cfg.events) || [];
+                $("notifyOom").checked = evs.indexOf("oom") >= 0;
+                $("notifyExit").checked = evs.indexOf("exit") >= 0;
+                $("notifyOffline").checked = evs.indexOf("offline") >= 0;
+            }).catch(e => toast("读取通知配置失败: " + e.message, "error"));
+        }
+        function closeNotifyCfg() { $("notifyMask").classList.remove("open"); }
+        function saveNotifyCfg() {
+            const events = [];
+            if ($("notifyOom").checked) events.push("oom");
+            if ($("notifyExit").checked) events.push("exit");
+            if ($("notifyOffline").checked) events.push("offline");
+            const payload = { enabled: $("notifyEnabled").checked, url: $("notifyUrl").value.trim(), events: events };
+            api("/api/notify/config", { method: "PUT", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload) }).then(() => {
+                closeNotifyCfg();
+                toast("通知配置已保存", "ok");
+            }).catch(e => toast("保存通知配置失败: " + e.message, "error"));
+        }

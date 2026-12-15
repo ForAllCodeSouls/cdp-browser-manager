@@ -176,6 +176,7 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 | `BROWSER_LAUNCHER` | `chrome` | browser 容器，新建弹窗的启动器下拉 | 是 |
 | `BROWSER_STEALTH` | `0` | browser 容器，新建弹窗的伪装复选框 | 是 |
 | `BROWSER_STEALTH_LANGUAGES` | `zh-CN,zh` | browser 容器，伪装语言偏好（`PYDOLL_STEALTH_LANGUAGES` 为兼容别名） | 是 |
+| `TZ` | 空（容器默认 UTC） | browser 容器，新建弹窗的时区下拉（IANA 名，如 `Asia/Shanghai`）；`start.sh` 校验 `/usr/share/zoneinfo/$TZ` 存在才 `export TZ`，否则告警并回落 UTC；镜像内置 `tzdata` | 是 |
 | `PROFILE_DIR` | 空 | browser 容器，持久目录挂载点，由实例配置决定 | 是 |
 | `PYDOLL_VERBOSE` | 空 | browser 容器，设 `1` 才看得到 pydoll 转发的 Chrome 原始输出 | 是 |
 | `SCHEDULE_SELF_BASE_URL` | `http://127.0.0.1:8000` | manager 进程（Compose environment），定时任务 stop 动作自调用地址 | 否 |
@@ -242,7 +243,7 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 - **低暴露抓包 + 暴露度体检（新增并列模式 `/quiet`，原有模式不变）**：实例详情栏「工具」组新增「低暴露抓包」按钮（也可直达 `/quiet?sid=&tid=`），打开独立页面——左侧网络请求列表（点一行用 `Network.getResponseBody` 读响应体），右侧按 DevTools 模式对比的暴露度卡片。WS 走 `/ws/inspect/{sid}/{tid}?domain=network-quiet`，**只启用 `Network.enable`**，不启用 `Runtime` / `Log` / `Console` / `Debugger`：`Runtime.enable` 会让 V8 inspector 为 console 参数构建预览、读取页面挂载的 getter（经典 CDP 检测探针），而纯 Network 域无此副作用，页面 JS 也没有标准 API 可查询「谁订阅了 Network 域」。`INSPECT_DOMAINS` 原有的 `network` / `console` / `performance` / `all` 四项**一字未动**，同屏整合页 `/devtools`、`D` 键、原生 DevTools 全部保持原样。
   - **体检是诚实推断，不是「检测通过」证明**：`GET /api/devtools/exposure`（可带 `?domain=` 过滤）只读返回各模式会启用哪些域、是否含 `Runtime.enable`、以及 `low` / `medium` / `high` 静态风险推断，每项带 `signals` 说明；`console_probe` 固定返回 `n/a`，明确告知后端无法代跑页面侧探针。无头渲染、IP 信誉、行为时序、TLS 指纹**不在**体检范围内。页面本身免鉴权（同 `/devtools`），实例列表 / WS / 体检 API 各自按凭据鉴权；票据、401 换票、断网文案复用 `00-shared.js`。
   - 自检：`python -m unittest test_quiet_mode -v`（29 项）锁定域契约 / 原有四项不变 / 风险纯函数 / 体检端点只读与 domain 过滤 / 页面静态契约 / 主面板并列入口；`python -m unittest discover -s . -p "test_*.py"` 与 `npm run test:ci` 全量回归。
-- **多语言（中 / 英 / 日，即时切换）**：顶栏工具栏「语言」下拉可切换界面语言，当前页**即时生效、无需刷新或重开窗口**，选择持久化到 localStorage（`cdpLang`）。采用 DOM 文本节点翻译 + MutationObserver 覆盖动态内容，切换后所有可见文案即时更新，不 reload 页面、不打断抓包或调试。字典已全量补齐（中文原文当 key 策略，**63 → 约 586 条**，en/ja）；运行时数据（实例名、日志、标签标题等）由 `data-i18n-raw` 标记保护，不会被误翻译。新增翻译：在 `app/static/js/01b-i18n-extra.js` 的 `Object.assign(I18N, { "中文原文": {en:"…", ja:"…"} })` 里加一条即可；动态插入且不该被翻译的内容，给容器加 `data-i18n-raw`。DevTools 侧 zh→zh-Hans 映射未变，老用户偏好不丢。
+- **多语言（中 / 英 / 日，即时切换）**：顶栏工具栏「语言」下拉可切换界面语言，当前页**即时生效、无需刷新或重开窗口**，选择持久化到 localStorage（`cdpLang`）。采用 DOM 文本节点翻译 + MutationObserver 覆盖动态内容，切换后所有可见文案即时更新，不 reload 页面、不打断抓包或调试。字典已全量补齐（中文原文当 key 策略，**63 → 约 630 条**，en/ja）；运行时数据（实例名、日志、标签标题等）由 `data-i18n-raw` 标记保护，不会被误翻译。新增翻译：在 `app/static/js/01b-i18n-extra.js` 的 `Object.assign(I18N, { "中文原文": {en:"…", ja:"…"} })` 里加一条即可；动态插入且不该被翻译的内容，给容器加 `data-i18n-raw`。DevTools 侧 zh→zh-Hans 映射未变，老用户偏好不丢。
 - **主题与快捷键**：顶栏工具菜单切换深色/浅色主题（存 localStorage）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
 - **面板偏好跨主机同步（2026-12-01 新增）**：主题、语言、主机筛选、分组折叠四类 UI 偏好不再只存本地——任一面板切换后推送到本机 + 所有已连远端，另一端即时应用（`applyingRemotePrefs` 防 A→B→A 回环）。服务端 `/api/prefs` 用独立 rev 做 last-write-wins，字段白名单校验；与监控勾选共用 `/ws/state` 广播和 5 秒 pull 兜底，断线重连后状态收敛。
 - **状态通道心跳与增量 pull（2026-12-01 新增）**：`/ws/state` 每 25 秒发一次应用层 ping，前端回 pong；客户端静默断连（网络切换/休眠）连续 3 次超时才判死清理，避免僵尸连接占用资源。`GET /api/monitor/sids?rev=N` 与 `/api/prefs?rev=N` 在无变化时只回 `{"unchanged":true,rev}`，省去多主机 N×M 轮询的整份数据传输。
@@ -256,17 +257,23 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
   - **面板静态资源免鉴权（必须）**：`/static/js/*.js` 与 `/static/panel.css` 由 `<script>`/`<link>` 加载，浏览器无法给这类请求加 `X-API-Key` 头，因此按 GET 放行（纯前端代码，不含数据或凭据，与 noVNC/DevTools 静态资源同理）。若把它们收进鉴权，设置 `API_KEY` 后首页 HTML 虽能打开，脚本却全部 401 → 密钥输入 UI（`showKeyMask` 在 `02-core.js`）无法初始化 → **面板白屏且无处输密钥**。`auth_exempt` 已明确放行 `/static/`（仅 GET），数据 / 命令通道 `/api/*`、`/json/*`、各 WS 仍一律鉴权。
 - **无障碍与响应式（2026-12-02 续）**：浅色主题新增侧栏头部专用变量 `--side-head-bg`（深/浅两套），侧栏头部不再突兀；语言下拉、抓屏地址栏、画面 canvas 补 `:focus-visible` 焦点环（键盘可达）；顶栏图标按钮补透明命中区，可点范围放大到 40px 以上；新增 640px 以下单列布局，手机宽度下侧栏与详情不再挤压错行。
 - **批量执行 JavaScript**：对所有实例当前标签页并发生发同一段 `Runtime.evaluate`，逐条显示成功值与错误
+- **批量打开网址**：填一个网址，对当前已打开画面的实例（首个标签页）并发 `Page.navigate`；裸域名自动补 `https://`，逐条汇总成功 / 失败及原因
+- **实例搜索与筛选**：侧栏搜索框按显示名 / 备注 / sid / 目录名 / 主机名 / 标签 / 端口过滤（空格分词 AND），与主机筛选叠加，× 一键清空；纯本地临时筛选，不持久化、不同步
+- **实例重命名与备注**：详情栏「重命名」给实例设显示名（≤48 字，留空显示 sid 前 8 位）与备注（≤200 字），列表卡片与详情栏优先显示名称并展示备注；只改显示层，不影响浏览器数据与目录名。存 `DATA_DIR/instance_meta.json`（`GET/PUT /api/instance/{sid}/meta`）
+- **时区一致化**：新建弹窗可选 IANA 时区（留空跟随容器默认 UTC），启动层注入 `TZ` 环境变量 + 容器 label `cdp.browser.timezone`，重启 manager 后按 label 还原；选择记忆在本地并写入实例模板；非默认时区的实例在详情栏显示；镜像已装 `tzdata`，`start.sh` 校验时区文件存在性，缺失告警并回落 UTC。创建后不可更改（需重建实例）
+- **异常主动通知（Webhook）**：在「工具 → 异常通知」填 `http(s)://` 地址并勾选订阅事件，实例 OOM（`oom`）、意外退出（`exit`）、远端主机离线（`offline`）时后台线程 POST JSON（`{event, sid, detail, ts, source}`）到该地址；同一事件键 5 分钟冷却去重；配置存 `DATA_DIR/notify_config.json`（`GET/PUT /api/notify/config`）
+- **配置一键备份 / 恢复**：在「工具 → 配置备份/恢复」导出操作审计、标签、脚本片段库、模板、定时任务、录制、注入脚本、实例显示名/备注、通知配置为单个 JSON 下载；导入校验 `format`/`version`，只恢复白名单键且只接受 list/dict，脏值跳过并汇总结果；不含浏览器数据、实例列表与密钥（`GET /api/config/export`、`POST /api/config/import`）
 - **脚本片段库**：保存常用 JS 片段，一键载入到批量执行或 CDP 控制台
-- **实例配置模板**：把内核、目录模式、画质、代理等保存成模板，一键回填到新建弹窗
+- **实例配置模板**：把内核、启动器、伪装、时区、目录模式、画质、代理等保存成模板，一键回填到新建弹窗
 - **定时任务**：按间隔（最小 60 秒）定时执行 JS 或停止指定实例，记录上次运行时间，可启停
 - **操作审计日志**：语义化记录创建/停止/打标签等写操作（时间、动作、sid、主机、详情），最近 2000 条，可清空
 - **资源监控**：逐实例容器实时 CPU / 内存占用与进度条
-- **操作录制回放**：录制画面上的点击与按键序列，保存后选实例回放（点击通过 `elementFromPoint` 近似还原到页面对应位置）。录制时若含 `Ctrl+V` / 输入法组合输入会提示无法完整录制；回放自动跳过无法回放的按键并提示「已跳过 N 个无法回放的按键」，结果与预期不符时能看懂原因；按键经 CDP `Input.dispatchKeyEvent`（keyDown→keyUp）下发，组合键暂不支持精确回放（老录制数据未记录修饰键，按键按单键下发）
+- **操作录制回放**：录制画面上的点击与按键序列，保存后选实例回放（点击通过 `elementFromPoint` 近似还原到页面对应位置）。按键经 CDP `Input.dispatchKeyEvent`（keyDown→keyUp）下发，录制时记下 `shiftKey` 与物理 `code`，回放带 `modifiers` 位掩码（Alt=1 / Ctrl=2 / Meta=4 / Shift=8），**Ctrl / Alt / Meta / Shift 组合键（如 Ctrl+A、Ctrl+Z、Alt+方向键）可精确回放**；剪贴板组合（Ctrl/Cmd+C/V/X）、独立修饰键、`Process` 等系统键、退化后的单独 `v` 自动跳过并提示「已跳过 N 个无法回放的按键」，结果与预期不符时能看懂原因
 - **每实例独立代理**：新建弹窗填 `http://` / `https://` / `socks5://` / `socks4://` 代理地址，仅对当前实例生效；需重建浏览器镜像才能加载新参数
 - **只读分享水印**：分享观看页大画面叠加时间戳水印，防止截屏转播无法追溯
 - **主题与快捷键**：顶栏工具菜单切换深色/浅色主题（存 localStorage）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
 
-新增 API（均需 API_KEY）：`/api/audit`、`/api/tags`、`/api/snippets`、`/api/templates`、`/api/recordings`、`/api/schedules`、`/api/batch/exec`、`/api/metrics`，以及 WS `/ws/inspect/{sid}/{tid}?domain=network|network-quiet|console|performance|all`（保留给脚本注入/批量执行等主应用功能；`network-quiet` 为新增低暴露抓包模式，见上；开发者工具本身走原生 DevTools 的同源代理）。另有只读体检端点 `GET /api/devtools/exposure`（可带 `?domain=` 过滤，返回各模式的 CDP 域配置与静态风险推断）。
+新增 API（均需 API_KEY）：`/api/audit`、`/api/tags`、`/api/snippets`、`/api/templates`、`/api/recordings`、`/api/schedules`、`/api/batch/exec`（支持 `Runtime.evaluate` 与 `Page.navigate`）、`/api/metrics`、`/api/instance/{sid}/meta`（GET/PUT 显示名与备注）、`/api/notify/config`（GET/PUT 异常通知配置）、`/api/config/export`（GET）、`/api/config/import`（POST，校验 format/version 与键白名单），以及 WS `/ws/inspect/{sid}/{tid}?domain=network|network-quiet|console|performance|all`（保留给脚本注入/批量执行等主应用功能；`network-quiet` 为新增低暴露抓包模式，见上；开发者工具本身走原生 DevTools 的同源代理）。另有只读体检端点 `GET /api/devtools/exposure`（可带 `?domain=` 过滤，返回各模式的 CDP 域配置与静态风险推断）。
 
 ### CDP 脚本注入
 
@@ -709,17 +716,19 @@ uvicorn main:app --host 0.0.0.0 --port 8000 --ws websockets-sansio
 改完代码可以先在本地跑一遍静态检查，确认没有低级错误再提交：
 
 ```bash
-python -m py_compile app/main.py app/devtools_core.py app/store_core.py app/scripts_core.py app/schedules_core.py app/hosts_core.py app/share_core.py app/scripts_builtin.py app/stealth.py app/monitor_core.py app/deps.py   # 后端语法（含全部拆分模块）
+python -m py_compile app/*.py                      # 后端语法（含全部拆分模块与 features_core）
 python -m unittest discover -s . -p "test_*.py"  # 全部 Python 测试（含 monitor/prefs 同步、WS 心跳、增量 pull、回放健壮性）
 python test_multihost.py                          # 多主机/鉴权自测（纯逻辑；装了 fastapi+httpx 会连 mock 远端跑完整集成测试）
 node test_devtools_ui.js                          # 原生 DevTools 入口/URL/语言热切换自检（需 npm i jsdom）
 node test_monitor_sync_ui.js                      # 监控勾选跨主机同步自检
 node test_prefs_sync_ui.js                        # 面板偏好跨主机同步 + WS 心跳回 pong 自检
 node test_tickets_ui.js                           # 密钥票据化前端逻辑自检（票据优先、回退 key）
+node test_instance_search_replay.js              # 实例搜索/重命名备注 + 组合键精确回放自检
+node test_timezone_ui.js                         # 时区选择/记忆/提交/模板/详情展示自检
 python -m unittest test_state_ws_heartbeat -v      # WS 心跳/增量 pull 契约（含在上条 discover 中）
 python -m unittest test_audit_middleware -v        # 写操作审计全覆盖契约（含在上条 discover 中）
 python -m unittest test_dt_persist -v              # DevTools 缓存落盘契约（含在上条 discover 中）
-npm run test:ci                                   # 一键跑全部 10 个 jsdom 套件（= npm test，CI frontend-tests job 也用它）
+npm run test:ci                                   # 一键跑全部 15 个 jsdom 套件（= npm test，CI frontend-tests job 也用它）
 node test_e2e_browser.js                          # 真浏览器 E2E 烟测（需 playwright-core + Edge/Chrome）
 node test_e2e_multihost.js                        # 真浏览器双面板跨主机 E2E（需 playwright-core + Edge/Chrome）
 bash -n start.sh upgrade.sh                       # 启动/升级脚本
@@ -731,7 +740,7 @@ curl -fsS http://127.0.0.1:8000/api/health        # 启动后探针
 > 因此 DevTools 纯逻辑拆到 `app/devtools_core.py` 后断言仍然有效。Dockerfile 用 `COPY app/ /app/`，
 > 新模块随 manager 镜像一起部署，启动命令仍为 uvicorn（镜像 CMD 已显式 `--ws websockets-sansio`）。
 >
-> **CI 门禁**：`.github/workflows/docker-build.yml` 的 `frontend-tests` job 会在每次 push 用 Node 22 + `npm ci` 跑 `npm run test:ci`（10 个 jsdom 套件），与 Python 测试、manager smoke、浏览器库测试并列。`test_e2e_browser.js` / `test_e2e_multihost.js` 需真浏览器与 playwright-core，不在该 job 范围。`multihost-tests` job 按 `requirements.lock` 带 hash 安装（与生产镜像同一份 lock），`httpx` 单独一步安装——因为 lock 里的 `--hash` 会让 pip 隐式进入 `--require-hashes` 模式，无 hash 的包不能拼在同一条命令里。
+> **CI 门禁**：`.github/workflows/docker-build.yml` 的 `frontend-tests` job 会在每次 push 用 Node 22 + `npm ci` 跑 `npm run test:ci`（15 个 jsdom 套件），与 Python 测试、manager smoke、浏览器库测试并列。`test_e2e_browser.js` / `test_e2e_multihost.js` 需真浏览器与 playwright-core，不在该 job 范围。`multihost-tests` job 按 `requirements.lock` 带 hash 安装（与生产镜像同一份 lock），`httpx` 单独一步安装——因为 lock 里的 `--hash` 会让 pip 隐式进入 `--require-hashes` 模式，无 hash 的包不能拼在同一条命令里。
 > 依赖安装：镜像与 CI 均按 `requirements.lock` 精确安装（本地建议 `pip install -r requirements.lock` 与镜像保持一致）；
 > `test_module_boundaries.py` 锁定模块导入兼容契约（含在 discover 中）。
 

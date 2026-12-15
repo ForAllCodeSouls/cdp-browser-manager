@@ -3,7 +3,7 @@
  * 覆盖：
  *   R4-03 断网文案归一化（errText + toast 出口，业务 detail 不丢）
  *   R4-04 toast aria-live / role=alert
- *   R4-05 18 个 mask 的 dialog 语义 + Esc 在输入框内仍可关最上层 + 焦点归还
+ *   R4-05 19 个 mask 的 dialog 语义 + Esc 在输入框内仍可关最上层 + 焦点归还
  *   R4-08 401 换票慢于总超时时重试不被已 abort 的 signal 立即打断
  *   R4-09 storage 事件跨标签同步内存态且不回写 localStorage
  * 运行：node test_r4_fixes.js
@@ -87,7 +87,7 @@ function fireStorage(w, key, newValue) {
   {
     const w = makeDom();
     const masks = w.document.querySelectorAll(".mask");
-    eq(masks.length, 18, "共 18 个 mask");
+    eq(masks.length, 22, "共 22 个 mask（含新增批量打开网址、重命名、配置备份、异常通知弹窗）");
     let allDialog = true;
     masks.forEach(m => {
       if (m.getAttribute("role") !== "dialog" || m.getAttribute("aria-modal") !== "true") allDialog = false;

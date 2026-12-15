@@ -3095,6 +3095,153 @@ class BodyLimitAndConfigParsingTests(unittest.TestCase):
             self.assertEqual(main.get_global_vnc_refresh(), "standard")
 
 
+class NewFeaturesTests(unittest.TestCase):
+    """新增功能回归：实例显示名/备注、异常通知配置、配置备份/恢复。"""
+
+    @classmethod
+    def setUpClass(cls):
+        if not HAS_TESTCLIENT:
+            raise unittest.SkipTest("需要 fastapi + httpx")
+        cls.client = TestClient(main.app, raise_server_exceptions=False)
+
+    def setUp(self):
+        import app.store_core as sc
+        self.tmp = Path(tempfile.mkdtemp(prefix="cdpmgr-feat-"))
+        self._patch = patch.dict(main.STORE_FILES,
+                                 {k: self.tmp / ("%s.json" % k) for k in sc.STORE_FILES})
+        self._patch.start()
+        self._inst_bak = dict(main.INSTANCES)
+        main.INSTANCES.clear()
+        main.INSTANCES["sid1"] = {"sid": "sid1", "status": "running",
+                                  "container_id": "c1", "debug_port": 9222}
+
+    def tearDown(self):
+        self._patch.stop()
+        main.INSTANCES.clear()
+        main.INSTANCES.update(self._inst_bak)
+
+    # ---- 实例显示名 / 备注 ----
+    def test_meta_put_get_and_sanitize(self):
+        r = self.client.put("/api/instance/sid1/meta",
+                            json={"name": "  我的店铺\n", "note": "重要"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["name"], "我的店铺")  # 首尾空白与控制字符被清洗
+        r = self.client.get("/api/instance/sid1/meta")
+        self.assertEqual(r.json()["note"], "重要")
+
+    def test_meta_nonexistent_instance_404(self):
+        r = self.client.put("/api/instance/nope/meta", json={"name": "x"})
+        self.assertEqual(r.status_code, 404)
+
+    def test_meta_len_limit(self):
+        r = self.client.put("/api/instance/sid1/meta", json={"name": "A" * 200})
+        self.assertEqual(len(r.json()["name"]), 48)
+
+    def test_meta_clear_removes_record(self):
+        self.client.put("/api/instance/sid1/meta", json={"name": "x", "note": "y"})
+        self.client.put("/api/instance/sid1/meta", json={"name": "", "note": ""})
+        saved = json.loads((self.tmp / "instance_meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved, {})
+
+    # ---- 异常通知配置 ----
+    def test_notify_url_scheme_guard(self):
+        r = self.client.put("/api/notify/config",
+                            json={"enabled": True, "url": "file:///etc/passwd", "events": ["oom"]})
+        self.assertEqual(r.status_code, 400)
+
+    def test_notify_event_whitelist(self):
+        r = self.client.put("/api/notify/config",
+                            json={"enabled": True, "url": "https://h/x",
+                                  "events": ["oom", "exit", "bogus"]})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["events"], ["oom", "exit"])
+
+    def test_notify_roundtrip(self):
+        self.client.put("/api/notify/config",
+                        json={"enabled": True, "url": "https://h/x", "events": ["offline"]})
+        self.assertEqual(self.client.get("/api/notify/config").json()["events"], ["offline"])
+
+    # ---- 配置备份 / 恢复 ----
+    def test_config_export_import_roundtrip(self):
+        (self.tmp / "snippets.json").write_text(
+            json.dumps([{"id": "s1", "name": "片段", "code": "return 1"}]), encoding="utf-8")
+        backup = self.client.get("/api/config/export").json()
+        self.assertEqual(backup["format"], "cdp-manager-backup")
+        self.assertEqual(backup["data"]["snippets"][0]["id"], "s1")
+        (self.tmp / "snippets.json").write_text("[]", encoding="utf-8")
+        r = self.client.post("/api/config/import", json=backup)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("snippets", r.json()["restored"])
+        self.assertEqual(json.loads((self.tmp / "snippets.json").read_text())[0]["id"], "s1")
+
+    def test_config_import_reject_bad_format(self):
+        r = self.client.post("/api/config/import", json={"format": "wrong"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_config_import_skips_dirty_values(self):
+        payload = {"format": "cdp-manager-backup", "version": 1,
+                   "data": {"snippets": "not-a-list", "tags": 42}}
+        r = self.client.post("/api/config/import", json=payload)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["restored"], [])
+
+    def test_config_import_reject_future_version(self):
+        payload = {"format": "cdp-manager-backup", "version": 999, "data": {}}
+        r = self.client.post("/api/config/import", json=payload)
+        self.assertEqual(r.status_code, 400)
+
+    # ---- 批量打开网址（batch/exec 扩展 Page.navigate） ----
+    def test_batch_navigate_normalizes_url(self):
+        seen = {}
+
+        def fake_cdp(sid, tid, method, params):
+            seen["call"] = (sid, tid, method, params)
+            return {"frameId": "f1"}
+
+        with patch.object(main, "cdp_command", fake_cdp):
+            r = self.client.post("/api/batch/exec", json={
+                "targets": [{"sid": "sid1", "tid": "t1"}],
+                "method": "Page.navigate", "params": {"url": "example.com"},
+            })
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["results"][0]["ok"])
+        self.assertEqual(seen["call"][2], "Page.navigate")
+        self.assertEqual(seen["call"][3]["url"], "https://example.com")
+
+    def test_batch_navigate_requires_url(self):
+        r = self.client.post("/api/batch/exec", json={
+            "targets": [], "method": "Page.navigate", "params": {"url": "  "}})
+        self.assertEqual(r.status_code, 400)
+
+    def test_batch_exec_rejects_unknown_method(self):
+        r = self.client.post("/api/batch/exec", json={
+            "targets": [], "method": "Page.close", "params": {}})
+        self.assertEqual(r.status_code, 400)
+
+    # ---- 异常主动通知发送 ----
+    def test_notify_event_respects_config_and_dedupes(self):
+        import app.features_core as fc
+        self.client.put("/api/notify/config", json={
+            "enabled": True, "url": "https://hooks.example.com/x", "events": ["oom"]})
+        sent = []
+        with patch.object(fc, "_post_webhook", lambda url, payload: sent.append((url, payload))):
+            fc._notify_last.clear()
+            self.assertTrue(main.notify_event("oom", "sid1", "OOM"))
+            self.assertFalse(main.notify_event("oom", "sid1", "dup"))   # 冷却去重
+            self.assertFalse(main.notify_event("exit", "sid1", "x"))    # 未订阅
+            self.assertFalse(main.notify_event("bogus", "sid1", "x"))   # 非白名单
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][1]["event"], "oom")
+
+    def test_notify_event_disabled_sends_nothing(self):
+        import app.features_core as fc
+        sent = []
+        with patch.object(fc, "_post_webhook", lambda url, payload: sent.append((url, payload))):
+            fc._notify_last.clear()
+            self.assertFalse(main.notify_event("oom", "sid1", "x"))
+        self.assertEqual(sent, [])
+
+
 if __name__ == "__main__":
     print("集成测试:", "启用" if HAS_TESTCLIENT else "跳过（本地缺少 fastapi/httpx）")
     unittest.main(verbosity=2)

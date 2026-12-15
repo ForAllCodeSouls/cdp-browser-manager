@@ -356,6 +356,130 @@ class NewInstanceApiTests(unittest.TestCase):
         self.assertTrue(sent["payload"]["browser_stealth"], "远端转发要把伪装开关一起带过去")
 
 
+# --------------------------------------------------------------- 后端：时区一致化
+class TimezoneTests(unittest.TestCase):
+    """启动层 TZ：白名单归一化、环境变量/label 下发、重启还原。"""
+
+    def test_normalize_valid(self):
+        norm = APPMain.normalize_timezone
+        for tz in ("Asia/Shanghai", "UTC", "Etc/GMT+8", "America/Argentina/Buenos_Aires"):
+            self.assertEqual(norm(tz), tz)
+        self.assertEqual(norm("  Asia/Tokyo  "), "Asia/Tokyo")
+
+    def test_normalize_rejects_unsafe(self):
+        norm = APPMain.normalize_timezone
+        for bad in ("", None, "../etc/passwd", "/etc/passwd", "Asia//Shanghai",
+                    "Asia/Shang hai", "Asia/Shang\nhai", "a" * 49, "Asia/Shanghai;ls",
+                    "Asia/Shanghai\x00", "$(id)"):
+            self.assertEqual(norm(bad), "", repr(bad))
+
+    def _capture(self, **kwargs):
+        captured = {}
+
+        def fake_run(image, **kw):
+            captured["env"] = kw.get("environment")
+            captured["labels"] = kw.get("labels")
+            c = mock.MagicMock()
+            c.id, c.name, c.status = "cid-tz", "cdpb-tz", "created"
+            return c
+
+        with mock.patch.object(APPMain, "ensure_image_available"), \
+                mock.patch.object(APPMain, "collect_used_ports",
+                                  return_value={"debug": set(), "vnc": set(), "novnc": set()}), \
+                mock.patch.object(APPMain, "manager_network", return_value=""), \
+                mock.patch.object(APPMain.client.containers, "run", side_effect=fake_run):
+            info = APPMain.start_browser_instance("sid-tz-test", **kwargs)
+        APPMain.INSTANCES.pop("sid-tz-test", None)
+        return captured, info
+
+    def test_timezone_injected_env_label_info(self):
+        captured, info = self._capture(browser_mode="headless", timezone="Asia/Shanghai")
+        self.assertEqual(captured["env"]["TZ"], "Asia/Shanghai")
+        self.assertEqual(captured["labels"][APPMain.BROWSER_TIMEZONE_LABEL], "Asia/Shanghai")
+        self.assertEqual(info["timezone"], "Asia/Shanghai")
+
+    def test_timezone_default_omits_env(self):
+        captured, info = self._capture(browser_mode="headless")
+        self.assertNotIn("TZ", captured["env"], "留空时不注入 TZ，沿用容器默认（UTC）")
+        self.assertEqual(captured["labels"][APPMain.BROWSER_TIMEZONE_LABEL], "")
+        self.assertEqual(info["timezone"], "")
+
+    def test_timezone_invalid_dropped(self):
+        captured, info = self._capture(browser_mode="headless", timezone="../bad")
+        self.assertNotIn("TZ", captured["env"])
+        self.assertEqual(info["timezone"], "")
+
+    def _restore_with(self, labels):
+        c = mock.MagicMock()
+        c.labels = labels
+        c.id, c.name, c.status = "cid-restore-tz", "cdpb-restore-tz", "running"
+        c.attrs = {"NetworkSettings": {"Ports": {}}}
+        ports = {"debug_port": 9222, "vnc_port": 5900, "novnc_port": 6080}
+        with mock.patch.object(APPMain.client.containers, "list", return_value=[c]), \
+                mock.patch.object(APPMain, "parse_ports", return_value=ports), \
+                mock.patch.object(APPMain, "container_created_at", return_value=1.0), \
+                mock.patch.object(APPMain, "get_global_vnc_refresh", return_value="standard"):
+            APPMain.restore_instances()
+        return APPMain.INSTANCES.pop("sid-restore", None)
+
+    def test_restores_timezone_from_label(self):
+        item = self._restore_with({
+            "cdp.sid": "sid-restore",
+            APPMain.BROWSER_MODE_LABEL: "headless",
+            APPMain.BROWSER_TIMEZONE_LABEL: "Europe/Berlin",
+        })
+        self.assertEqual(item["timezone"], "Europe/Berlin")
+
+    def test_old_container_timezone_empty(self):
+        item = self._restore_with({"cdp.sid": "sid-restore", APPMain.BROWSER_MODE_LABEL: "full"})
+        self.assertEqual(item["timezone"], "")
+
+    def test_new_instance_api_forwards_timezone(self):
+        captured = {}
+
+        def fake_start(*args, **kwargs):
+            captured["kwargs"] = kwargs
+            return {"sid": "sid-tz-api", "debug_port": 9222, "browser_mode": "headless",
+                    "cdp_ready": False, "timezone": kwargs.get("timezone", "")}
+
+        client = TestClient(APPMain.app)
+        with mock.patch.object(APPMain, "start_browser_instance", side_effect=fake_start):
+            r = client.post("/instance/new", json={
+                "browser_mode": "headless", "timezone": "Asia/Shanghai"})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(captured["kwargs"]["timezone"], "Asia/Shanghai")
+            # 非法时区不报错，静默落回「跟随容器默认」
+            r = client.post("/instance/new", json={
+                "browser_mode": "headless", "timezone": "/etc/passwd"})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(captured["kwargs"]["timezone"], "")
+
+    def test_remote_forwards_timezone(self):
+        sent = {}
+
+        def fake_remote(host, path, method="GET", payload=None, timeout=30.0):
+            sent["payload"] = payload
+            return 200, b'{"sid": "remote-sid"}', "application/json"
+
+        host = {"id": "h1", "name": "H1", "base": "http://10.0.0.9:8000", "key": ""}
+        client = TestClient(APPMain.app)
+        with mock.patch.object(APPMain, "get_remote", return_value=host), \
+                mock.patch.object(APPMain, "remote_request", side_effect=fake_remote), \
+                mock.patch.object(APPMain, "remote_view", return_value={"sid": "remote-sid"}):
+            r = client.post("/instance/new", json={"host": "h1", "timezone": "Asia/Tokyo"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(sent["payload"]["timezone"], "Asia/Tokyo")
+
+    def test_start_sh_validates_timezone_against_zoneinfo(self):
+        src = _read("start.sh")
+        self.assertIn("/usr/share/zoneinfo/$TZ", src)
+        self.assertIn("export TZ", src)
+
+    def test_browser_dockerfiles_install_tzdata(self):
+        for name in ("Dockerfile.browser", "Dockerfile.browser-headless"):
+            self.assertIn("tzdata", _read(name), name + " 需要 tzdata 才能识别 TZ")
+
+
 # --------------------------------------------------------------- start.sh
 class StartScriptLauncherTests(unittest.TestCase):
     @classmethod

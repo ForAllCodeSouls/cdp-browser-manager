@@ -245,6 +245,36 @@
         }
         .host-filter button:hover:not(.on) { color: var(--text); border-color: #3c435a; }
         .host-filter button.on { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+        /* 实例搜索框：紧贴主机筛选下方，浅底圆角，聚焦时用强调色描边。 */
+        .instance-search-wrap {
+            position: relative;
+            display: flex; align-items: center;
+            margin: 8px 12px; gap: 6px;
+        }
+        .instance-search-wrap .ico {
+            width: 14px; height: 14px; flex: none;
+            color: var(--muted); fill: none; stroke: currentColor; stroke-width: 1.8;
+        }
+        .instance-search {
+            flex: 1; min-width: 0;
+            padding: 6px 26px 6px 8px;
+            font-size: 12px; font-family: inherit;
+            border: 1px solid var(--border); border-radius: var(--radius);
+            background: var(--surface-2); color: var(--text);
+            transition: border-color .14s, box-shadow .14s;
+        }
+        .instance-search:focus {
+            outline: none; border-color: var(--accent);
+            box-shadow: 0 0 0 2px var(--accent-soft);
+        }
+        .instance-search::placeholder { color: var(--muted); opacity: .75; }
+        .instance-search-clear {
+            position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
+            border: none; background: none; color: var(--muted);
+            font-size: 16px; line-height: 1; cursor: pointer; padding: 2px 4px;
+            display: none;
+        }
+        .instance-search-clear:hover { color: var(--text); }
         .item {
             padding: 12px 14px;
             border-bottom: 1px solid var(--border-soft);
@@ -531,6 +561,11 @@
         .dev-code { width: 100%; min-height: 140px; font: 13px/1.6 ui-monospace, monospace;
             background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
             border-radius: 8px; padding: 10px 12px; resize: vertical; }
+        .batch-url-input { width: 100%; font: 13px/1.6 ui-monospace, monospace;
+            background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+            border-radius: 8px; padding: 10px 12px; }
+        .batch-url-input:focus { outline: none; border-color: var(--accent);
+            box-shadow: 0 0 0 2px var(--accent-soft); }
         .dev-result { margin-top: 10px; max-height: 180px; overflow: auto; font: 12px/1.6 ui-monospace,
             monospace; white-space: pre-wrap; word-break: break-all; background: var(--surface-2);
             border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
@@ -1193,6 +1228,14 @@
         .disclaimer-note:hover { background: rgba(247, 185, 85, .13); }
         /* 实例卡片：sid 更清晰、状态徽章更立体、hover 与选中更分明 */
         .item .sid { letter-spacing: .2px; }
+        /* 重命名后的显示名：比 sid 更醒目，短 sid 作为副标识弱化显示。 */
+        .inst-name { font-weight: 600; color: var(--text); font-family: var(--font-sans, inherit); }
+        .sid-short { color: var(--muted); font-family: ui-monospace, monospace;
+            font-size: 11px; font-weight: 400; margin-left: 5px; }
+        .detail .sid-short { font-size: 11px; font-weight: 400; color: var(--muted); }
+        .item .sid .sid-short { font-size: 11px; font-weight: 400; }
+        .item.active .sid .sid-short { color: var(--muted); }
+        .meta-edit-btn { margin-left: 4px; padding: 1px 6px; font-size: 11px; }
         .item:hover { background: var(--surface-2); }
         .item.active { box-shadow: inset 3px 0 0 var(--accent), 0 1px 10px var(--accent-soft); }
         .badge {

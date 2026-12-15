@@ -51,6 +51,16 @@ fi
 #   chrome    : 本脚本加 WebRTC 参数，并用 chrome_stealth.py 写 Preferences
 # 两者效果一致：WebRTC 防泄漏 + DNT + zh-CN 语言偏好。默认关闭，历史行为不变。
 BROWSER_STEALTH="${BROWSER_STEALTH:-0}"
+# 时区一致化：manager 可经 TZ 环境变量注入时区（如 Asia/Shanghai），页面 Intl 与
+# Date 都会跟随。镜像装有 tzdata 才能真正生效；缺失时明确告警而不是静默回落 UTC。
+if [ -n "${TZ:-}" ]; then
+    if [ -f "/usr/share/zoneinfo/$TZ" ]; then
+        export TZ
+        echo "=== timezone: TZ=$TZ ==="
+    else
+        echo "WARN: TZ=$TZ 但镜像缺少 /usr/share/zoneinfo/$TZ（未安装 tzdata？），将回落 UTC" >&2
+    fi
+fi
 case "$BROWSER_STEALTH" in
     1|true|TRUE|yes|on) BROWSER_STEALTH=1 ;;
     *) BROWSER_STEALTH=0 ;;

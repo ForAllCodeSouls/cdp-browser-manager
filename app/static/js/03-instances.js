@@ -165,6 +165,29 @@
             if (box) writeStealthPref(box.checked);
         }
 
+        // ---- 时区选择 ----
+        // 启动层注入 TZ 环境变量，范围与后端 normalize_timezone 同口径（IANA 名）。
+        // 同伪装一样记在 localStorage：下次打开新建弹窗沿用上次的选择。
+        const TZ_KEY = CDMP_CONST.STORAGE.createTimezone;
+        const TZ_RE = /^[A-Za-z0-9_+-]+(\/[A-Za-z0-9_+-]+){0,2}$/;
+        function tzValid(v) {
+            const tz = String(v || "").trim();
+            return !tz || (tz.length <= 48 && tz.indexOf("..") < 0 && tz.charAt(0) !== "/" && TZ_RE.test(tz));
+        }
+        function readTimezonePref() {
+            try {
+                const v = localStorage.getItem(TZ_KEY) || "";
+                return tzValid(v) ? v : "";
+            } catch (e) { return ""; }
+        }
+        function writeTimezonePref(v) {
+            try { localStorage.setItem(TZ_KEY, tzValid(v) ? String(v || "").trim() : ""); } catch (e) {}
+        }
+        function onTimezoneChange() {
+            const sel = $("createTimezone");
+            if (sel) writeTimezonePref(sel.value);
+        }
+
         // ---- 新建实例弹窗 ----
         // 从哪个分组点 +，就只能建哪类实例：temp=临时目录；persist=持久目录（新建或复用）。
         function openCreate(group) {
@@ -192,6 +215,13 @@
             // 每次打开都回填上次勾选的状态（两种启动器共用同一个记忆）。
             const stealthBox = $("createStealth");
             if (stealthBox) stealthBox.checked = readStealthPref();
+            // 时区下拉回填上次选择；存的值不在当前选项里（旧版本/被篡改）时回落默认项。
+            const tzSel = $("createTimezone");
+            if (tzSel) {
+                const wantTz = readTimezonePref();
+                const has = Array.prototype.some.call(tzSel.options || [], o => o.value === wantTz);
+                tzSel.value = has ? wantTz : "";
+            }
             $("createMask").classList.add("open");
         }
         function closeCreate() { $("createMask").classList.remove("open"); }
@@ -285,6 +315,10 @@
             const browserLauncher = $("createLauncher") ? $("createLauncher").value : "chrome";
             // 伪装与启动器无关：两种启动器都由 start.sh 落地，老索引页没有复选框时落到 false。
             const wantStealth = !!($("createStealth") && $("createStealth").checked);
+            // 时区：只接受合法 IANA 名，非法值按「跟随容器默认」处理；记住本次选择。
+            const tzRaw = $("createTimezone") ? $("createTimezone").value : "";
+            const wantTz = tzValid(tzRaw) ? String(tzRaw || "").trim() : "";
+            writeTimezonePref(wantTz);
             const createHost = $("createHost") ? $("createHost").value : CDMP_CONST.HOST_LOCAL;
             setBusy(true);
             const btn = $("btnConfirmCreate");
@@ -325,6 +359,7 @@
                             browser_mode: browserMode,
                             browser_launcher: browserLauncher,
                             browser_stealth: wantStealth,
+                            timezone: wantTz,
                             // VNC 刷新档全局统一，服务端用持久化的档位创建，不再随请求传。
                             host: createHost,
                             proxy: ($("createProxy") ? $("createProxy").value.trim() : ""),

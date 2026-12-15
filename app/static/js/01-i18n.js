@@ -208,6 +208,9 @@
         // 实例列表按主机筛选：all / local / 远端 host id，持久化到 localStorage
         const HOST_FILTER_KEY = CDMP_CONST.STORAGE.hostFilter;
         let hostFilter = "all";
+        // 实例列表搜索关键字：纯本地临时筛选，不进跨主机偏好同步。
+        const INSTANCE_SEARCH_KEY = CDMP_CONST.STORAGE.instanceSearch;
+        let instanceSearch = "";
         // 监控主面板：{sid: {ws, canvas, gen, tid, host}}，勾选列表与面板开关都持久化
         const MONITOR_KEY = CDMP_CONST.STORAGE.monitorSids;
         const MONITOR_VIEW_KEY = CDMP_CONST.STORAGE.monitorView;
