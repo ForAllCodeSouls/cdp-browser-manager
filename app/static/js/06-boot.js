@@ -1120,3 +1120,286 @@
                 toast("通知配置已保存", "ok");
             }).catch(e => toast("保存通知配置失败: " + e.message, "error"));
         }
+
+        // ===================================================================
+        // 扩展功能二：环境指纹自检 / Cookies / 代理池 / 保险库
+        // ===================================================================
+
+        // ---- 环境指纹自检：多实例并排对比页面可见层与哈希 ----
+        function openFingerprint() {
+            $("toolMenu").classList.remove("open");
+            $("fpMask").classList.add("open");
+            $("fpResult").style.display = "none";
+            $("fpResult").innerHTML = "";
+            updateFpTargetCount();
+        }
+        function closeFingerprint() { $("fpMask").classList.remove("open"); }
+        function updateFpTargetCount() {
+            const el = $("fpTargetCount");
+            if (!el) return;
+            const targets = collectBatchTargets();
+            el.textContent = "已选择 " + targets.length + " 个实例";
+            if (!targets.length) el.style.color = "var(--warn)";
+            else el.style.color = "";
+        }
+        function fpField(row, key) {
+            if (!row || !row.fingerprint) return null;
+            return row.fingerprint[key];
+        }
+        function runFingerprint() {
+            const targets = collectBatchTargets();
+            if (!targets.length) { toast("暂无可用标签页，请先打开实例画面", "error"); return; }
+            const result = $("fpResult");
+            result.style.display = "block";
+            result.innerHTML = '<div class="fp-loading">正在采集 ' + targets.length + ' 个实例的指纹…</div>';
+            api("/api/fingerprint/probe", {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ targets: targets })
+            }).then(d => {
+                const rows = d.results || [];
+                if (!rows.length) { result.innerHTML = '<div class="fp-loading">没有返回任何结果</div>'; return; }
+                // 两两对比：以第一个成功实例为基准，标出与基准不同的字段。
+                const base = rows.find(r => r.ok) || null;
+                const baseFp = base ? base.fingerprint : {};
+                const keyFields = ["ua", "language", "timezone", "timezoneOffset", "screen",
+                    "canvasHash", "canvasHash2", "webgl", "audioHash", "platform",
+                    "hardwareConcurrency", "devicePixelRatio", "webdriver"];
+                function shortSid(s) { return String(s || "").slice(0, 8); }
+                let html = '<div class="fp-table" style="--fp-cols:' + rows.length + '">';
+                // 表头
+                html += '<div class="fp-head"><span class="fp-k">字段</span>';
+                rows.forEach(r => {
+                    const name = (instances[r.sid] && instances[r.sid].name) || shortSid(r.sid);
+                    html += '<span class="fp-v" title="' + esc(r.sid) + '">' + esc(name) + '</span>';
+                });
+                html += '</div>';
+                // 状态行
+                html += '<div class="fp-row"><span class="fp-k">采集状态</span>';
+                rows.forEach(r => {
+                    html += '<span class="fp-v ' + (r.ok ? "fp-ok" : "fp-bad") + '">' +
+                        (r.ok ? "✓ 成功" : "✗ " + esc(r.error || "失败")) + '</span>';
+                });
+                html += '</div>';
+                // 各字段行：多列并排，与基准不同的做高亮
+                keyFields.forEach(key => {
+                    let vals = rows.map(r => fpField(r, key));
+                    let display = vals.map(v => {
+                        if (v === null || v === undefined) return "—";
+                        if (typeof v === "object") {
+                            return [v.unmaskedRenderer || v.renderer || v.vendor || JSON.stringify(v)].join(" ").slice(0, 60);
+                        }
+                        return String(v).slice(0, 60);
+                    });
+                    const baseVal = display[0];
+                    const diff = display.some(x => x !== baseVal);
+                    const cls = diff && key !== "采集状态" ? " fp-diff" : "";
+                    html += '<div class="fp-row' + cls + '"><span class="fp-k">' + esc(key) + '</span>';
+                    display.forEach(x => { html += '<span class="fp-v" title="' + esc(x) + '">' + esc(x) + '</span>'; });
+                    html += '</div>';
+                });
+                html += '</div>';
+                // 判定提示
+                const okRows = rows.filter(r => r.ok);
+                if (okRows.length >= 2) {
+                    const hashesOk = keyFields.filter(k => k === "canvasHash" || k === "webgl" || k === "audioHash")
+                        .every(k => {
+                            const vals = okRows.map(r => JSON.stringify(fpField(r, k)));
+                            return new Set(vals).size === vals.length;
+                        });
+                    html += '<div class="fp-verdict ' + (hashesOk ? "good" : "bad") + '">' +
+                        (hashesOk
+                            ? "✓ 各实例 Canvas / WebGL / Audio 指纹互不相同，隔离看起来生效（仍需人工逐行核对）"
+                            : "⚠ 检测到两个实例的 Canvas / WebGL / Audio 指纹相同，伪装可能未生效，请检查配置") +
+                        '</div>';
+                } else {
+                    html += '<div class="fp-verdict">至少需要 2 个采集成功的实例才能对比。只采集单个实例时，可连续采集两次验证 Canvas 哈希是否稳定。</div>';
+                }
+                result.innerHTML = html;
+                toast("指纹采集完成", "ok");
+            }).catch(e => {
+                result.innerHTML = '<div class="fp-loading fp-bad">采集失败: ' + esc(e.message) + '</div>';
+            });
+        }
+
+        // ---- Cookies 导出 / 注入 ----
+        function openCookies() {
+            $("toolMenu").classList.remove("open");
+            $("cookiesMask").classList.add("open");
+            $("cookiesMsg").textContent = "";
+            const sel = $("cookiesSid");
+            if (!sel) return;
+            const prev = sel.value;
+            sel.innerHTML = Object.values(instances || {}).map(i =>
+                '<option value="' + esc(i.sid) + '">' + esc((i.name || i.sid).slice(0, 24)) + '</option>'
+            ).join("");
+            if (prev && instances[prev]) sel.value = prev;
+            else if (selectedSid && instances[selectedSid]) sel.value = selectedSid;
+        }
+        function closeCookies() { $("cookiesMask").classList.remove("open"); }
+        function exportCookies() {
+            const sid = $("cookiesSid").value;
+            if (!sid) { toast("请选择实例", "error"); return; }
+            $("cookiesMsg").textContent = "正在导出…";
+            api("/api/cookies/export", {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ sid: sid })
+            }).then(d => {
+                $("cookiesOut").value = JSON.stringify(d.cookies || [], null, 2);
+                $("cookiesMsg").textContent = "已导出 " + d.count + " 条 Cookies（可复制保存）";
+            }).catch(e => { $("cookiesMsg").textContent = "导出失败: " + e.message; });
+        }
+        function importCookies() {
+            const sid = $("cookiesSid").value;
+            if (!sid) { toast("请选择实例", "error"); return; }
+            let parsed;
+            try {
+                parsed = JSON.parse($("cookiesIn").value);
+            } catch (e) { $("cookiesMsg").textContent = "不是合法 JSON"; return; }
+            const cookies = Array.isArray(parsed) ? parsed : (parsed && parsed.cookies);
+            if (!Array.isArray(cookies)) { $("cookiesMsg").textContent = "需要 Cookies 数组"; return; }
+            $("cookiesMsg").textContent = "正在注入…";
+            api("/api/cookies/import", {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ sid: sid, cookies: cookies })
+            }).then(d => {
+                $("cookiesMsg").textContent = "已注入 " + d.imported + " 条，跳过 " + d.skipped + " 条" +
+                    (d.errors && d.errors.length ? "（错误：" + d.errors[0] + "）" : "");
+                toast("Cookies 注入完成", "ok");
+            }).catch(e => { $("cookiesMsg").textContent = "注入失败: " + e.message; });
+        }
+
+        // ---- 代理池批量创建 ----
+        function openProxyPool() {
+            $("toolMenu").classList.remove("open");
+            $("proxyPoolMask").classList.add("open");
+            $("proxyPoolPreview").textContent = "";
+        }
+        function closeProxyPool() { $("proxyPoolMask").classList.remove("open"); }
+        function parseProxyPoolText(text) {
+            const seen = {};
+            const proxies = [];
+            let skipped = 0;
+            const re = /^(http|https|socks4|socks5):\/\/[^\s/]+(:\d+)?(\/.*)?$/i;
+            String(text || "").split(/\r?\n/).forEach(line => {
+                const s = line.trim();
+                if (!s || s.charAt(0) === "#") return;
+                if (!re.test(s) || seen[s]) { skipped++; return; }
+                seen[s] = true;
+                proxies.push(s);
+            });
+            return { proxies: proxies, skipped: skipped };
+        }
+        function onProxyPoolInput() {
+            const el = $("proxyPoolPreview");
+            if (!el) return;
+            const r = parseProxyPoolText($("proxyPoolText").value);
+            el.textContent = "解析到 " + r.proxies.length + " 个代理" + (r.skipped ? "，跳过 " + r.skipped + " 行（重复/非法）" : "");
+            el.style.color = r.proxies.length ? "var(--success)" : "var(--muted)";
+        }
+        async function runProxyPool() {
+            const r = parseProxyPoolText($("proxyPoolText").value);
+            if (!r.proxies.length) { toast("请先粘贴有效代理", "error"); return; }
+            const launcher = $("createLauncher") ? $("createLauncher").value : "chrome";
+            const browserMode = $("createBrowser") ? $("createBrowser").value : "full";
+            const wantStealth = !!($("createStealth") && $("createStealth").checked);
+            const tzRaw = $("createTimezone") ? $("createTimezone").value : "";
+            const btn = $("proxyPoolMask").querySelector(".btn-primary");
+            const original = btn.textContent;
+            btn.disabled = true;
+            const stamp = Date.now();
+            let ok = 0, fail = 0;
+            try {
+                for (let idx = 0; idx < r.proxies.length; idx++) {
+                    btn.textContent = "创建中 " + (idx + 1) + "/" + r.proxies.length;
+                    try {
+                        await api("/instance/new", {
+                            method: "POST", headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({
+                                profile_mode: "ephemeral", profile_name: "",
+                                browser_mode: browserMode, browser_launcher: launcher,
+                                browser_stealth: wantStealth, timezone: tzRaw,
+                                host: CDMP_CONST.HOST_LOCAL, proxy: r.proxies[idx]
+                            })
+                        }, 30000);
+                        ok++;
+                    } catch (e) { fail++; }
+                }
+                closeProxyPool();
+                await load();
+                toast("代理池创建完成：" + ok + " 成功" + (fail ? "，" + fail + " 失败" : ""), fail ? "error" : "ok");
+            } finally {
+                btn.textContent = original;
+                btn.disabled = false;
+            }
+        }
+
+        // ---- 保险库 ----
+        function openVault() {
+            $("toolMenu").classList.remove("open");
+            $("vaultMask").classList.add("open");
+            $("vaultPassword").value = "";
+            refreshVaultStatus();
+        }
+        function closeVault() { $("vaultMask").classList.remove("open"); }
+        function refreshVaultStatus() {
+            api("/api/vault/status").then(s => {
+                const el = $("vaultStatus");
+                el.className = "vault-status " + (s.unlocked ? "unlocked" : (s.initialized ? "locked" : "empty"));
+                el.textContent = !s.initialized
+                    ? "尚未创建保险库 · 请设置主密码"
+                    : (s.unlocked ? "已解锁 · 保存了 " + s.count + " 个密钥" : "已锁定 · 输入主密码解锁");
+                $("vaultSecrets").style.display = s.unlocked ? "" : "none";
+                $("vaultForm").style.display = s.unlocked ? "none" : "";
+                $("vaultPrimaryBtn").textContent = s.initialized ? "解锁" : "创建保险库";
+                if (s.unlocked) vaultRefreshSecrets();
+            }).catch(e => { $("vaultStatus").textContent = "读取状态失败: " + e.message; });
+        }
+        function vaultSetupOrUnlock() {
+            const password = $("vaultPassword").value;
+            if (!password) { toast("请输入主密码", "error"); return; }
+            api("/api/vault/status").then(s => {
+                const url = s.initialized ? "/api/vault/unlock" : "/api/vault/init";
+                return api(url, { method: "POST", headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ password: password }) });
+            }).then(() => {
+                $("vaultPassword").value = "";
+                toast("保险库已就绪", "ok");
+                refreshVaultStatus();
+            }).catch(e => toast("操作失败: " + e.message, "error"));
+        }
+        function vaultLock() {
+            api("/api/vault/lock", { method: "POST" }).then(() => {
+                toast("保险库已锁定", "ok");
+                refreshVaultStatus();
+            }).catch(e => toast("锁定失败: " + e.message, "error"));
+        }
+        function vaultRefreshSecrets() {
+            api("/api/vault/secrets").then(d => {
+                const el = $("vaultSecretList");
+                const names = d.names || [];
+                el.innerHTML = names.length
+                    ? names.map(n => '<div class="vault-secret-item"><span>' + esc(n) +
+                      '</span><button class="btn-mini btn-danger" onclick="vaultDeleteSecret(\'' +
+                      encodeURIComponent(n).replace(/'/g, "%27") + '\')">删除</button></div>').join("")
+                    : '<div class="vault-empty">还没有保存任何密钥</div>';
+            }).catch(() => {});
+        }
+        function vaultSaveSecret() {
+            const name = $("vaultSecretName").value.trim();
+            const value = $("vaultSecretValue").value;
+            if (!name) { toast("请输入键名", "error"); return; }
+            api("/api/vault/secrets", { method: "PUT", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ name: name, value: value }) }).then(() => {
+                $("vaultSecretName").value = ""; $("vaultSecretValue").value = "";
+                toast("密钥已加密保存", "ok");
+                vaultRefreshSecrets();
+            }).catch(e => toast("保存失败: " + e.message, "error"));
+        }
+        function vaultDeleteSecret(enc) {
+            let name;
+            try { name = decodeURIComponent(enc); } catch (e) { name = enc; }
+            api("/api/vault/secrets", { method: "DELETE", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ name: name }) }).then(() => {
+                toast("已删除", "ok"); vaultRefreshSecrets();
+            }).catch(e => toast("删除失败: " + e.message, "error"));
+        }

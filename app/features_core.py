@@ -189,7 +189,7 @@ def notify_event(event: str, sid: str, detail: str = "") -> bool:
 # 允许导出的持久化键（与 STORE_FILES 对齐），白名单杜绝导出任意文件。
 BACKUP_KEYS = (
     "audit", "tags", "snippets", "templates", "schedules", "recordings",
-    "inject_scripts", "instance_meta", "notify_config",
+    "inject_scripts", "instance_meta", "notify_config", "vault",
 )
 BACKUP_VERSION = 1
 

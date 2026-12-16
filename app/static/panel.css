@@ -1285,3 +1285,74 @@
             color: var(--text); letter-spacing: .3px;
         }
         .empty-view > div { font-size: 12px; line-height: 1.6; }
+
+        /* ===== 扩展功能：指纹自检 / Cookies / 代理池 / 保险库 ===== */
+        .panel-title { display: flex; align-items: center; gap: 8px; margin-bottom: 12px;
+            font-size: 16px; font-weight: 700; color: var(--text); letter-spacing: .2px; }
+        .panel-title .ico { width: 18px; height: 18px; color: var(--accent); }
+
+        /* 指纹自检：表格式并排对比。列数由 --fp-cols 决定，窄屏横向滚动。 */
+        .fp-actions { display: flex; align-items: center; gap: 12px; margin: 10px 0 12px; }
+        .fp-target-count { font-size: 12px; color: var(--muted); }
+        .fp-result { margin-top: 4px; border: 1px solid var(--border); border-radius: var(--radius);
+            background: var(--surface-2); padding: 4px; }
+        .fp-loading { padding: 18px; text-align: center; color: var(--muted); font-size: 13px; }
+        .fp-bad { color: var(--danger) !important; }
+        .fp-ok { color: var(--success) !important; }
+        .fp-table { display: flex; flex-direction: column; font-size: 12px; }
+        .fp-head, .fp-row {
+            display: grid;
+            grid-template-columns: 130px repeat(var(--fp-cols, 1), minmax(120px, 1fr));
+            gap: 1px;
+        }
+        .fp-head {
+            position: sticky; top: 0; z-index: 1;
+            background: var(--surface-3); border-radius: var(--radius-sm);
+            font-weight: 650; color: var(--text);
+        }
+        .fp-head .fp-v, .fp-head .fp-k { padding: 8px 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .fp-row > span { padding: 7px 10px; background: var(--surface); min-width: 0; }
+        .fp-row:nth-child(even) > span { background: var(--surface-2); }
+        .fp-row .fp-k { color: var(--muted); font-weight: 600; }
+        .fp-row .fp-v { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+        .fp-row.fp-diff .fp-v { color: var(--warn); }
+        .fp-verdict {
+            margin-top: 10px; padding: 10px 12px; border-radius: var(--radius-sm);
+            font-size: 12px; line-height: 1.5;
+            background: rgba(91,140,255,.08); border: 1px solid rgba(91,140,255,.25); color: var(--text);
+        }
+        .fp-verdict.good { background: rgba(62,207,142,.08); border-color: rgba(62,207,142,.3); }
+        .fp-verdict.bad { background: rgba(247,185,85,.08); border-color: rgba(247,185,85,.3); }
+
+        /* Cookies 双栏 */
+        .cookies-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 10px 0; }
+        .cookies-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+        .cookies-area {
+            width: 100%; min-height: 180px; resize: vertical;
+            font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px;
+            background: var(--bg); color: var(--text); border: 1px solid var(--border);
+            border-radius: var(--radius-sm); padding: 9px; line-height: 1.5;
+        }
+        .cookies-area:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+        @media (max-width: 760px) { .cookies-grid { grid-template-columns: 1fr; } }
+
+        /* 代理池预览 */
+        .proxy-pool-preview { margin-top: 8px; font-size: 12px; min-height: 18px; }
+
+        /* 保险库 */
+        .vault-status { padding: 10px 12px; border-radius: var(--radius-sm); margin-bottom: 12px;
+            font-size: 13px; font-weight: 600; border: 1px solid var(--border); background: var(--surface-2); }
+        .vault-status.unlocked { color: var(--success); border-color: rgba(62,207,142,.35); background: rgba(62,207,142,.07); }
+        .vault-status.locked { color: var(--warn); border-color: rgba(247,185,85,.35); background: rgba(247,185,85,.07); }
+        .vault-form .row, .vault-secrets .row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+        .vault-form .row label, .vault-secrets .row label { width: 76px; flex: none; font-size: 12px; color: var(--muted); }
+        .vault-form input, .vault-secrets input { flex: 1; }
+        .vault-secret-list { margin-top: 12px; max-height: 200px; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
+        .vault-secret-item { display: flex; align-items: center; justify-content: space-between; gap: 10px;
+            padding: 6px 10px; border: 1px solid var(--border-soft); border-radius: var(--radius-sm);
+            background: var(--surface-2); font-size: 12px; }
+        .vault-empty { color: var(--muted); font-size: 12px; padding: 8px; text-align: center; }
+
+        @media (max-width: 760px) {
+            .fp-head, .fp-row { grid-template-columns: 96px repeat(var(--fp-cols, 1), minmax(96px, 1fr)); }
+        }

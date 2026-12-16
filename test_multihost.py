@@ -3242,6 +3242,160 @@ class NewFeaturesTests(unittest.TestCase):
         self.assertEqual(sent, [])
 
 
+class ExtrasFeaturesTests(unittest.TestCase):
+    """扩展功能回归：指纹自检、Cookies、代理池、保险库加密。"""
+
+    @classmethod
+    def setUpClass(cls):
+        if not HAS_TESTCLIENT:
+            raise unittest.SkipTest("需要 fastapi + httpx")
+        cls.client = TestClient(main.app, raise_server_exceptions=False)
+
+    def setUp(self):
+        import app.store_core as sc
+        import app.extras_core as ec
+        self.ec = ec
+        self.tmp = Path(tempfile.mkdtemp(prefix="cdpmgr-extras-"))
+        files = {k: self.tmp / ("%s.json" % k) for k in sc.STORE_FILES}
+        files["vault"] = self.tmp / "vault.json"
+        self._patch = patch.dict(main.STORE_FILES, files)
+        self._patch.start()
+        self._inst_bak = dict(main.INSTANCES)
+        main.INSTANCES.clear()
+        main.INSTANCES["sid1"] = {"sid": "sid1", "status": "running",
+                                  "container_id": "c1", "debug_port": 9222}
+        with ec._vault_key_lock:
+            ec._vault_key["key"] = None
+
+    def tearDown(self):
+        self._patch.stop()
+        main.INSTANCES.clear()
+        main.INSTANCES.update(self._inst_bak)
+        with self.ec._vault_key_lock:
+            self.ec._vault_key["key"] = None
+
+    # ---- 代理池 ----
+    def test_proxy_pool_parse_order_dedupe_and_invalid(self):
+        text = ("http://1.2.3.4:8080\n"
+                "# 注释\n"
+                "socks5://5.6.7.8:1080\n"
+                "http://1.2.3.4:8080\n"   # 重复
+                "not-a-proxy\n"
+                "\n")
+        r = self.client.post("/api/proxy/pool/parse", json={"text": text})
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        self.assertEqual(d["proxies"], ["http://1.2.3.4:8080", "socks5://5.6.7.8:1080"])
+        self.assertEqual(d["count"], 2)
+        self.assertEqual(d["skipped"], 2)  # 重复 + 非法
+
+    # ---- 指纹自检：规范化 + 路由 ----
+    def test_normalize_fingerprint_filters_and_limits(self):
+        raw = {"ua": "UA", "canvasHash": "a" * 900, "webgl": {"vendor": "V" * 900},
+               "weird": "drop", "webdriver": True, "deviceMemory": 8}
+        out = self.ec.normalize_fingerprint(raw)
+        self.assertNotIn("weird", out)
+        self.assertEqual(len(out["canvasHash"]), 500)
+        self.assertEqual(len(out["webgl"]["vendor"]), 200)
+        self.assertIs(out["webdriver"], True)
+        self.assertEqual(out["deviceMemory"], 8)
+        self.assertEqual(self.ec.normalize_fingerprint("bad"), {})
+
+    def test_fingerprint_probe_ok_and_bad_target(self):
+        def fake_cdp(sid, tid, method, params):
+            return {"result": {"value": {"ua": "UA-X", "canvasHash": "abc123"}}}
+        with patch.object(main, "cdp_command", fake_cdp):
+            r = self.client.post("/api/fingerprint/probe", json={
+                "targets": [{"sid": "sid1", "tid": "t1"}, {"sid": "sid1", "tid": "!!"}]})
+        self.assertEqual(r.status_code, 200, r.text)
+        results = r.json()["results"]
+        self.assertTrue(results[0]["ok"])
+        self.assertEqual(results[0]["fingerprint"]["ua"], "UA-X")
+        self.assertFalse(results[1]["ok"])
+
+    def test_fingerprint_probe_rejects_bad_targets(self):
+        self.assertEqual(self.client.post("/api/fingerprint/probe", json={"targets": "x"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/fingerprint/probe", json={"targets": []}).status_code, 400)
+
+    # ---- Cookies ----
+    def test_cookies_export_and_clean(self):
+        def fake_cdp(sid, tid, method, params):
+            return {"cookies": [
+                {"name": "a", "value": "1", "domain": ".x.com", "path": "/",
+                 "httpOnly": True, "junk": "drop"},
+                {"value": "no-name"},
+            ]}
+        with patch.object(main, "cdp_command", fake_cdp):
+            r = self.client.post("/api/cookies/export", json={"sid": "sid1"})
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        self.assertEqual(d["count"], 1)
+        self.assertNotIn("junk", d["cookies"][0])
+        self.assertTrue(d["cookies"][0]["httpOnly"])
+
+    def test_cookies_import_skips_incomplete(self):
+        calls = []
+        def fake_cdp(sid, tid, method, params):
+            calls.append((method, params))
+            return {}
+        with patch.object(main, "cdp_command", fake_cdp):
+            r = self.client.post("/api/cookies/import", json={"sid": "sid1", "cookies": [
+                {"name": "a", "value": "1", "domain": ".x.com", "path": "/"},
+                {"name": "bad"},  # 无 domain/url → 跳过
+            ]})
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        self.assertEqual(d["imported"], 1)
+        self.assertEqual(d["skipped"], 1)
+        self.assertEqual(calls[0][0], "Network.setCookies")
+
+    def test_cookies_requires_sid_and_valid_array(self):
+        self.assertEqual(self.client.post("/api/cookies/export", json={}).status_code, 400)
+        self.assertEqual(self.client.post("/api/cookies/import",
+                         json={"sid": "sid1", "cookies": "x"}).status_code, 400)
+
+    # ---- 保险库加密 ----
+    def test_vault_encrypt_decrypt_roundtrip(self):
+        key = self.ec._derive("correct horse battery", b"salt" * 4)
+        blob = self.ec._encrypt(key, b"secret-value")
+        self.assertNotIn(b"secret-value", blob["ct"].encode())
+        self.assertEqual(self.ec._decrypt(key, blob), b"secret-value")
+        with self.assertRaises(ValueError):
+            self.ec._decrypt(self.ec._derive("wrong", b"salt" * 4), blob)
+
+    def test_vault_init_unlock_lock_secret_roundtrip(self):
+        r = self.client.post("/api/vault/init", json={"password": "strongpass"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["unlocked"])
+        # 已初始化不可重复
+        self.assertEqual(self.client.post("/api/vault/init", json={"password": "againlong"}).status_code, 409)
+        r = self.client.put("/api/vault/secrets", json={"name": "proxy-pw", "value": "p@ss"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn("proxy-pw", self.client.get("/api/vault/secrets").json()["names"])
+        self.assertEqual(self.ec.get_vault_secret("proxy-pw"), "p@ss")
+        self.assertEqual(self.client.post("/api/vault/lock").json()["unlocked"], False)
+        self.assertEqual(self.ec.get_vault_secret("proxy-pw"), "")  # 锁定后读不到
+        # 错误密码 401，正确密码解锁
+        self.assertEqual(self.client.post("/api/vault/unlock", json={"password": "bad"}).status_code, 401)
+        self.assertTrue(self.client.post("/api/vault/unlock", json={"password": "strongpass"}).json()["unlocked"])
+        self.assertEqual(self.ec.get_vault_secret("proxy-pw"), "p@ss")
+
+    def test_vault_short_password_rejected(self):
+        self.assertEqual(self.client.post("/api/vault/init", json={"password": "123"}).status_code, 400)
+
+    def test_vault_secret_requires_unlock(self):
+        self.assertEqual(self.client.get("/api/vault/secrets").status_code, 423)
+        self.assertEqual(self.client.put("/api/vault/secrets",
+                         json={"name": "x", "value": "y"}).status_code, 423)
+
+    def test_vault_secret_value_encrypted_on_disk(self):
+        self.client.post("/api/vault/init", json={"password": "strongpass"})
+        self.client.put("/api/vault/secrets", json={"name": "pw", "value": "topsecret"})
+        raw = (self.tmp / "vault.json").read_text(encoding="utf-8")
+        self.assertNotIn("topsecret", raw)
+        self.assertNotIn("strongpass", raw)
+
+
 if __name__ == "__main__":
     print("集成测试:", "启用" if HAS_TESTCLIENT else "跳过（本地缺少 fastapi/httpx）")
     unittest.main(verbosity=2)

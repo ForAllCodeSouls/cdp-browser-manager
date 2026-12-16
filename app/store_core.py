@@ -57,6 +57,8 @@ STORE_FILES = {
     "instance_meta": DATA_DIR / "instance_meta.json",
     # 异常主动通知配置：{enabled, url, events:[...]}，Webhook 推送目标。
     "notify_config": DATA_DIR / "notify_config.json",
+    # 敏感配置保险库：{salt, verifier, secrets:{name: blob}}，主密码永不落盘。
+    "vault": DATA_DIR / "vault.json",
 }
 
 # CDP 脚本注入的运行态：注入记录 + 自动跟随新标签守护。

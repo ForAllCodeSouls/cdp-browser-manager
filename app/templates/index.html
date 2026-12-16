@@ -118,6 +118,13 @@
             <path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3Z"/>
             <path d="m9 12 2 2 4-4"/>
         </symbol>
+        <symbol id="i-fingerprint" viewBox="0 0 24 24">
+            <path d="M12 11v2m0-5a9 9 0 0 1 9 9v1M3 17v-1a9 9 0 0 1 4-7.5M7 21a14 14 0 0 1 2-9m3 9c0-4 1-7 3-9m1 9v-2a6 6 0 0 1 1-3"/>
+        </symbol>
+        <symbol id="i-cookie" viewBox="0 0 24 24">
+            <path d="M12 3a9 9 0 1 0 9 9 4 4 0 0 1-5-5 4 4 0 0 1-4-4Z"/>
+            <circle cx="9" cy="10" r="1"/><circle cx="14" cy="14" r="1"/><circle cx="10" cy="16" r="1"/>
+        </symbol>
     </svg>
     <header>
         <div>
@@ -151,6 +158,9 @@
                         <div class="tool-group-title">自动化</div>
                         <button onclick="openBatch()"><svg class="ico"><use href="#i-stack"/></svg>批量执行</button>
                         <button onclick="openBatchUrl()"><svg class="ico"><use href="#i-link"/></svg>批量打开网址</button>
+                        <button onclick="openFingerprint()"><svg class="ico"><use href="#i-fingerprint"/></svg>环境指纹自检</button>
+                        <button onclick="openCookies()"><svg class="ico"><use href="#i-cookie"/></svg>Cookies 导出/注入</button>
+                        <button onclick="openProxyPool()"><svg class="ico"><use href="#i-link"/></svg>代理池批量创建</button>
                         <button onclick="openInject()"><svg class="ico"><use href="#i-shield"/></svg>CDP 脚本注入</button>
                         <button onclick="openSnipLib()"><svg class="ico"><use href="#i-code"/></svg>脚本片段库</button>
                         <button onclick="openTpl()"><svg class="ico"><use href="#i-grid"/></svg>实例模板</button>
@@ -162,6 +172,7 @@
                         <button onclick="openRes()"><svg class="ico"><use href="#i-chart"/></svg>资源监控</button>
                         <button onclick="openBackup()"><svg class="ico"><use href="#i-stack"/></svg>配置备份/恢复</button>
                         <button onclick="openNotifyCfg()"><svg class="ico"><use href="#i-warn"/></svg>异常通知</button>
+                        <button onclick="openVault()"><svg class="ico"><use href="#i-lock"/></svg>保险库</button>
                     </div>
                     <div class="tool-group">
                         <div class="tool-group-title">录制与界面</div>
@@ -641,6 +652,102 @@
             <div class="actions">
                 <button onclick="closeNotifyCfg()">取消</button>
                 <button class="btn-primary" onclick="saveNotifyCfg()">保存</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 环境指纹自检弹窗：多实例并排对比页面可见层参数与指纹哈希 -->
+    <div class="mask" role="dialog" aria-modal="true" id="fpMask" onclick="if(event.target===this) closeFingerprint()">
+        <div class="panel wide-panel fp-panel">
+            <div class="panel-title"><svg class="ico"><use href="#i-fingerprint"/></svg><span>环境指纹自检</span></div>
+            <div class="hint">对已打开画面的实例采集页面可见层参数与指纹哈希，并排对比验证「互不串味」。同一配置两次运行的 Canvas 哈希应一致；不同配置的 Canvas / Audio / WebGL 应各不相同。若两项哈希相同，说明伪装未生效。</div>
+            <div class="fp-actions">
+                <button class="btn-primary btn-icon" onclick="runFingerprint()"><svg class="ico"><use href="#i-refresh"/></svg><span>采集所选实例</span></button>
+                <span class="fp-target-count" id="fpTargetCount">已选择 0 个实例</span>
+            </div>
+            <div class="fp-result" id="fpResult" style="display:none"></div>
+            <div class="actions">
+                <button onclick="closeFingerprint()">关闭</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Cookies 导出 / 注入弹窗 -->
+    <div class="mask" role="dialog" aria-modal="true" id="cookiesMask" onclick="if(event.target===this) closeCookies()">
+        <div class="panel wide-panel">
+            <div class="panel-title"><svg class="ico"><use href="#i-cookie"/></svg><span>Cookies 导出 / 注入</span></div>
+            <div class="hint">选择当前实例，导出明文 Cookies 为 JSON；也可粘贴 JSON 注入到该实例（同域同名覆盖）。仅在你有权限的环境中使用。</div>
+            <div class="row">
+                <label>目标实例</label>
+                <select id="cookiesSid"></select>
+            </div>
+            <div class="cookies-grid">
+                <div class="cookies-col">
+                    <button class="btn-icon" onclick="exportCookies()"><svg class="ico"><use href="#i-cookie"/></svg><span>导出 Cookies</span></button>
+                    <textarea id="cookiesOut" class="cookies-area" placeholder="导出的 JSON 显示在这里，可复制保存" spellcheck="false" readonly></textarea>
+                </div>
+                <div class="cookies-col">
+                    <button class="btn-icon" onclick="importCookies()"><svg class="ico"><use href="#i-refresh"/></svg><span>注入 Cookies</span></button>
+                    <textarea id="cookiesIn" class="cookies-area" placeholder="粘贴 Cookies JSON（数组或 {cookies:[...]}）" spellcheck="false"></textarea>
+                </div>
+            </div>
+            <div class="hint" id="cookiesMsg" style="min-height:18px"></div>
+            <div class="actions">
+                <button onclick="closeCookies()">关闭</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 代理池批量创建弹窗 -->
+    <div class="mask" role="dialog" aria-modal="true" id="proxyPoolMask" onclick="if(event.target===this) closeProxyPool()">
+        <div class="panel wide-panel">
+            <div class="panel-title"><svg class="ico"><use href="#i-link"/></svg><span>代理池批量创建</span></div>
+            <div class="hint">每行一个代理，按顺序分配给新实例（重复自动跳过）。支持 http / https / socks4 / socks5。实例用临时目录、与新建弹窗相同的内核 / 启动器 / 伪装 / 时区配置。</div>
+            <div class="row">
+                <label for="proxyPoolText">代理列表（每行一个）</label>
+                <textarea id="proxyPoolText" class="batch-url-input" rows="7" spellcheck="false" oninput="onProxyPoolInput()" placeholder="http://host1:8080&#10;socks5://host2:1080&#10;# 注释行会跳过"></textarea>
+            </div>
+            <div class="proxy-pool-preview" id="proxyPoolPreview"></div>
+            <div class="actions">
+                <button onclick="closeProxyPool()">取消</button>
+                <button class="btn-primary" onclick="runProxyPool()">批量创建</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 保险库弹窗 -->
+    <div class="mask" role="dialog" aria-modal="true" id="vaultMask" onclick="if(event.target===this) closeVault()">
+        <div class="panel wide-panel">
+            <div class="panel-title"><svg class="ico"><use href="#i-lock"/></svg><span>敏感配置保险库</span></div>
+            <div class="hint">用主密码加密保存代理账密等敏感值（PBKDF2 20 万次 + SHA256-CTR + HMAC）。主密码只在内存中使用，永不落盘；锁定后需重新输入。忘记主密码无法找回。</div>
+            <div class="vault-status" id="vaultStatus">检查中…</div>
+            <div class="vault-form" id="vaultForm">
+                <div class="row">
+                    <label for="vaultPassword">主密码</label>
+                    <input type="password" id="vaultPassword" autocomplete="new-password" placeholder="至少 8 位">
+                </div>
+                <div class="dev-toolbar" style="display:flex;gap:8px;flex-wrap:wrap">
+                    <button class="btn-primary" id="vaultPrimaryBtn" onclick="vaultSetupOrUnlock()">创建 / 解锁</button>
+                    <button onclick="vaultLock()">锁定</button>
+                </div>
+            </div>
+            <div class="vault-secrets" id="vaultSecrets" style="display:none">
+                <div class="row">
+                    <label for="vaultSecretName">键名</label>
+                    <input id="vaultSecretName" placeholder="如 proxy-main-password" spellcheck="false">
+                </div>
+                <div class="row">
+                    <label for="vaultSecretValue">值</label>
+                    <input type="password" id="vaultSecretValue" placeholder="要加密保存的值">
+                </div>
+                <div class="dev-toolbar" style="display:flex;gap:8px;flex-wrap:wrap">
+                    <button class="btn-primary" onclick="vaultSaveSecret()">保存密钥</button>
+                    <button onclick="vaultRefreshSecrets()">刷新列表</button>
+                </div>
+                <div class="vault-secret-list" id="vaultSecretList"></div>
+            </div>
+            <div class="actions">
+                <button onclick="closeVault()">关闭</button>
             </div>
         </div>
     </div>

@@ -3392,6 +3392,17 @@ else:
 bind_core_deps("features_core", sys.modules[__name__])
 _register_features_core(app)
 
+# 扩展功能（环境指纹自检、Cookies 导出/注入、代理池、敏感配置保险库）拆到
+# app/extras_core.py，接入方式同上，依赖经 bind_core_deps 显式注入。
+if __package__:
+    from .extras_core import *  # noqa: F401,F403
+    from .extras_core import register as _register_extras_core
+else:
+    from extras_core import *  # noqa: F401,F403
+    from extras_core import register as _register_extras_core
+bind_core_deps("extras_core", sys.modules[__name__])
+_register_extras_core(app)
+
 
 # 远端聚合并发上限（B-14）：串行时 N 台主机 = N×30s，最慢一台拖垮整个列表。
 # 可用环境变量覆盖；Semaphore 限流避免 fan-out 放大远端压力。
