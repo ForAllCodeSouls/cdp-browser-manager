@@ -169,7 +169,7 @@
             saveUiPrefsRev();
             applyingRemotePrefs = true;
             try {
-                if (typeof prefs.theme === "string" && (prefs.theme === "dark" || prefs.theme === "light")) {
+                if (typeof prefs.theme === "string" && typeof THEME_IDS !== "undefined" && THEME_IDS.indexOf(prefs.theme) >= 0) {
                     applyTheme(prefs.theme);
                 }
                 if (typeof prefs.lang === "string" && /^(zh|en|ja)$/.test(prefs.lang)) {

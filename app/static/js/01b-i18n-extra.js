@@ -590,4 +590,9 @@ Object.assign(I18N, {
     "保存密钥": {en:"Save Secret", ja:"シークレットを保存"},
     "键名": {en:"Key Name", ja:"キー名"},
     "刷新列表": {en:"Refresh List", ja:"リストを更新"},
+    // 主题中心 / 角色主题
+    "主题中心": {en:"Theme Center", ja:"テーマセンター"},
+    "使用中": {en:"In use", ja:"使用中"},
+    "选择界面主题：深色 / 浅色为基础主题，角色主题附带原创少女立绘背景。切换会同步到已接入的所有主机。": {en:"Pick an interface theme: Dark / Light are base themes; character themes add an original anime-girl illustration as backdrop. The choice is synced to all connected hosts.", ja:"UI テーマを選択：ダーク / ライトは基本テーマ、キャラクターテーマはオリジナル少女イラストの背景付き。変更は接続中の全ホストに同期されます。"},
+    "角色主题的立绘为本项目自制生成的原创角色插画（与任何既有作品、角色无关），仅作界面装饰；如不使用可在下方切回深色 / 浅色。": {en:"Character-theme illustrations are original artwork generated for this project (unrelated to any existing work or character) and are purely decorative; switch back to Dark / Light above if you prefer.", ja:"キャラクターテーマのイラストは本プロジェクト用に生成したオリジナル画（既存の作品・キャラクターとは無関係）で、装飾のみです。不要な場合は上でダーク / ライトに戻せます。"},
 });

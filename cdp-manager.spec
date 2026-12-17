@@ -14,7 +14,7 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 datas = []
 # 前端模板与静态资源：冻结后 main.py 从 _MEIPASS/templates 与 /static 读取。
-datas += collect_data_files('app', includes=['templates/*', 'static/*', 'static/js/*'])
+datas += collect_data_files('app', includes=['templates/*', 'static/*', 'static/js/*', 'static/themes/*'])
 # 顶层脚本（本地后端与下载器会 import 它们）。
 datas += [('start.sh', '.'), ('pydoll_start.py', '.'), ('chrome_stealth.py', '.'),
           ('browser_fetch.py', '.')]

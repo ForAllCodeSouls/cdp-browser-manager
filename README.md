@@ -232,7 +232,9 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 - **顶栏「工具」下拉**：按「自动化 / 运维治理 / 录制与界面」三组排列，每项带图标，避免入口平铺难找。
 - **实例详情栏**：分三层——主行（实例 ID / 状态徽章 / CDP 地址 / 模式切换 / 画面与停止按钮）、信息行（目录与 VNC 档位）、快捷行（CDP 端点与工具链接，按组区分）。次要信息不再挤在同一行。
 - **弹窗**：统一标题栏渐变、动画与阴影；脚本注入面板按「1 脚本内容 → 2 选择目标 → 3 注入设置」分步，自动跟随 / 已注入记录 / 自定义脚本收进折叠区。
-- **主题**：深色与浅色主题共用布局与组件，徽章颜色在浅色主题下单独覆盖，保证对比度。
+- **主题中心**：「工具 → 切换主题」打开主题中心，6 个主题任选——深色 / 浅色为基础主题，另附 4 个二次元少女角色主题（樱·初雪 / 星野·夜曲 / 绯月·夜宴 / 青柠·夏日），各带一套配色变量和右下角立绘装饰层（`.theme-art`，纯 CSS 渐隐遮罩、不拦截点击；正在观看实例画面时自动淡到近乎无形，窄屏隐藏）。所有主题共用同一套布局与组件，徽章颜色在浅色系主题下单独覆盖保证对比度。
+  - **立绘素材**：角色插画（`app/static/themes/*.webp` 及 `*-thumb.webp` 卡片缩略图）为本项目自制生成的**原创角色**，不取自任何既有作品 / IP，仅作界面装饰；如不需要切回深色 / 浅色即可。精选图用 Pillow 压缩为 webp（主图宽 760、缩略图宽 420）。
+  - **持久化与同步**：当前主题存 `localStorage` 的 `uiTheme`（白名单校验，脏值回退深色），并作为 UI 偏好之一跨主机同步；`storage` 事件只改本页 DOM 不写回，避免多标签页 ping-pong。新增主题：在 `panel.css` 加 `html[data-theme="<id>"]` 变量块 + `.theme-art` 规则，在 `06-boot.js` 的 `THEMES` 数组登记即可。
 
 ### 扩展工具集
 
@@ -251,7 +253,7 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
   - **体检是诚实推断，不是「检测通过」证明**：`GET /api/devtools/exposure`（可带 `?domain=` 过滤）只读返回各模式会启用哪些域、是否含 `Runtime.enable`、以及 `low` / `medium` / `high` 静态风险推断，每项带 `signals` 说明；`console_probe` 固定返回 `n/a`，明确告知后端无法代跑页面侧探针。无头渲染、IP 信誉、行为时序、TLS 指纹**不在**体检范围内。页面本身免鉴权（同 `/devtools`），实例列表 / WS / 体检 API 各自按凭据鉴权；票据、401 换票、断网文案复用 `00-shared.js`。
   - 自检：`python -m unittest test_quiet_mode -v`（29 项）锁定域契约 / 原有四项不变 / 风险纯函数 / 体检端点只读与 domain 过滤 / 页面静态契约 / 主面板并列入口；`python -m unittest discover -s . -p "test_*.py"` 与 `npm run test:ci` 全量回归。
 - **多语言（中 / 英 / 日，即时切换）**：顶栏工具栏「语言」下拉可切换界面语言，当前页**即时生效、无需刷新或重开窗口**，选择持久化到 localStorage（`cdpLang`）。采用 DOM 文本节点翻译 + MutationObserver 覆盖动态内容，切换后所有可见文案即时更新，不 reload 页面、不打断抓包或调试。字典已全量补齐（中文原文当 key 策略，**63 → 约 644 条**，en/ja）；运行时数据（实例名、日志、标签标题等）由 `data-i18n-raw` 标记保护，不会被误翻译。新增翻译：在 `app/static/js/01b-i18n-extra.js` 的 `Object.assign(I18N, { "中文原文": {en:"…", ja:"…"} })` 里加一条即可；动态插入且不该被翻译的内容，给容器加 `data-i18n-raw`。DevTools 侧 zh→zh-Hans 映射未变，老用户偏好不丢。
-- **主题与快捷键**：顶栏工具菜单切换深色/浅色主题（存 localStorage）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
+- **主题与快捷键**：顶栏工具菜单「切换主题」打开主题中心，可选深色 / 浅色与 4 个原创二次元角色立绘主题（详述见「界面信息架构 → 主题中心」）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
 - **面板偏好跨主机同步（2026-12-01 新增）**：主题、语言、主机筛选、分组折叠四类 UI 偏好不再只存本地——任一面板切换后推送到本机 + 所有已连远端，另一端即时应用（`applyingRemotePrefs` 防 A→B→A 回环）。服务端 `/api/prefs` 用独立 rev 做 last-write-wins，字段白名单校验；与监控勾选共用 `/ws/state` 广播和 5 秒 pull 兜底，断线重连后状态收敛。
 - **状态通道心跳与增量 pull（2026-12-01 新增）**：`/ws/state` 每 25 秒发一次应用层 ping，前端回 pong；客户端静默断连（网络切换/休眠）连续 3 次超时才判死清理，避免僵尸连接占用资源。`GET /api/monitor/sids?rev=N` 与 `/api/prefs?rev=N` 在无变化时只回 `{"unchanged":true,rev}`，省去多主机 N×M 轮询的整份数据传输。
 - **巨型单文件拆分（2026-12-01 续）**：继 `devtools_core.py` 之后，又把通用持久化（`store_core.py`）、脚本注入（`scripts_core.py`）、定时任务（`schedules_core.py`）、多主机/令牌 API（`hosts_core.py`）、分享 API（`share_core.py`）共 5 个域拆出，`main.py` 从 5050 行降到 4199 行。拆分模块通过 `register(app)` 把路由注册到调用方的 app 实例（兼容 `import main` 与 `import app.main` 双实例），对 main 的依赖走 `_m()` 运行时访问，保证测试对 `main.X` 的 patch 仍生效。
@@ -282,7 +284,7 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 - **操作录制回放**：录制画面上的点击与按键序列，保存后选实例回放（点击通过 `elementFromPoint` 近似还原到页面对应位置）。按键经 CDP `Input.dispatchKeyEvent`（keyDown→keyUp）下发，录制时记下 `shiftKey` 与物理 `code`，回放带 `modifiers` 位掩码（Alt=1 / Ctrl=2 / Meta=4 / Shift=8），**Ctrl / Alt / Meta / Shift 组合键（如 Ctrl+A、Ctrl+Z、Alt+方向键）可精确回放**；剪贴板组合（Ctrl/Cmd+C/V/X）、独立修饰键、`Process` 等系统键、退化后的单独 `v` 自动跳过并提示「已跳过 N 个无法回放的按键」，结果与预期不符时能看懂原因
 - **每实例独立代理**：新建弹窗填 `http://` / `https://` / `socks5://` / `socks4://` 代理地址，仅对当前实例生效；需重建浏览器镜像才能加载新参数
 - **只读分享水印**：分享观看页大画面叠加时间戳水印，防止截屏转播无法追溯
-- **主题与快捷键**：顶栏工具菜单切换深色/浅色主题（存 localStorage）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
+- **主题与快捷键**：顶栏工具菜单「切换主题」打开主题中心，可选深色 / 浅色与 4 个原创二次元角色立绘主题（详述见「界面信息架构 → 主题中心」）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
 
 新增 API（均需 API_KEY）：`/api/audit`、`/api/tags`、`/api/snippets`、`/api/templates`、`/api/recordings`、`/api/schedules`、`/api/batch/exec`（支持 `Runtime.evaluate` 与 `Page.navigate`）、`/api/metrics`、`/api/instance/{sid}/meta`（GET/PUT 显示名与备注）、`/api/notify/config`（GET/PUT 异常通知配置）、`/api/config/export`（GET）、`/api/config/import`（POST，校验 format/version 与键白名单）、`/api/fingerprint/probe`（POST 指纹采集）、`/api/cookies/export` 与 `/api/cookies/import`（POST Cookies 迁移）、`/api/proxy/pool/parse`（POST 代理池解析校验）、`/api/vault/status|init|unlock|lock` 与 `/api/vault/secrets`（GET/PUT/DELETE 保险库）、`/api/runtime/status`（GET 运行时后端与内核发现）、`/api/runtime/browser/install`（POST 内核下载/离线导入，local 模式），以及 WS `/ws/inspect/{sid}/{tid}?domain=network|network-quiet|console|performance|all`（保留给脚本注入/批量执行等主应用功能；`network-quiet` 为新增低暴露抓包模式，见上；开发者工具本身走原生 DevTools 的同源代理）。另有只读体检端点 `GET /api/devtools/exposure`（可带 `?domain=` 过滤，返回各模式的 CDP 域配置与静态风险推断）。
 

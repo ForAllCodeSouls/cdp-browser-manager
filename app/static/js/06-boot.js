@@ -417,14 +417,66 @@
         }
 
         // ---- 快捷键与主题 ----
+        // 主题清单：dark / light 为基础主题；其余为角色主题（配色变量 + 右下角立绘装饰，
+        // 立绘为项目自制生成的原创角色插画，见 app/static/themes/）。
+        const THEMES = [
+            { id: "dark", name: "深色", desc: "默认暗色", swatches: ["#0e1016", "#5b8cff"], art: "" },
+            { id: "light", name: "浅色", desc: "明亮清爽", swatches: ["#f4f6fb", "#3b6fe0"], art: "" },
+            { id: "sakura", name: "樱·初雪", desc: "和风樱色 · 原创立绘", swatches: ["#170f1f", "#ff7eb6"], art: "sakura" },
+            { id: "nocturne", name: "星野·夜曲", desc: "星夜霓虹 · 原创立绘", swatches: ["#070d1e", "#4fc8ff"], art: "nocturne" },
+            { id: "crimson", name: "绯月·夜宴", desc: "哥特暗红 · 原创立绘", swatches: ["#120a0e", "#e2495c"], art: "crimson" },
+            { id: "mint", name: "青柠·夏日", desc: "清新薄荷 · 原创立绘", swatches: ["#eefaf6", "#16a88a"], art: "mint" },
+        ];
+        const THEME_IDS = THEMES.map(t => t.id);
+        function themeInfo(id) {
+            for (const t of THEMES) if (t.id === id) return t;
+            return THEMES[0];
+        }
         let uiTheme = localStorage.getItem("uiTheme") || "dark";
-        function applyTheme(t) {
+        if (THEME_IDS.indexOf(uiTheme) < 0) uiTheme = "dark";
+        // persist=false 用于响应其它标签页的 storage 事件：只改本页 DOM，绝不写回
+        // localStorage（否则脏值被规范化后写回，会在标签页之间来回触发 storage 事件）。
+        function applyTheme(t, persist) {
+            // 白名单校验：脏数据（旧版本/手改 localStorage）一律回退深色
+            if (THEME_IDS.indexOf(t) < 0) t = "dark";
             uiTheme = t;
-            if (t === "light") document.documentElement.setAttribute("data-theme", "light");
-            else document.documentElement.removeAttribute("data-theme");
-            try { localStorage.setItem("uiTheme", t); } catch (e) {}
+            const html = document.documentElement;
+            if (t === "dark") html.removeAttribute("data-theme");
+            else html.setAttribute("data-theme", t);
+            if (persist !== false) {
+                try { localStorage.setItem("uiTheme", t); } catch (e) {}
+            }
         }
         applyTheme(uiTheme);
+        function closeTheme() { $("themeMask").classList.remove("open"); }
+        function renderThemeGrid() {
+            const grid = $("themeGrid");
+            if (!grid) return;
+            grid.innerHTML = THEMES.map(t => {
+                const on = t.id === uiTheme;
+                const art = t.art
+                    ? '<div class="theme-card-art" style="background-image:url(/static/themes/' + t.art + '-thumb.webp)"></div>'
+                    : '<div class="theme-card-art base" style="background:linear-gradient(135deg,' + t.swatches[0] + ' 0%,' + t.swatches[1] + ' 130%)"></div>';
+                return '<button class="theme-card' + (on ? ' on' : '') + '" data-theme-id="' + t.id + '" onclick="setTheme(' + jsArg(t.id) + ')" title="' + esc(t.name) + '">'
+                    + art
+                    + '<div class="theme-card-meta"><span class="theme-card-name">' + esc(t.name) + '</span>'
+                    + '<span class="theme-card-desc">' + esc(t.desc) + '</span>'
+                    + '<span class="theme-dots"><i style="background:' + t.swatches[0] + '"></i><i style="background:' + t.swatches[1] + '"></i></span></div>'
+                    + (on ? '<span class="theme-card-on">使用中</span>' : '')
+                    + '</button>';
+            }).join("");
+        }
+        function openTheme() {
+            $("toolMenu").classList.remove("open");
+            renderThemeGrid();
+            $("themeMask").classList.add("open");
+        }
+        function setTheme(id) {
+            applyTheme(id);
+            pushPrefs();
+            renderThemeGrid();
+            toast("已切换到「" + themeInfo(uiTheme).name + "」主题", "ok");
+        }
         // R4-05：mask id → 关闭函数显式映射，覆盖全部弹窗，Esc 不再只认其中 7 个。
         // 用箭头函数延迟到调用时才解析函数名，避免脚本尚未加载完成时取值报错。
         const MASK_CLOSE = {
@@ -437,6 +489,7 @@
             schedMask: () => closeSched(), auditMask: () => closeAudit(),
             resMask: () => closeRes(), recMask: () => closeRec(),
             remoteMask: () => closeRemote(), injectMask: () => closeInject(),
+            themeMask: () => closeTheme(),
         };
         // R4-05 焦点管理：集中观察 .mask 的 open 切换，不逐个改 18 个 open 函数。
         // 打开时记住触发元素、聚焦弹窗内首个可交互项（若 open 函数已聚焦内部则不强抢）；
@@ -488,10 +541,8 @@
             else if (e.key === "d" || e.key === "D") openDev();
         });
         function toggleTheme() {
-            $("toolMenu").classList.remove("open");
-            applyTheme(uiTheme === "dark" ? "light" : "dark");
-            pushPrefs();
-            toast("已切换到" + (uiTheme === "dark" ? "深色" : "浅色") + "主题", "ok");
+            // 兼容旧入口：原「切换主题」按钮现打开主题中心（深/浅/角色主题可选）
+            openTheme();
         }
 
         // ---- 操作录制与回放 ----
@@ -1032,9 +1083,7 @@
                     monitorViewOpen = val === "1";
                     renderMonitor();
                 } else if (e.key === "uiTheme") {
-                    uiTheme = val === "light" ? "light" : "dark";
-                    if (uiTheme === "light") document.documentElement.setAttribute("data-theme", "light");
-                    else document.documentElement.removeAttribute("data-theme");
+                    applyTheme(val, false);
                 } else if (e.key === K.apiKey) {
                     // 敏感：不静默替换在途密钥，提示用户刷新本页使新凭据生效。
                     if (val && val !== apiKey && typeof toast === "function") {

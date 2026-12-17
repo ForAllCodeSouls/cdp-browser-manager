@@ -839,6 +839,17 @@
         </div>
     </div>
 
+    <!-- 主题中心弹窗：深/浅色 + 二次元角色立绘主题 -->
+    <div class="mask" role="dialog" aria-modal="true" id="themeMask" onclick="if(event.target===this) closeTheme()">
+        <div class="panel theme-panel">
+            <h3>主题中心</h3>
+            <div class="hint" style="margin:-6px 0 12px">选择界面主题：深色 / 浅色为基础主题，角色主题附带原创少女立绘背景。切换会同步到已接入的所有主机。</div>
+            <div class="theme-grid" id="themeGrid" data-i18n-raw></div>
+            <div class="theme-note">角色主题的立绘为本项目自制生成的原创角色插画（与任何既有作品、角色无关），仅作界面装饰；如不使用可在下方切回深色 / 浅色。</div>
+            <div class="actions"><button class="btn-primary" onclick="closeTheme()">关闭</button></div>
+        </div>
+    </div>
+
     <!-- 远程接入弹窗：控制端添加远端主机 / 被控端生成本机接入令牌 -->
     <div class="mask" role="dialog" aria-modal="true" id="remoteMask" onclick="if(event.target===this) closeRemote()">
         <div class="panel">
@@ -967,6 +978,9 @@
             <div class="hint" style="margin-top:10px">能力边界：TLS/JA3 与 HTTP/2 指纹由浏览器网络栈决定，JS 注入无法覆盖；本面板只处理页面 JS 可见层。反调试脚本可能干扰目标站点自身逻辑，请按需选择。</div>
         </div>
     </div>
+
+    <!-- 角色主题立绘装饰层：仅角色主题显示（CSS 控制），纯装饰不接收指针事件 -->
+    <div class="theme-art" id="themeArt" aria-hidden="true"></div>
 
     <script src="/static/js/00-shared.js"></script>
     <script src="/static/js/01-i18n.js"></script>
