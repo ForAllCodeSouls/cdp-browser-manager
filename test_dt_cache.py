@@ -299,7 +299,9 @@ class DevToolsCacheContractTests(unittest.TestCase):
     def test_devtools_page_triggers_prewarm(self):
         devtools_route = self.src.split("async def devtools_page", 1)[1].split("@app.", 1)[0]
         self.assertIn("INSTANCES.get(sid)", devtools_route)
-        self.assertIn("container_ip_by_id(cid)", devtools_route)
+        # 本地运行时加入后，CDP IP 统一经 container_ip_for_sid 分派（docker 走容器、
+        # local 走回环 IP），它内部仍会调用 container_ip_by_id(cid)，行为对 Docker 不变。
+        self.assertIn("container_ip_for_sid(sid, item)", devtools_route)
         # 预热任务必须保存强引用：asyncio 只持弱引用，任务跑完前被 GC 回收会让
         # 预热静默失效（并偶发 "Task was destroyed but it is pending"）。
         self.assertIn("asyncio.create_task(_prewarm_quiet(port, cid, ip))", devtools_route)

@@ -1,0 +1,71 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller spec：把 manager 打成单目录程序（onedir，便于携带浏览器内核）。
+
+为什么用 onedir 而不是 onefile：
+  - 浏览器内核（几百 MB）放在程序同级的 browsers/ 目录，随程序一起分发；
+  - onedir 启动快、缓存友好，且 DATA_DIR 默认落到 exe 同级 ./data，天然持久化；
+  - 升级时替换整个目录即可，回滚保留旧目录。
+
+构建：pyinstaller cdp-manager.spec --noconfirm
+产物：dist/cdp-manager/（Windows 为 dist/cdp-manager/cdp-manager.exe）
+"""
+
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+
+datas = []
+# 前端模板与静态资源：冻结后 main.py 从 _MEIPASS/templates 与 /static 读取。
+datas += collect_data_files('app', includes=['templates/*', 'static/*', 'static/js/*'])
+# 顶层脚本（本地后端与下载器会 import 它们）。
+datas += [('start.sh', '.'), ('pydoll_start.py', '.'), ('chrome_stealth.py', '.'),
+          ('browser_fetch.py', '.')]
+
+hiddenimports = []
+hiddenimports += collect_submodules('app')
+# uvicorn / websockets / fastapi 的动态导入分支
+hiddenimports += [
+    'uvicorn.protocols.websockets.websockets_sansio_impl',
+    'uvicorn.protocols.http.h11_impl',
+    'websockets', 'websockets.legacy', 'websockets.asyncio',
+    'anyio', 'anyio._backends._asyncio',
+    'jinja2.ext', 'starlette.templating',
+]
+
+block_cipher = None
+
+a = Analysis(
+    ['run_binary.py'],
+    pathex=['.'],
+    binaries=[],
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[],
+    win_no_prefer_redirects=False,
+    win_private_assemblies=False,
+    cipher=block_cipher,
+    noarchive=False,
+)
+pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+
+exe = EXE(
+    pyz, a.scripts, [],
+    exclude_binaries=True,
+    name='cdp-manager',
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=True,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+)
+coll = COLLECT(
+    exe, a.binaries, a.zipfiles, a.datas,
+    strip=False, upx=False, upx_exclude=[],
+    name='cdp-manager',
+)

@@ -58,6 +58,19 @@ logging.basicConfig(
 )
 log = logging.getLogger("cdp-manager")
 
+
+def _lr():
+    """惰性取本地运行时模块（依包归属选择 main / app.main 对应的一份）。
+
+    定义在这里（靠前）是因为 import 期就会调用 restore_instances()，而它要在
+    Docker 尚未就绪时也能按 RUNTIME_BACKEND 分派；真正的路由注册在下方 app 创建后。
+    """
+    if __package__:
+        import app.local_runtime_core as _m
+    else:
+        import local_runtime_core as _m
+    return _m
+
 # M-47：静默吞异常统一计数 + debug 留痕，故障可定位但不改变控制流。
 SWALLOWED_ERRORS: "dict[str, int]" = {}
 
@@ -436,7 +449,32 @@ REMOTE_HOSTS: list = list(REMOTE_HOSTS_ENV)      # 合并结果，reload_hosts()
 
 # ---------- 数据目录：面板添加的远程主机 / 本机接入令牌 ----------
 # Docker 部署时把宿主机目录挂到 /app/data（compose 里已预留），容器重建不丢配置。
-DATA_DIR = Path(os.environ.get("DATA_DIR", str(Path(__file__).resolve().parent / "data")))
+# 二进制部署（PyInstaller 冻结）时，__file__ 指向临时解包目录，数据目录不能放那里
+# （重启即丢），默认落到可执行文件同级的 ./data，可用 DATA_DIR 覆盖。
+def _app_dir() -> Path:
+    """返回 templates/ 与 static/ 的父目录。
+
+    源码运行时是 app/；PyInstaller 冻结时资源被 collect_data_files('app') 放到
+    _MEIPASS/app/ 下，但不同 PyInstaller 版本/spec 也可能放到 _MEIPASS 根，
+    因此按实际存在的 templates/ 位置探测，避免打包后白屏。
+    """
+    if getattr(sys, "frozen", False):
+        base = Path(getattr(sys, "_MEIPASS", str(Path(__file__).resolve().parent)))
+        for cand in (base / "app", base):
+            if (cand / "templates" / "index.html").is_file():
+                return cand
+        return base / "app"  # 兜底，构建期校验会捕获缺失
+    return Path(__file__).resolve().parent
+
+
+def _default_data_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        # 跟随可执行文件所在目录，而不是临时解包目录
+        return Path(sys.executable).resolve().parent / "data"
+    return Path(__file__).resolve().parent / "data"
+
+
+DATA_DIR = Path(os.environ.get("DATA_DIR", str(_default_data_dir())))
 UI_HOSTS_FILE = DATA_DIR / "remote_hosts.json"
 LINK_TOKENS_FILE = DATA_DIR / "link_tokens.json"
 
@@ -1248,7 +1286,7 @@ app.add_middleware(SecurityHeadersMiddleware)
 
 
 # 用绝对路径定位模板，避免从别的目录启动 uvicorn 时找不到 templates。
-templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
+templates = Jinja2Templates(directory=str(_app_dir() / "templates"))
 
 
 def _map_unexpected(e: Exception, code: int = 500) -> HTTPException:
@@ -1606,6 +1644,8 @@ def _check_images_status_uncached(force: bool = False) -> dict:
 
 def pull_browser_images() -> dict:
     """拉取 full + headless 两份浏览器镜像，返回每份结果。线程安全、失败不影响 manager。"""
+    if _lr().is_local():
+        return {"skipped": True, "detail": "本地进程模式不使用容器镜像；请用 browser_fetch.py 更新内核"}
     targets = (("full", BROWSER_IMAGE_FULL), ("headless", BROWSER_IMAGE_HEADLESS))
     seen = set()
     results = {}
@@ -1863,6 +1903,9 @@ def collect_used_ports() -> dict:
     并把落在三个端口池内的宿主机端口加入避让集合。
     """
     used = {"debug": set(), "vnc": set(), "novnc": set()}
+    if _lr().is_local():
+        # 本地模式无 Docker；start_local_instance 会把本地实例已用端口并入避让集合。
+        return used
     try:
         containers = client.containers.list(all=True)
     except docker.errors.APIError as e:
@@ -2161,6 +2204,9 @@ def cleanup_temp_profile_containers(now: float = None, docker_client=None) -> in
 
 
 def sync_instances():
+    if _lr().is_local():
+        _lr().sync_local_instances()
+        return
     with LOCK:
         snapshot = list(INSTANCES.items())
     for sid, item in snapshot:
@@ -2211,6 +2257,9 @@ def container_created_at(container) -> float:
 
 
 def restore_instances():
+    if _lr().is_local():
+        _lr().restore_local_instances()
+        return
     for c in client.containers.list(
         all=True, filters={"label": f"{CONTAINER_LABEL}={MANAGER_ID}"}
     ):
@@ -2495,6 +2544,17 @@ def start_browser_instance(
     browser_stealth: bool = False,
     timezone: str = "",
 ) -> dict:
+    # 本地进程模式：直接用本机 Chrome 起实例，不走 Docker。
+    if _lr().is_local():
+        info = _lr().start_local_instance(
+            sid, profile_mode=profile_mode, profile_name=profile_name,
+            browser_mode=browser_mode, proxy=proxy, browser_launcher=browser_launcher,
+            browser_stealth=browser_stealth, timezone=timezone, vnc_refresh=vnc_refresh,
+        )
+        with LOCK:
+            INSTANCES[sid] = info
+        log.info("本地实例创建 %s: 内核=%s ip=%s", sid[:8], browser_mode, info.get("local_ip"))
+        return info
     persistent = profile_mode == "persistent"
     timezone = normalize_timezone(timezone)
     # 启动器只影响容器内「谁拉起 chrome」，端口/参数/协议不变；非法值落回 chrome。
@@ -2715,7 +2775,7 @@ def _restart_stealth_guard(item: dict) -> None:
     if not item.get("browser_stealth"):
         return
     try:
-        ip = container_ip_by_id(item.get("container_id") or "")
+        ip = container_ip_for_sid(item.get("sid") or "", item)
         start_stealth_guard(item.get("sid") or "", ip)
     except Exception as e:
         _note_swallowed("stop_instance.restart_stealth", e)
@@ -2726,6 +2786,14 @@ def stop_instance(sid: str) -> bool:
         item = INSTANCES.get(sid)
     if not item:
         return False
+    if _lr().is_local() and item.get("local"):
+        stop_stealth_guard(sid)
+        ok = _lr().stop_local_instance(sid)
+        with LOCK:
+            INSTANCES.pop(sid, None)
+        _forget_instance_runtime(sid, item, guard_already_stopped=True)
+        log.info("本地实例停止 %s", sid[:8])
+        return ok
     # 先停守护：容器正在被删，守护这时重连只会在日志里刷失败。
     # 但它只是「暂停」——删除失败会立刻救回来（见下面的 _restart_stealth_guard），
     # 否则一个仍在运行的实例会永久失去身份伪装（无头模式下立刻暴露 HeadlessChrome）。
@@ -2779,28 +2847,59 @@ except Exception as e:
     log.error("恢复已有实例失败（不影响启动，将在首次 /api/list 后重试）: %s", e)
 
 # M-38：清理上次异常退出遗留的 profile 临时容器（不阻塞启动）。
-try:
-    cleanup_temp_profile_containers()
-except Exception as e:
-    _note_swallowed("startup.cleanup_temp_profile", e)
+# 本地进程模式无 Docker，跳过这些容器侧维护。
+if not _lr().is_local():
+    try:
+        cleanup_temp_profile_containers()
+    except Exception as e:
+        _note_swallowed("startup.cleanup_temp_profile", e)
 
-# manager 重启后，已运行容器的 x11vnc 仍是创建时的参数；用持久化的全局档位
-# 热改一次，让"界面显示 / 实际帧率 / 用户上次选择"三者一致。
-try:
-    apply_vnc_refresh_to_running(get_global_vnc_refresh())
-except Exception as e:
-    log.debug("启动时热改 VNC 刷新跳过: %s", e)
+    # manager 重启后，已运行容器的 x11vnc 仍是创建时的参数；用持久化的全局档位
+    # 热改一次，让"界面显示 / 实际帧率 / 用户上次选择"三者一致。
+    try:
+        apply_vnc_refresh_to_running(get_global_vnc_refresh())
+    except Exception as e:
+        log.debug("启动时热改 VNC 刷新跳过: %s", e)
 
 
 def container_ip_by_id(container_id: str) -> str:
     if not container_id:
+        # 本地模式下实例没有容器 id，按 sid 反查回环 IP（调用方多数同时传了 sid，
+        # 这里优先从 INSTANCES 里找 local=True 且 container_id 为空的那条）。
+        if _lr().is_local():
+            with LOCK:
+                for s, it in INSTANCES.items():
+                    if it.get("local") and it.get("local_ip"):
+                        # 单实例场景够用；多实例时该函数被 cdp_* 以 sid 直接调用，
+                        # 那些入口已改用 sid，见 cdp_host()。
+                        return it["local_ip"]
         return ""
     try:
         c = client.containers.get(container_id)
         return container_ip(c)
+    except docker.errors.NotFound:
+        # 本地实例：container_id 为空，走 sid 反查分支由 container_ip_for_sid 处理。
+        return ""
     except Exception as e:
         _note_swallowed("container_ip_by_id", e)
         return ""
+
+
+def container_ip_for_sid(sid: str, item: dict | None = None) -> str:
+    """统一取实例 CDP IP：Docker 走容器网络，本地走回环 IP。
+
+    这是给所有 CDP 访问点用的新入口；旧的 container_ip_by_id(container_id) 保留
+    兼容，但本地模式实例 container_id 为空，必须走这里。
+    """
+    if _lr().is_local():
+        ip = _lr().local_container_ip("", sid)
+        if ip:
+            return ip
+        # 兜底：从内存实例读
+        it = item or INSTANCES.get(sid, {})
+        return str(it.get("local_ip") or "")
+    it = item or INSTANCES.get(sid, {})
+    return container_ip_by_id(it.get("container_id") or "")
 
 
 def manager_network() -> str:
@@ -2942,6 +3041,8 @@ def ensure_instances_on_manager_network() -> None:
     老版本创建的实例落在默认 bridge，跨网访问 CDP 会超时。manager 更新后
     这里会自动 network connect，旧实例随即恢复；已同网的容器是幂等操作。
     """
+    if _lr().is_local():
+        return  # 本地进程模式无 Docker 网络概念
     if time.time() - _LAST_NET_FIX[0] < 30:
         return
     _LAST_NET_FIX[0] = time.time()
@@ -2984,7 +3085,7 @@ def cdp_monitor_loop():
                     if item.get("status") == "running"
                 ]
             for sid, item in targets:
-                ip = container_ip_by_id(item.get("container_id"))
+                ip = container_ip_for_sid(item.get("sid") or "", item)
                 ready = False
                 if ip:
                     try:
@@ -3266,7 +3367,7 @@ def cdp_http(sid: str, path: str, method: str = "GET") -> object:
     if not path.startswith("/"):
         raise RuntimeError("非法 CDP 路径")
     item = get_instance(sid)
-    ip = container_ip_by_id(item.get("container_id"))
+    ip = container_ip_for_sid(item.get("sid") or "", item)
     if not ip:
         raise RuntimeError("容器网络未就绪")
     url = f"http://{ip}:9222{path}"
@@ -3286,7 +3387,7 @@ def cdp_command(sid: str, target_id: str, method: str, params: dict) -> dict:
     import websocket
 
     item = get_instance(sid)
-    ip = container_ip_by_id(item.get("container_id"))
+    ip = container_ip_for_sid(item.get("sid") or "", item)
     if not ip:
         raise RuntimeError("容器网络未就绪")
     url = f"ws://{ip}:9222/devtools/page/{target_id}"
@@ -3336,7 +3437,7 @@ async def index(request: Request):
 # 拆分出的前端静态资源（panel.css + js/*.js）。no-cache + ETag：每次刷新向
 # 服务端校验，内容没变走 304，升级后绝不会用到旧版脚本（历史上有旧 HTML
 # 缓存导致 DevTools 断连的教训）。
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_DIR = _app_dir() / "static"
 
 
 @app.get("/static/{fname:path}")
@@ -3402,6 +3503,21 @@ else:
     from extras_core import register as _register_extras_core
 bind_core_deps("extras_core", sys.modules[__name__])
 _register_extras_core(app)
+
+
+# 本地进程运行时（无 Docker / 二进制部署）：RUNTIME_BACKEND=local 时 manager 直接
+# 在本机拉起 Chrome；默认 docker，行为零改动。_lr() 定义在本文件靠前处，
+# 路由注册放在 app 创建之后（见下方），dispatch 通过 _lr() 惰性访问。
+if __package__:
+    from .local_runtime_core import register as _register_local_runtime
+else:
+    from local_runtime_core import register as _register_local_runtime
+bind_core_deps("local_runtime_core", sys.modules[__name__])
+_register_local_runtime(app)
+if _lr().is_local():
+    import atexit
+    atexit.register(_lr().cleanup_all_local)
+    log.info("运行时后端=local（本地进程模式，无需 Docker）")
 
 
 # 远端聚合并发上限（B-14）：串行时 N 台主机 = N×30s，最慢一台拖垮整个列表。
@@ -3615,7 +3731,7 @@ async def devtools_page(request: Request):
         except (TypeError, ValueError, OverflowError):
             port = 0
         cid = item.get("container_id") or ""
-        ip = container_ip_by_id(cid) if (cid and port > 0) else ""
+        ip = container_ip_for_sid(sid, item) if (port > 0) else ""
         if ip:
             task = asyncio.create_task(_prewarm_quiet(port, cid, ip))
             _PREWARM_TASKS.add(task)
@@ -3723,6 +3839,16 @@ async def api_health():
             status_code=503,
             detail=f"DATA_DIR 不可写，配置与任务修改无法保存: {_DATA_DIR_PROBE_ERROR}",
         )
+    if _lr().is_local():
+        # 本地进程模式不依赖 Docker；存活即可。内核缺失时给出 warning 但不阻断面板。
+        result = {"ok": True, "runtime": "local"}
+        if not _lr().find_browser_exe("full") and not _lr().find_browser_exe("headless"):
+            result["warnings"] = ["未找到浏览器内核，请先用 browser_fetch.py 下载或导入"]
+        if _LOAD_ERRORS:
+            result["warnings"] = result.get("warnings", []) + [
+                f"{p}: {msg}" for p, msg in sorted(_LOAD_ERRORS.items())
+            ]
+        return result
     try:
         await run_in_threadpool(client.ping)
     except Exception as e:
@@ -4368,7 +4494,7 @@ async def ws_cast(websocket: WebSocket, sid: str, tid: str):
 
     try:
         item = get_instance(sid)
-        ip = container_ip_by_id(item.get("container_id"))
+        ip = container_ip_for_sid(sid, item)
         if not ip:
             await websocket.send_json({"type": "error", "message": "容器网络未就绪"})
             await websocket.close()
@@ -4854,7 +4980,7 @@ async def cdp_json_proxy(port: int, rest: str, request: Request):
     item = instance_by_port(port)
     if not item:
         raise HTTPException(status_code=404, detail=f"端口 {port} 没有运行中的实例")
-    ip = container_ip_by_id(item.get("container_id"))
+    ip = container_ip_for_sid(item.get("sid") or "", item)
     if not ip:
         raise HTTPException(status_code=502, detail="容器网络未就绪")
 
@@ -4929,7 +5055,7 @@ async def cdp_devtools_http(port: int, rest: str, request: Request):
     item = instance_by_port(port)
     if not item:
         raise HTTPException(status_code=404, detail=f"端口 {port} 没有运行中的实例")
-    ip = container_ip_by_id(item.get("container_id"))
+    ip = container_ip_for_sid(item.get("sid") or "", item)
     if not ip:
         raise HTTPException(status_code=502, detail="容器网络未就绪")
 
@@ -5022,7 +5148,7 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
     if not item:
         await websocket.close(code=4404, reason=f"端口 {port} 没有运行中的实例")
         return
-    ip = container_ip_by_id(item.get("container_id"))
+    ip = container_ip_for_sid(item.get("sid") or "", item)
     if not ip:
         await websocket.close(code=503, reason="容器网络未就绪")
         return
@@ -5249,7 +5375,7 @@ async def novnc_http_proxy(port: int, rest: str, request: Request):
     item = instance_by_novnc_port(port)
     if not item:
         raise HTTPException(status_code=404, detail=f"端口 {port} 没有运行中的 VNC 实例")
-    ip = container_ip_by_id(item.get("container_id"))
+    ip = container_ip_for_sid(item.get("sid") or "", item)
     if not ip:
         raise HTTPException(status_code=502, detail="容器网络未就绪")
 
@@ -5299,7 +5425,7 @@ async def novnc_ws_proxy(websocket: WebSocket, port: int):
     if not item:
         await websocket.close(code=1008)
         return
-    ip = container_ip_by_id(item.get("container_id"))
+    ip = container_ip_for_sid(item.get("sid") or "", item)
     if not ip:
         await websocket.close(code=1011)
         return
@@ -5606,7 +5732,7 @@ async def ws_inspect(websocket: WebSocket, sid: str, tid: str):
 
     try:
         item = get_instance(sid)
-        ip = container_ip_by_id(item.get("container_id"))
+        ip = container_ip_for_sid(sid, item)
         if not ip:
             await websocket.send_json({"type": "error", "message": "容器网络未就绪"})
             await websocket.close()

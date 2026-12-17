@@ -65,7 +65,7 @@
 
 - 接口参数：`browser_stealth`（布尔，不传即关），容器 label `cdp.browser.stealth` 记 `1`/`0`，manager 重启后按 label 还原；开启的实例徽章会多一个「伪装」标记。**与启动器无关**，两种启动器都可开——不存在「界面显示已伪装、实际什么都没做」的静默降级。
 - 勾选状态记在浏览器 `localStorage`（`cdpManagerLauncherStealth`），下次打开新建弹窗沿用上次选择。复选框与启动器解耦：切启动器既不禁用也不清空勾选，从模板应用时以模板值为准。
-- **时区一致化没做**：Chrome 的 JS 时区由进程 `TZ` 决定，而 `TZ` 只在镜像里有 `/usr/share/zoneinfo` 时才有效。本镜像基于 `debian:bookworm-slim` 且没显式装 `tzdata`，无法确认它到底在不在——缺了会静默回落 UTC，等于假装改了。要真做，先确认/显式安装 `tzdata`，再用 CDP 读一次 `Intl.DateTimeFormat().resolvedOptions().timeZone` 验完再加。
+- **时区一致化已实现**：新建弹窗可选 IANA 时区（如 `Asia/Shanghai`），启动层向浏览器进程注入 `TZ` 环境变量，页面 JS `Date` / `Intl` 随之生效。镜像已显式安装 `tzdata`，`start.sh` 会校验 `/usr/share/zoneinfo/$TZ` 存在才 `export TZ`，缺失则告警并回落 UTC（不会静默假装改了）。详情与环境变量表见下文「功能」与「可配置环境变量」。
 - 偏好的写入边界（坑，两条路径处理方式不同）：
   - `pydoll`：落盘是 `preferences.update(...)`，**顶层浅合并**——我们给的每个顶层 key 会整块替换既有值。所以它的 `browser_preferences` 只写 `intl` / `webrtc` / `enable_do_not_track` 这种叶子型键，**绝不写 `profile`**（否则持久目录里的密码管理、内容设置会整块丢失）。副作用只有 `intl` 块里的兄弟键（如 `charset_default`）被冲掉，Chrome 会自己补默认值。
   - `chrome` 直接启动：`chrome_stealth.py` 用**深合并**只覆盖点名的叶子，`profile` 块、`intl.charset_default`、`webrtc.multiple_routes_enabled` 等兄弟键全部保留。写盘走「临时文件 + `os.replace`」，避免 Chrome 读到半个文件；原文件不是合法 JSON 时先备份成 `Preferences.bad` 再重建，不静默丢数据。
@@ -122,7 +122,9 @@ Chrome 官方 zip 本身约 198 MB，但解压后是 412 MB，再加系统库和
 
 **刻意保留**：`libvk_swiftshader.so` / `libEGL.so` / `libGLESv2.so`。虽然启动参数有 `--disable-gpu`，实测删除后 WebGL 会变成 `NO_WEBGL`；它们合计仅 4 MB，不值得为省这点空间丢功能。
 
-> **平台支持：仅 amd64 / x86_64**：浏览器镜像在构建时硬编码下载 Chrome for Testing 的 `linux64` 二进制（`Dockerfile.browser` / `Dockerfile.browser-headless`），因此 **full / headless 两份 browser 镜像只支持 x86_64**。基础镜像 `debian:bookworm-slim` 的 digest 是多架构 index，但那只覆盖基础层，不代表浏览器镜像支持 ARM。在 arm64 主机（树莓派、ARM 云主机、Apple Silicon 虚拟机）上：manager 镜像是纯 Python 可以正常构建运行，但两份 browser 镜像会装进 x86_64 的 Chrome 而无法执行，容器起不来。ARM 主机要么用 QEMU（如 `docker run --platform linux/amd64` / buildx 模拟，性能下降），要么改用其它兼容方案；**原生 arm64 的 Chrome for Testing 包支持尚未验证，本版本未提供**。请勿在 ARM 主机上按 x86 的方式直接 `docker compose build` 后期待浏览器可用。
+> **平台支持**：
+> - **Docker 镜像方式仅 amd64 / x86_64**：浏览器镜像构建时硬编码下载 Chrome for Testing 的 `linux64` 二进制（`Dockerfile.browser` / `Dockerfile.browser-headless`），因此 **full / headless 两份 browser 镜像只支持 x86_64**。基础镜像 `debian:bookworm-slim` 的 digest 是多架构 index，但那只覆盖基础层，不代表浏览器镜像支持 ARM。在 arm64 主机（树莓派、ARM 云主机、Apple Silicon 虚拟机）上用 Docker 方式时：manager 镜像是纯 Python 可以正常构建运行，但两份 browser 镜像会装进 x86_64 的 Chrome 而无法执行，容器起不来；要么用 QEMU（`docker run --platform linux/amd64` / buildx 模拟，性能下降），要么改用下面的二进制方式。
+> - **二进制方式跟随本机架构**：`browser_fetch.py` 会按运行平台下载对应内核（`linux64` / `win64` / `mac-arm64` / `mac-x64`），其中 **Chrome for Testing 提供 `linux64` 与 `mac-arm64`**，但**目前没有官方 Linux arm64 包**——Linux ARM 主机用二进制本地模式时同样需要先准备可执行的 Chrome（可自行编译或用发行版 Chromium，并放到 `LOCAL_BROWSER_DIR` 约定目录）。macOS Apple Silicon 可用 `mac-arm64` 内核。`--platform` 可在联网 x86 机上交叉下载再拷贝到目标机；架构不匹配时由 `start.sh` / 本地后端的 `ldd` / 可执行性检查拦截并给出明确错误，不会静默起不来。
 
 manager 启动后挂载宿主机 Docker socket，按需创建/销毁 browser 容器。完整内核容器内部固定使用 9222（CDP）、5900（VNC）、6080（noVNC），无头内核只使用 9222，再通过端口映射分配宿主机独立端口。`start.sh` 由两份镜像共用，改动它会同时重建两份 browser 镜像；只升级 manager 时大镜像层命中缓存，几乎零下载。
 
@@ -133,7 +135,12 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `BROWSER_IMAGE_FULL` / `BROWSER_IMAGE_HEADLESS` | 官方 GHCR 镜像 | 指定两份 browser 镜像；旧 `BROWSER_IMAGE` 仍作为 full 镜像兼容 |
-| `AUTO_PULL_IMAGES` | `1` | 开启定时自动更新；设 `0` 关闭 |
+| `RUNTIME_BACKEND` | `docker` | 运行时后端：`docker`（默认，容器方式）或 `local`（本地进程方式，无 Docker，见「二进制部署」）。非 docker/local 的值回落 docker |
+| `LOCAL_BROWSER_DIR` | `<DATA_DIR>/browsers` | 本地进程模式的浏览器内核根目录（与 `browser_fetch.py --out` 一致） |
+| `LOCAL_CHROME_VERSION` | 空 | 本地模式选内核版本；留空取该内核类型下最新版本目录 |
+| `LOCAL_LOOPBACK_BASE` / `LOCAL_LOOPBACK_START` | `127.0.0` / `2` | 本地模式分配实例的回环 IP 段与起始号（`127.0.0.2` 起）；目标机若不支持该段需改并预配路由 |
+| `WS_DRIVER` | `websockets-sansio` | 二进制入口的 WS 实现；旧 uvicorn/websockets 环境设 `auto` 回退默认 |
+| `AUTO_PULL_IMAGES` | `1` | 开启定时自动更新；设 `0` 关闭（local 模式自动跳过镜像拉取） |
 | `AUTO_UPDATE_INTERVAL_HOURS` | `6` | 定时自动更新的检查间隔（小时，最小 1）：默认每 6 小时检查一次，仅当无运行实例时拉取 |
 | `PUBLIC_HOST` | 空 | 反向代理时填对外地址，如 `https://cdp.example.com`；留空按请求 Host 生成链接 |
 | `API_KEY` | 空 | 可选。设置后本机所有管理 API 与经 manager 代理的 CDP / WS 都需带同一密钥；留空则完全不启用鉴权，行为与单主机部署一致。**注意它只保护 manager 代理路由，不保护宿主机直连的浏览器端口**（9222 / 5900 / 6080，见 `BROWSER_PORTS_BIND`） |
@@ -277,7 +284,7 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 - **只读分享水印**：分享观看页大画面叠加时间戳水印，防止截屏转播无法追溯
 - **主题与快捷键**：顶栏工具菜单切换深色/浅色主题（存 localStorage）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
 
-新增 API（均需 API_KEY）：`/api/audit`、`/api/tags`、`/api/snippets`、`/api/templates`、`/api/recordings`、`/api/schedules`、`/api/batch/exec`（支持 `Runtime.evaluate` 与 `Page.navigate`）、`/api/metrics`、`/api/instance/{sid}/meta`（GET/PUT 显示名与备注）、`/api/notify/config`（GET/PUT 异常通知配置）、`/api/config/export`（GET）、`/api/config/import`（POST，校验 format/version 与键白名单）、`/api/fingerprint/probe`（POST 指纹采集）、`/api/cookies/export` 与 `/api/cookies/import`（POST Cookies 迁移）、`/api/proxy/pool/parse`（POST 代理池解析校验）、`/api/vault/status|init|unlock|lock` 与 `/api/vault/secrets`（GET/PUT/DELETE 保险库），以及 WS `/ws/inspect/{sid}/{tid}?domain=network|network-quiet|console|performance|all`（保留给脚本注入/批量执行等主应用功能；`network-quiet` 为新增低暴露抓包模式，见上；开发者工具本身走原生 DevTools 的同源代理）。另有只读体检端点 `GET /api/devtools/exposure`（可带 `?domain=` 过滤，返回各模式的 CDP 域配置与静态风险推断）。
+新增 API（均需 API_KEY）：`/api/audit`、`/api/tags`、`/api/snippets`、`/api/templates`、`/api/recordings`、`/api/schedules`、`/api/batch/exec`（支持 `Runtime.evaluate` 与 `Page.navigate`）、`/api/metrics`、`/api/instance/{sid}/meta`（GET/PUT 显示名与备注）、`/api/notify/config`（GET/PUT 异常通知配置）、`/api/config/export`（GET）、`/api/config/import`（POST，校验 format/version 与键白名单）、`/api/fingerprint/probe`（POST 指纹采集）、`/api/cookies/export` 与 `/api/cookies/import`（POST Cookies 迁移）、`/api/proxy/pool/parse`（POST 代理池解析校验）、`/api/vault/status|init|unlock|lock` 与 `/api/vault/secrets`（GET/PUT/DELETE 保险库）、`/api/runtime/status`（GET 运行时后端与内核发现）、`/api/runtime/browser/install`（POST 内核下载/离线导入，local 模式），以及 WS `/ws/inspect/{sid}/{tid}?domain=network|network-quiet|console|performance|all`（保留给脚本注入/批量执行等主应用功能；`network-quiet` 为新增低暴露抓包模式，见上；开发者工具本身走原生 DevTools 的同源代理）。另有只读体检端点 `GET /api/devtools/exposure`（可带 `?domain=` 过滤，返回各模式的 CDP 域配置与静态风险推断）。
 
 ### CDP 脚本注入
 
@@ -589,6 +596,104 @@ docker run -d \
   ghcr.io/forallcodesouls/cdp-browser-manager:latest
 ```
 
+## 二进制部署（无 Docker / 无外网服务器）
+
+前面的 Docker Compose 方式需要目标机能跑 Docker、且能拉取 GHCR 镜像。对于**没有 Docker**、或**完全无法访问外网**的服务器，可用二进制方式：manager 打包成一个自包含可执行程序（免装 Python / pip），浏览器内核单独下载后离线带入，或在程序内下载。
+
+### 两种运行后端
+
+用环境变量 `RUNTIME_BACKEND` 选择（默认 `docker`，与前面的部署完全一致）：
+
+| 后端 | 值 | manager 如何开浏览器 | 适用 |
+|---|---|---|---|
+| Docker（默认） | `docker` | 通过 Docker API 创建 browser 容器 | 有 Docker、能拉镜像，功能最全（含 VNC） |
+| 本地进程 | `local` | 直接在本机拉起 Chrome 进程，无需 Docker | 无 Docker / 无外网的服务器、二进制部署 |
+
+本地进程后端的关键适配：每个实例分配一个独立回环 IP（`127.0.0.x`），用内置纯 Python TCP 转发器把 `<回环IP>:9222` 转发到 Chrome 真实监听的调试端口。因此抓屏、CDP 代理、DevTools、noVNC 等所有访问路径与 Docker 模式**完全一致**，面板无需改动。实例元数据写 `DATA_DIR/local_instances.json`，manager 重启后按 pid 存活探测恢复。
+
+> **本地模式的能力边界（诚实说明）**：
+> - 默认建议用 **headless-new / headless** 内核——只需一个 Chrome 可执行文件，不依赖 X11，最省事。
+> - **full 内核**需要 X 显示：本机装有 `Xvfb` 时会自动起一个虚拟屏；没有 Xvfb 且未设 `DISPLAY` 时会明确报错提示改用 headless-new 或安装 xvfb。VNC / noVNC 端口转发在对应服务存在时才可用；**CDP 抓屏始终可用**，这才是本地模式的主画面方式。
+> - 本地模式的「持久目录」落在 `DATA_DIR/local_profiles/<名字>`（不再是 Docker Volume），跨实例独占检查、导入导出语义与 Docker 模式一致。
+> - `browser_launcher=pydoll` 在本地模式退化为 `chrome` 直接启动（同一二进制，行为等价）。
+
+### 第 1 步：准备二进制程序
+
+在**联网的构建机**上（需 Python 3.11+）：
+
+```bash
+# 安装打包依赖（一次性）
+python3 -m pip install -r requirements.txt pyinstaller
+
+# 只打 manager（推荐离线分发：内核另行携带）
+bash build_binary.sh
+
+# 或：连内核一起打进包（构建机需能访问外网）
+bash build_binary.sh --with-core headless        # 无头内核（推荐）
+bash build_binary.sh --with-core full            # 完整内核
+bash build_binary.sh --with-core headless --version 159.0.8154.59 --sha256 <官方zip的sha256>
+```
+
+产物在 `dist-bundle/cdp-manager-<系统>-<架构>/`，内含 `cdp-manager`（Windows 为 `.exe`）、`browsers/`（内核，若打了）、`browser_fetch.py`、`start.sh` 等。把整个目录拷到目标服务器即可，目标机**无需 Python、无需 Docker**。
+
+> `build_binary.sh` 的产物是 onedir 目录（不是单文件）：启动快、内核和 `data/` 都放在同级目录，天然持久化。数据目录默认 `<可执行文件同级>/data`，可用 `DATA_DIR` 覆盖。
+
+### 第 2 步：准备浏览器内核（两种方式二选一）
+
+内核是几十到几百 MB 的 Chrome for Testing，来自 Google 官方。有两种带到无外网服务器的办法：
+
+**方式 A — 联网机离线下载，拷到目标机导入**
+
+```bash
+# 联网机：下载内核 zip（HEADLESS 用 --mode headless）
+python browser_fetch.py download --mode headless --out ./browser-bin
+# 校验并记下 sha256（目标机可复核）
+python browser_fetch.py sha256 ./browser-bin/.cache/headless-<版本>-linux64.zip
+
+# 把 zip 拷到目标机，例如 /opt/cdp/browsers/ 下，然后导入：
+python browser_fetch.py import /opt/cdp/chrome.zip \
+  --mode headless --version <版本> --out /opt/cdp/browsers \
+  --sha256 <上一步的sha256>
+```
+
+`import` 与 `download` 用**同一套版本化目录约定**：`<out>/<mode>/<版本>/...`，导入后 manager 自动发现。解压带路径穿越防护、跳过符号链接、原子落盘；SHA256 不一致直接拒绝。
+
+**方式 B — 在程序内下载（目标机可达内网镜像源 / 官方源）**
+
+manager 提供 `POST /api/runtime/browser/install`，body：`{"action":"download","mode":"headless","url":"https://内网镜像/chrome.zip","version":"159.0.8154.59","sha256":"..."}`。`url` 可指向内网镜像（必须是 `https://`，防 SSRF）；不传 `url` 则从 Chrome for Testing 官方源取 Stable 版。也支持 `{"action":"import","mode":"headless","version":"...","zip_path":"/绝对路径/chrome.zip"}` 让程序代替命令行做离线导入（调用时带 `API_KEY` 的话同样需要密钥）。内核管理目前通过这个接口或 `browser_fetch.py` 命令行完成，没有单独的面板菜单。
+
+> 完全无外网、也没有联网构建机时，需要先在有网的另一台机器用方式 A 下载，再经内网介质（U 盘 / 内网文件服务器）拷入——这是无法访问外网的服务器的通用落地路径。
+
+### 第 3 步：运行
+
+```bash
+cd dist-bundle/cdp-manager-<系统>-<架构>
+
+# 本地进程模式启动
+export RUNTIME_BACKEND=local
+export LOCAL_BROWSER_DIR=./browsers          # 内核目录（与 browser_fetch 的 --out 一致）
+export DATA_DIR=./data                       # 可选，默认就是同级 ./data
+export API_KEY=你的密钥                        # 对外暴露时务必设置
+./cdp-manager                                # Windows: cdp-manager.exe
+```
+
+浏览器打开 `http://服务器IP:8000`，点「新建实例」选 headless-new，卡片 CDP 徽章应变为「CDP 已就绪」。`GET /api/health` 在 local 模式下不检查 Docker，只校验数据目录可写与面板存活；内核缺失时以 `warnings` 字段提示而非阻断启动。`GET /api/runtime/status` 返回当前后端、内核发现情况与本地实例数，便于核对。
+
+> 二进制程序监听地址 / 端口用 `HOST` / `PORT` 环境变量（默认 `0.0.0.0:8000`）。若目标机 uvicorn/websockets 版本较旧导致 WS 异常，可设 `WS_DRIVER=auto` 回退默认实现。
+
+### 与 Docker 方式的能力对照
+
+| 能力 | Docker Compose | 二进制 + local |
+|---|---|---|
+| 需要 Docker | 是 | 否 |
+| 需要外网 | 首次拉镜像需要 | 不需要（内核离线带入） |
+| headless / headless-new | 支持 | 支持（推荐） |
+| full + VNC 整窗 | 支持（镜像自带 Xvfb/VNC） | 需本机 Xvfb；否则用 CDP 抓屏 |
+| CDP 抓屏 / DevTools / 抓包 / 注入 | 支持 | 完全一致 |
+| 多主机 / 鉴权 / 分享 / 审计 / 备份 | 支持 | 完全一致 |
+| 自动更新浏览器镜像 | 支持 | 改用 `browser_fetch.py download` 更新内核目录 |
+| 平台 | 仅 x86_64 镜像 | 跟随内核架构（见上文平台支持说明） |
+
 ## 外部调用
 
 每个实例都暴露标准的 Chrome DevTools Protocol（CDP）端点，任何实现 CDP 客户端的库都可以直接连接，无需针对本项目做适配。
@@ -713,15 +818,28 @@ uvicorn main:app --host 0.0.0.0 --port 8000 --ws websockets-sansio
 
 - `--ws websockets-sansio` 不能省：websockets≥13 已移除 legacy API，漏掉会导致 `/ws/cast`、`/ws/state`、DevTools 代理整体失效。
 - **端口预占锁**：用 uvicorn CLI 这样启动时 flock 锁会自动生效；若用 gunicorn、自定义 Python 入口或 systemd 里直接 `python -m ...` 启动（非 uvicorn CLI），需在环境变量里显式设 `MANAGER_PORT_LOCK=1`（systemd 中写 `Environment=MANAGER_PORT_LOCK=1`）才会抢锁，否则该防护不生效。
-- **docker.sock 是硬依赖**：裸跑时若所在环境没有可用的 Docker 守护进程（未挂 socket / DOCKER_HOST 不可达），manager 面板能起，但创建实例、镜像列表等 Docker 相关操作会返回 503，不能只靠 `pip install` 就当完整部署用。
+- **docker.sock 是 docker 后端的硬依赖**：默认 `RUNTIME_BACKEND=docker` 裸跑时，若没有可用 Docker 守护进程，面板能起，但创建实例、镜像列表等会返回 503。若目标机**没有 Docker**，改用 `RUNTIME_BACKEND=local` 本地进程后端（或二进制部署），此时不需要 docker.sock，详见「二进制部署」。
+
+**构建二进制部署包**（无 Docker / 无外网目标机，产物为自包含 onedir 目录）：
+
+```bash
+python3 -m pip install -r requirements.txt pyinstaller
+bash build_binary.sh                          # 只打 manager，内核离线另行带入
+bash build_binary.sh --with-core headless      # 或联网连带打入内核
+bash build_binary.sh --zip /path/chrome.zip --browser-mode headless --version <版本>  # 离线 zip 打入
+# 内核工具也可单独用：python browser_fetch.py --help
+```
 
 ## 修改后自检
 
 改完代码可以先在本地跑一遍静态检查，确认没有低级错误再提交：
 
 ```bash
-python -m py_compile app/*.py                      # 后端语法（含全部拆分模块、features_core 与 extras_core）
-python -m unittest discover -s . -p "test_*.py"  # 全部 Python 测试（含 monitor/prefs 同步、WS 心跳、增量 pull、回放健壮性）
+python -m py_compile app/*.py browser_fetch.py run_binary.py  # 后端语法（含全部拆分模块、features_core/extras_core/local_runtime_core）
+python -m unittest discover -s . -p "test_*.py"  # 全部 Python 测试（含 monitor/prefs 同步、WS 心跳、增量 pull、回放健壮性、本地运行时/下载器/分派）
+python -m unittest test_local_runtime -v          # 浏览器下载器 + 本地运行时单测（无需 Docker/真浏览器）
+python -m unittest test_local_dispatch -v          # local/docker 两种后端的 CDP 地址分派契约
+bash -n build_binary.sh                           # 二进制构建脚本语法
 python test_multihost.py                          # 多主机/鉴权自测（纯逻辑；装了 fastapi+httpx 会连 mock 远端跑完整集成测试）
 node test_devtools_ui.js                          # 原生 DevTools 入口/URL/语言热切换自检（需 npm i jsdom）
 node test_monitor_sync_ui.js                      # 监控勾选跨主机同步自检
@@ -878,8 +996,8 @@ docker logs --since 10m <容器名> 2>&1 | \
 
 ## 注意
 
-- 容器使用 `--no-sandbox`，适合内网受控环境，不要裸奔公网。
-- manager 挂载了 `docker.sock`，等同于拥有宿主机 Docker 控制权，只能在可信内网使用。
+- 浏览器使用 `--no-sandbox`，适合内网受控环境，不要裸奔公网（Docker 与本地进程后端都是）。
+- Docker 部署的 manager 挂载了 `docker.sock`，等同于拥有宿主机 Docker 控制权，只能在可信内网使用；二进制本地模式不需要 docker.sock，但仍应设 `API_KEY` 并限制网络暴露。
 - 三份镜像均由 GitHub Actions 自动构建推送至 ghcr.io；CI 里是三个独立步骤、独立构建缓存，改无头镜像不会重打完整镜像；同一分支的构建会排队，避免 `latest` 被旧 run 覆盖，也可在 Actions 页面手动触发重建。
 - 每次构建成功后 CI 会自动做两类回归：manager 镜像启动并探测核心接口；full/headless 浏览器镜像分别启动容器，用几种独立的 Python 客户端连接 CDP，验证导航、DOM 读取、JS 执行和截图。测试脚本只在 CI 运行，不进入运行时镜像，也不会在本地开发机安装测试依赖。
 - 创建实例时会扫描宿主机上所有 Docker 容器占用的端口，避让非本管理器创建的 9222/5900/6080 段端口。
