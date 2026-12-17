@@ -76,6 +76,18 @@ console.log("[渲染] 主题卡片");
     ok((art.getAttribute("style") || "").indexOf("/static/themes/" + id + "-thumb.webp") >= 0,
       "角色主题 " + id + " 卡片使用立绘缩略图");
   });
+  // 深/浅色基础主题：迷你界面预览（用主题自身配色变量绘制），不再是单色渐变
+  ["dark", "light"].forEach(id => {
+    const card = w.document.querySelector('.theme-card[data-theme-id="' + id + '"]');
+    const art = card.querySelector(".theme-card-art.base");
+    ok(!!art, id + " 卡片使用 base 预览容器");
+    ok(/--p-bg:#[0-9a-f]{6}/.test(art.getAttribute("style") || ""), id + " 预览带 --p-bg 配色变量");
+    ok(!!art.querySelector(".t-mock .t-side") && !!art.querySelector(".t-mock .t-main"),
+      id + " 预览含迷你侧栏与主区域");
+  });
+  // 无障碍：当前卡片 aria-pressed=true，其余 false
+  eq(cards[0].getAttribute("aria-pressed"), "true", "当前主题 aria-pressed=true");
+  eq(cards[1].getAttribute("aria-pressed"), "false", "非当前主题 aria-pressed=false");
   eq(w.__errs.length, 0, "渲染无 JS 异常");
   w.close();
 }
@@ -93,6 +105,10 @@ console.log("[切换] setTheme / applyTheme");
     "切换后 sakura 卡片高亮");
   ok(!w.document.querySelector('.theme-card[data-theme-id="dark"]').classList.contains("on"),
     "旧主题卡片取消高亮");
+  eq(w.document.activeElement && w.document.activeElement.getAttribute("data-theme-id"), "sakura",
+    "切换后焦点留在选中的卡片上（重绘不丢焦点）");
+  eq(w.document.querySelector('.theme-card[data-theme-id="sakura"]').getAttribute("aria-pressed"), "true",
+    "切换后 aria-pressed 同步为 true");
   w.eval('setTheme("mint")');
   eq(w.document.documentElement.getAttribute("data-theme"), "mint", "切到 mint 主题");
   w.eval('applyTheme("light")');
@@ -148,6 +164,12 @@ console.log("[样式与资源] 主题变量块与立绘文件");
   ok(/\.theme-art\s*\{[^}]*pointer-events:\s*none/.test(css), "立绘层不拦截指针事件");
   ok(/header\s*\{\s*z-index:\s*3;\s*\}/.test(css), "顶栏位于立绘层之上");
   ok(css.indexOf('body:has(#frameWrap[style*="block"]) .theme-art') >= 0, "有画面显示时立绘自动淡出");
+  ok(css.indexOf('body:has(#logDrawer.open) .theme-art') >= 0, "日志抽屉打开时立绘自动淡出");
+  ok(css.indexOf('body:has(.layout.monitor-mode) .theme-art') >= 0, "监控主面板打开时立绘自动淡出");
+  ok(css.indexOf(".theme-card:hover:not(:disabled)") >= 0, "卡片 hover 规则特异性足够，不被全局 button:hover 覆盖");
+  ok(css.indexOf(".t-mock .t-side") >= 0 && css.indexOf(".t-mock .t-main") >= 0, "panel.css 含迷你界面预览样式");
+  const bootJs = fs.readFileSync(path.join(__dirname, "app", "static", "js", "06-boot.js"), "utf8");
+  ok(bootJs.indexOf("function themeCardPreview(") >= 0, "06-boot.js 定义 themeCardPreview 预览生成函数");
   ART_THEMES.forEach(id => {
     ["", "-thumb"].forEach(suffix => {
       const f = path.join(__dirname, "app", "static", "themes", id + suffix + ".webp");

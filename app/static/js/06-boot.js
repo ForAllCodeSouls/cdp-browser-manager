@@ -420,8 +420,10 @@
         // 主题清单：dark / light 为基础主题；其余为角色主题（配色变量 + 右下角立绘装饰，
         // 立绘为项目自制生成的原创角色插画，见 app/static/themes/）。
         const THEMES = [
-            { id: "dark", name: "深色", desc: "默认暗色", swatches: ["#0e1016", "#5b8cff"], art: "" },
-            { id: "light", name: "浅色", desc: "明亮清爽", swatches: ["#f4f6fb", "#3b6fe0"], art: "" },
+            { id: "dark", name: "深色", desc: "默认暗色", swatches: ["#0e1016", "#5b8cff"], art: "",
+              preview: { bg: "#0e1016", surface: "#1c2030", accent: "#5b8cff", muted: "#8b90a5" } },
+            { id: "light", name: "浅色", desc: "明亮清爽", swatches: ["#f4f6fb", "#3b6fe0"], art: "",
+              preview: { bg: "#eef1f8", surface: "#ffffff", accent: "#3b6fe0", muted: "#6b7390" } },
             { id: "sakura", name: "樱·初雪", desc: "和风樱色 · 原创立绘", swatches: ["#170f1f", "#ff7eb6"], art: "sakura" },
             { id: "nocturne", name: "星野·夜曲", desc: "星夜霓虹 · 原创立绘", swatches: ["#070d1e", "#4fc8ff"], art: "nocturne" },
             { id: "crimson", name: "绯月·夜宴", desc: "哥特暗红 · 原创立绘", swatches: ["#120a0e", "#e2495c"], art: "crimson" },
@@ -449,16 +451,24 @@
         }
         applyTheme(uiTheme);
         function closeTheme() { $("themeMask").classList.remove("open"); }
+        function themeCardPreview(t) {
+            if (t.art) {
+                return '<div class="theme-card-art" style="background-image:url(/static/themes/' + t.art + '-thumb.webp)"></div>';
+            }
+            // 深色 / 浅色：用主题配色画一个迷你界面（顶栏按钮 + 侧栏列表 + 主区域）
+            const p = t.preview || { bg: t.swatches[0], surface: t.swatches[0], accent: t.swatches[1], muted: t.swatches[1] };
+            return '<div class="theme-card-art base" style="--p-bg:' + p.bg + ';--p-surface:' + p.surface + ';--p-accent:' + p.accent + ';--p-muted:' + p.muted + '">'
+                + '<div class="t-mock"><div class="t-side"><i></i><i></i><i></i><i></i></div>'
+                + '<div class="t-main"><b></b><span></span><span></span><span></span></div></div></div>';
+        }
         function renderThemeGrid() {
             const grid = $("themeGrid");
             if (!grid) return;
             grid.innerHTML = THEMES.map(t => {
                 const on = t.id === uiTheme;
-                const art = t.art
-                    ? '<div class="theme-card-art" style="background-image:url(/static/themes/' + t.art + '-thumb.webp)"></div>'
-                    : '<div class="theme-card-art base" style="background:linear-gradient(135deg,' + t.swatches[0] + ' 0%,' + t.swatches[1] + ' 130%)"></div>';
-                return '<button class="theme-card' + (on ? ' on' : '') + '" data-theme-id="' + t.id + '" onclick="setTheme(' + jsArg(t.id) + ')" title="' + esc(t.name) + '">'
-                    + art
+                return '<button class="theme-card' + (on ? ' on' : '') + '" data-theme-id="' + t.id + '" aria-pressed="' + (on ? 'true' : 'false')
+                    + '" onclick="setTheme(' + jsArg(t.id) + ')" title="' + esc(t.name) + '">'
+                    + themeCardPreview(t)
                     + '<div class="theme-card-meta"><span class="theme-card-name">' + esc(t.name) + '</span>'
                     + '<span class="theme-card-desc">' + esc(t.desc) + '</span>'
                     + '<span class="theme-dots"><i style="background:' + t.swatches[0] + '"></i><i style="background:' + t.swatches[1] + '"></i></span></div>'
@@ -475,6 +485,9 @@
             applyTheme(id);
             pushPrefs();
             renderThemeGrid();
+            // 重绘后原按钮已销毁，把焦点还给当前选中的卡片（键盘用户不丢焦点）
+            const cur = document.querySelector("#themeGrid .theme-card.on");
+            if (cur) { try { cur.focus(); } catch (e) {} }
             toast("已切换到「" + themeInfo(uiTheme).name + "」主题", "ok");
         }
         // R4-05：mask id → 关闭函数显式映射，覆盖全部弹窗，Esc 不再只认其中 7 个。

@@ -170,8 +170,11 @@
         html[data-theme="nocturne"] .theme-art { background-image: url("/static/themes/nocturne.webp"); opacity: .36; }
         html[data-theme="crimson"] .theme-art { background-image: url("/static/themes/crimson.webp"); opacity: .34; }
         html[data-theme="mint"] .theme-art { background-image: url("/static/themes/mint.webp"); opacity: .3; }
-        /* 正在观看实例画面（#frameWrap 显示）时几乎隐去立绘，避免干扰读屏。 */
+        /* 正在观看实例画面（#frameWrap 显示）、打开运行日志抽屉或监控主面板时，
+           几乎隐去立绘，避免干扰阅读画面与文字。 */
         body:has(#frameWrap[style*="block"]) .theme-art { opacity: .06; }
+        body:has(#logDrawer.open) .theme-art { opacity: .05; }
+        body:has(.layout.monitor-mode) .theme-art { opacity: .06; }
         /* 顶栏与弹窗始终在立绘之上 */
         header { z-index: 3; }
         @media (max-width: 760px) { .theme-art { display: none; } }
@@ -1486,14 +1489,34 @@
             text-align: left; cursor: pointer; font: inherit; color: var(--text);
             transition: transform .15s, border-color .15s, box-shadow .15s;
         }
-        .theme-card:hover { transform: translateY(-2px); border-color: var(--accent); box-shadow: 0 10px 26px rgba(0,0,0,.28); }
+        /* 注意带 :not(:disabled)：全局 button:hover:not(:disabled) 特异性更高，不加会被其灰底/灰边覆盖 */
+        .theme-card:hover:not(:disabled) {
+            transform: translateY(-2px); border-color: var(--accent); background: var(--surface-2);
+            box-shadow: 0 10px 26px rgba(0,0,0,.28);
+        }
         .theme-card.on { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft), 0 10px 26px rgba(0,0,0,.28); }
         .theme-card-art { height: 150px; background-size: cover; background-position: center 18%; background-repeat: no-repeat; }
-        .theme-card-art.base { position: relative; }
-        .theme-card-art.base::after {
-            content: ""; position: absolute; inset: 0;
-            background: radial-gradient(circle at 72% 28%, rgba(255,255,255,.18), transparent 56%);
+        /* 深/浅色基础主题没有立绘：用主题自己的配色变量（--p-bg / --p-surface / --p-accent / --p-muted）
+           画一个迷你界面缩略图，让卡片一眼看出是深色还是浅色。 */
+        .theme-card-art.base { position: relative; overflow: hidden; background: var(--p-bg); }
+        .t-mock { position: absolute; left: 16px; right: 16px; top: 16px; bottom: -6px; display: flex; gap: 5px; }
+        .t-mock .t-side {
+            width: 27%; border-radius: 6px 6px 0 0; background: var(--p-surface);
+            padding: 6px 5px; display: flex; flex-direction: column; gap: 4px;
+            box-shadow: 0 3px 12px rgba(0,0,0,.18);
         }
+        .t-mock .t-side i { display: block; height: 4px; border-radius: 2px; background: var(--p-muted); opacity: .5; }
+        .t-mock .t-side i:first-child { width: 62%; background: var(--p-accent); opacity: .85; }
+        .t-mock .t-main {
+            flex: 1; border-radius: 6px 6px 0 0; background: var(--p-surface);
+            padding: 6px 8px; display: flex; flex-direction: column; gap: 5px;
+            box-shadow: 0 3px 12px rgba(0,0,0,.18);
+        }
+        .t-mock .t-main b { display: block; height: 8px; width: 32%; margin-left: auto; border-radius: 3px; background: var(--p-accent); }
+        .t-mock .t-main span { display: block; height: 4px; border-radius: 2px; background: var(--p-muted); opacity: .45; }
+        .t-mock .t-main span:nth-of-type(1) { width: 74%; }
+        .t-mock .t-main span:nth-of-type(2) { width: 50%; }
+        .t-mock .t-main span:nth-of-type(3) { width: 62%; }
         .theme-card-meta { display: flex; flex-direction: column; gap: 2px; padding: 9px 11px 11px; }
         .theme-card-name { font-size: 13px; font-weight: 650; color: var(--text); }
         .theme-card-desc { font-size: 11px; color: var(--muted); }
