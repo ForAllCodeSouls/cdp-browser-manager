@@ -1,4 +1,6 @@
         :root {
+            /* 原生表单控件 / 选项弹层 / 原生滚动条跟随深色主题 */
+            color-scheme: dark;
             --bg: #0e1016;
             --surface: #191c26;
             --surface-2: #232735;
@@ -27,6 +29,7 @@
         }
         /* 浅色主题：仅覆盖颜色变量，布局与交互完全一致。用户切换后存 localStorage。 */
         html[data-theme="light"] {
+            color-scheme: light;
             --bg: #f4f6fb;
             --surface: #ffffff;
             --surface-2: #f0f2f8;
@@ -123,6 +126,7 @@
             --side-head-bg: rgba(24,13,18,.96);
         }
         html[data-theme="mint"] {
+            color-scheme: light;
             --bg: #eefaf6;
             --surface: #ffffff;
             --surface-2: #e3f5ef;

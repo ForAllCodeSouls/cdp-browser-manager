@@ -193,5 +193,72 @@ console.log("[i18n] 主题中心文案");
   w.close();
 }
 
+console.log("[i18n] 卡片静态文案按当前语言翻译");
+{
+  const w = makeDom();
+  w.applyLang("en");
+  w.openTheme();
+  eq(w.document.querySelector('.theme-card[data-theme-id="dark"] .theme-card-name').textContent, "Dark",
+    "英文下深色主题名翻译");
+  eq(w.document.querySelector('.theme-card[data-theme-id="dark"] .theme-card-desc').textContent, "Default dark",
+    "英文下深色主题描述翻译");
+  eq(w.document.querySelector('.theme-card[data-theme-id="dark"] .theme-card-on').textContent, "In use",
+    "英文下「使用中」角标翻译");
+  eq(w.document.querySelector('.theme-card[data-theme-id="sakura"] .theme-card-name').textContent, "Sakura · First Snow",
+    "英文下角色主题名翻译");
+  w.applyLang("zh");
+  eq(w.document.querySelector('.theme-card[data-theme-id="dark"] .theme-card-name').textContent, "深色",
+    "切回中文主题名还原");
+  eq(w.document.querySelector('.theme-card[data-theme-id="sakura"] .theme-card-desc').textContent, "和风樱色 · 原创立绘",
+    "切回中文角色主题描述还原");
+  eq(w.__errs.length, 0, "翻译过程无 JS 异常");
+  w.close();
+}
+
+console.log("[样式] color-scheme 与原生控件");
+{
+  ok(/:root\s*\{[^}]*color-scheme:\s*dark/.test(css), "深色为默认 color-scheme: dark");
+  ok(/html\[data-theme="light"\]\s*\{[^}]*color-scheme:\s*light/.test(css), "light 主题 color-scheme: light");
+  ok(/html\[data-theme="mint"\]\s*\{[^}]*color-scheme:\s*light/.test(css), "mint 主题 color-scheme: light");
+}
+
+console.log("[交互] 弹窗打开时远端同步 / 初始焦点");
+{
+  const w = makeDom();
+  w.openTheme();
+  eq(w.document.activeElement && w.document.activeElement.getAttribute("data-theme-id"), "dark",
+    "打开主题中心时焦点落在当前选中的卡片");
+  w.eval('uiPrefsRev = 0; applyRemotePrefs({theme: "crimson"}, 5)');
+  eq(w.document.querySelector("#themeGrid .theme-card.on").getAttribute("data-theme-id"), "crimson",
+    "弹窗打开时远端同步改主题，卡片高亮同步刷新");
+  w.close();
+}
+
+console.log("[健壮性] localStorage 被禁用（沙箱 iframe / 隐私模式）");
+{
+  const vc = new VirtualConsole();
+  const errs = [];
+  vc.on("jsdomError", e => errs.push(e.message));
+  const dom = new JSDOM(html, {
+    runScripts: "dangerously", url: "https://example.test/", virtualConsole: vc,
+    beforeParse(w) {
+      w.fetch = async () => ({ ok: true, json: async () => ({}) });
+      w.WebSocket = class { constructor() {} close() {} send() {} };
+      w.alert = () => {}; w.setInterval = () => 0; w.clearInterval = () => {};
+      Object.defineProperty(w, "localStorage", { get() { throw new Error("SecurityError"); } });
+    }
+  });
+  loadPanelScripts(dom.window);
+  const w = dom.window;
+  eq(w.eval("uiTheme"), "dark", "存储不可读时默认深色");
+  w.openTheme();
+  eq(w.document.querySelectorAll("#themeGrid .theme-card").length, ALL_THEMES.length,
+    "存储被禁时主题中心仍能正常渲染");
+  w.eval('setTheme("sakura")');
+  eq(w.document.documentElement.getAttribute("data-theme"), "sakura", "存储被禁时切换主题仍生效");
+  eq(errs.length, 0, "存储被禁时加载与切换无 JS 异常");
+  w.close();
+}
+
 console.log(`\n主题中心/角色主题测试：${passed} 通过 / ${failed} 失败`);
 process.exit(failed ? 1 : 0);

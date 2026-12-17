@@ -434,7 +434,10 @@
             for (const t of THEMES) if (t.id === id) return t;
             return THEMES[0];
         }
-        let uiTheme = localStorage.getItem("uiTheme") || "dark";
+        let uiTheme = "dark";
+        // 存储被禁用时（沙箱 iframe / 隐私模式）getItem 会抛 SecurityError，必须兜住，
+        // 否则会中断本文件后续的 MASK_CLOSE / 焦点观察器 / 快捷键等全部初始化。
+        try { uiTheme = localStorage.getItem("uiTheme") || "dark"; } catch (e) {}
         if (THEME_IDS.indexOf(uiTheme) < 0) uiTheme = "dark";
         // persist=false 用于响应其它标签页的 storage 事件：只改本页 DOM，绝不写回
         // localStorage（否则脏值被规范化后写回，会在标签页之间来回触发 storage 事件）。
@@ -448,6 +451,9 @@
             if (persist !== false) {
                 try { localStorage.setItem("uiTheme", t); } catch (e) {}
             }
+            // 主题中心开着时（例如远端主机同步过来新主题）同步刷新卡片高亮
+            const _tm = document.getElementById("themeMask");
+            if (_tm && _tm.classList.contains("open")) renderThemeGrid();
         }
         applyTheme(uiTheme);
         function closeTheme() { $("themeMask").classList.remove("open"); }
@@ -466,20 +472,26 @@
             if (!grid) return;
             grid.innerHTML = THEMES.map(t => {
                 const on = t.id === uiTheme;
-                return '<button class="theme-card' + (on ? ' on' : '') + '" data-theme-id="' + t.id + '" aria-pressed="' + (on ? 'true' : 'false')
+                // data-i18n 显式标记：卡片在 data-i18n-raw 容器内（防止用户数据被误翻），
+                // 但主题名/描述/「使用中」是静态文案，要按当前语言翻译。
+                return '<button type="button" class="theme-card' + (on ? ' on' : '') + '" data-theme-id="' + t.id + '" aria-pressed="' + (on ? 'true' : 'false')
                     + '" onclick="setTheme(' + jsArg(t.id) + ')" title="' + esc(t.name) + '">'
                     + themeCardPreview(t)
-                    + '<div class="theme-card-meta"><span class="theme-card-name">' + esc(t.name) + '</span>'
-                    + '<span class="theme-card-desc">' + esc(t.desc) + '</span>'
+                    + '<div class="theme-card-meta"><span class="theme-card-name" data-i18n="' + esc(t.name) + '">' + esc(t.name) + '</span>'
+                    + '<span class="theme-card-desc" data-i18n="' + esc(t.desc) + '">' + esc(t.desc) + '</span>'
                     + '<span class="theme-dots"><i style="background:' + t.swatches[0] + '"></i><i style="background:' + t.swatches[1] + '"></i></span></div>'
-                    + (on ? '<span class="theme-card-on">使用中</span>' : '')
+                    + (on ? '<span class="theme-card-on" data-i18n="使用中">使用中</span>' : '')
                     + '</button>';
             }).join("");
+            // observer 对 data-i18n-raw 容器内的新增节点整体跳过，这里显式翻译一次
+            if (typeof i18nWalk === "function") i18nWalk(grid);
         }
         function openTheme() {
             $("toolMenu").classList.remove("open");
             renderThemeGrid();
             $("themeMask").classList.add("open");
+            const cur = document.querySelector("#themeGrid .theme-card.on");
+            if (cur) { try { cur.focus(); } catch (e) {} }
         }
         function setTheme(id) {
             applyTheme(id);
