@@ -1,0 +1,73 @@
+/* ============================================================================
+   共享主题变量：供 4 个独立页面（cast / devtools / quiet / share）跟随主题中心。
+   管理页 index.html 使用 panel.css 自带的完整变量块，不依赖本文件。
+
+   设计：
+   - 本文件只定义 light + 4 个角色主题的 html[data-theme="..."] 变量块；
+     dark（默认深色）不设 data-theme，各页面自己的 :root 深色值即为 fallback。
+   - 变量是与各页面内联 :root 的并集：panel 通用变量 + devtools/quiet 的
+     --bar/--on/--ok 等特有变量，保证任一页面切换主题后所有控件都跟着变。
+   - theme-init.js 负责读 localStorage 的 uiTheme 写 data-theme，并响应其它
+     标签页/主机同步过来的主题变化。
+   ============================================================================ */
+
+html[data-theme="light"] {
+    color-scheme: light;
+    --bg: #f4f6fb; --surface: #ffffff; --surface-2: #f0f2f8; --surface-3: #e5e9f2;
+    --bar: #f0f2f8; --on: #e5e9f2;
+    --border: #d7dce8; --border-soft: #e6eaf2;
+    --text: #1e2333; --muted: #6b7390;
+    --accent: #3b6fe0; --accent-hover: #2d5cc4; --accent-soft: rgba(59,111,224,.12);
+    --success: #189b62; --ok: #189b62; --danger: #d64545; --warn: #c47f10;
+    --ok-bg: rgba(24,155,98,.12); --warn-bg: rgba(196,127,16,.12); --danger-bg: rgba(214,69,69,.12);
+    --radius: 10px;
+    --scroll-thumb: #bcc3d4; --scroll-thumb-hover: #9aa3ba; --scroll-track: transparent;
+}
+html[data-theme="sakura"] {
+    color-scheme: dark;
+    --bg: #170f1f; --surface: #221530; --surface-2: #2d1d3f; --surface-3: #3a2650;
+    --bar: #2d1d3f; --on: #3a2650;
+    --border: #4a3062; --border-soft: #35234a;
+    --text: #f6e9f7; --muted: #b79fc6;
+    --accent: #ff7eb6; --accent-hover: #ff9bc8; --accent-soft: rgba(255,126,182,.16);
+    --success: #6fe0b0; --ok: #6fe0b0; --danger: #ff6b8a; --warn: #ffc56b;
+    --ok-bg: rgba(111,224,176,.12); --warn-bg: rgba(255,197,107,.12); --danger-bg: rgba(255,107,138,.12);
+    --radius: 10px;
+    --scroll-thumb: #5a3b74; --scroll-thumb-hover: #7c56a0; --scroll-track: transparent;
+}
+html[data-theme="nocturne"] {
+    color-scheme: dark;
+    --bg: #070d1e; --surface: #0f172e; --surface-2: #16203f; --surface-3: #1f2c55;
+    --bar: #16203f; --on: #1f2c55;
+    --border: #2b3a6b; --border-soft: #1e2a52;
+    --text: #e6f0ff; --muted: #8f9fcc;
+    --accent: #4fc8ff; --accent-hover: #7cd8ff; --accent-soft: rgba(79,200,255,.14);
+    --success: #4fe0c0; --ok: #4fe0c0; --danger: #ff6b8f; --warn: #ffd166;
+    --ok-bg: rgba(79,224,192,.12); --warn-bg: rgba(255,209,102,.12); --danger-bg: rgba(255,107,143,.12);
+    --radius: 10px;
+    --scroll-thumb: #33487e; --scroll-thumb-hover: #4a63a6; --scroll-track: transparent;
+}
+html[data-theme="crimson"] {
+    color-scheme: dark;
+    --bg: #120a0e; --surface: #1d1016; --surface-2: #28151d; --surface-3: #351c26;
+    --bar: #28151d; --on: #351c26;
+    --border: #4a2330; --border-soft: #341a24;
+    --text: #f7e9ea; --muted: #b8989f;
+    --accent: #e2495c; --accent-hover: #f0606f; --accent-soft: rgba(226,73,92,.16);
+    --success: #5fcf9f; --ok: #5fcf9f; --danger: #ff5a6e; --warn: #e8b45c;
+    --ok-bg: rgba(95,207,159,.12); --warn-bg: rgba(232,180,92,.12); --danger-bg: rgba(255,90,110,.12);
+    --radius: 10px;
+    --scroll-thumb: #5a2b38; --scroll-thumb-hover: #7d3d4e; --scroll-track: transparent;
+}
+html[data-theme="mint"] {
+    color-scheme: light;
+    --bg: #eefaf6; --surface: #ffffff; --surface-2: #e3f5ef; --surface-3: #d2ede4;
+    --bar: #e3f5ef; --on: #d2ede4;
+    --border: #bfe2d6; --border-soft: #d8efe7;
+    --text: #15332c; --muted: #5d877c;
+    --accent: #16a88a; --accent-hover: #0f9176; --accent-soft: rgba(22,168,138,.13);
+    --success: #0f9d6a; --ok: #0f9d6a; --danger: #d64545; --warn: #c47f10;
+    --ok-bg: rgba(15,157,106,.12); --warn-bg: rgba(196,127,16,.12); --danger-bg: rgba(214,69,69,.12);
+    --radius: 10px;
+    --scroll-thumb: #a9d4c6; --scroll-thumb-hover: #86bfae; --scroll-track: transparent;
+}

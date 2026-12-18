@@ -448,6 +448,8 @@
             const html = document.documentElement;
             if (t === "dark") html.removeAttribute("data-theme");
             else html.setAttribute("data-theme", t);
+            // 浏览器标签 favicon 跟随主题换色（桌面 exe 图标为固定深色，不随页面切换）
+            if (window.CDMP_THEME_INIT) window.CDMP_THEME_INIT.apply(t, false);
             if (persist !== false) {
                 try { localStorage.setItem("uiTheme", t); } catch (e) {}
             }

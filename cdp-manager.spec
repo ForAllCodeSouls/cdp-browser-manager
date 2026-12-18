@@ -14,7 +14,10 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 datas = []
 # 前端模板与静态资源：冻结后 main.py 从 _MEIPASS/templates 与 /static 读取。
-datas += collect_data_files('app', includes=['templates/*', 'static/*', 'static/js/*', 'static/themes/*'])
+datas += collect_data_files('app', includes=[
+    'templates/*', 'static/*', 'static/js/*', 'static/themes/*',
+    'static/favicon.ico', 'static/theme-vars.css', 'static/js/theme-init.js',
+])
 # 顶层脚本（本地后端与下载器会 import 它们）。
 datas += [('start.sh', '.'), ('pydoll_start.py', '.'), ('chrome_stealth.py', '.'),
           ('browser_fetch.py', '.')]
@@ -58,6 +61,7 @@ exe = EXE(
     strip=False,
     upx=False,
     console=True,
+    icon='app/static/favicon.ico',  # 深色主题桌面图标（Windows exe；非 Windows 平台 PyInstaller 自动忽略）
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

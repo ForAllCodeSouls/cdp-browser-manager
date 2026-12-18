@@ -4,11 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>浏览器只读分享</title>
+<link rel="stylesheet" href="/static/theme-vars.css">
 <style>
     :root {
         --bg: #0f1117; --surface: #171a23; --surface-2: #1f2330;
         --border: #2a3042; --text: #e6e8ef; --muted: #9aa3b5;
-        --accent: #5b8cff; --danger: #ff6b6b; --success: #4ade80; --radius: 10px;
+        --accent: #5b8cff; --accent-soft: rgba(91,140,255,.14); --danger: #ff6b6b; --success: #4ade80; --radius: 10px;
         --scroll-thumb: #3a4055; --scroll-thumb-hover: #4c5470; --scroll-track: transparent;
     }
     * { box-sizing: border-box; }
@@ -34,7 +35,7 @@
     header h1 { font-size: 15px; margin: 0; }
     header .badge {
         font-size: 11px; padding: 3px 9px; border-radius: 999px;
-        background: #1d3b40; color: #7fdbd9; font-weight: 600;
+        background: var(--accent-soft, rgba(91,140,255,.14)); color: var(--accent); font-weight: 600;
     }
     header .expire { color: var(--muted); font-size: 11px; margin-left: auto; }
     header .expire.soon { color: var(--danger); }
@@ -63,7 +64,7 @@
     .card-head .state.live { color: var(--success); }
     .stage {
         position: relative; width: 100%; aspect-ratio: 16 / 9;
-        background: #0c0e14; display: flex; align-items: center; justify-content: center;
+        background: var(--surface-2); display: flex; align-items: center; justify-content: center;
     }
     .stage canvas { display: block; width: 100%; height: 100%; object-fit: contain; }
     .stage .wait {
@@ -111,6 +112,7 @@
     </div>
     <div class="readonly-tip">只读画面 · 无任何操作入口</div>
 
+<script src="/static/js/theme-init.js"></script>
 <script src="/static/js/00-shared.js"></script>
 <script>
     const token = new URLSearchParams(location.search).get("token") || "";
