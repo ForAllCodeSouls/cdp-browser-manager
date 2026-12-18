@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>全局抓包 · 汇总</title>
+<link rel="stylesheet" href="/static/theme-vars.css">
+<style>
+    :root {
+        --bg: #202124; --bar: #292a2d; --surface-2: #303134; --border: #3c4043;
+        --text: #e8eaed; --muted: #9aa0a6; --accent: #8ab4f8; --accent-soft: rgba(138,180,248,.14);
+        --on: #3c4043; --ok: #81c995; --warn: #fdd663; --danger: #f28b82;
+        --ok-bg: rgba(129,201,149,.12); --warn-bg: rgba(253,214,99,.12);
+        --danger-bg: rgba(242,139,130,.12);
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; }
+    body {
+        background: var(--bg); color: var(--text); font-size: 12px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        display: flex; flex-direction: column; overflow: hidden;
+    }
+    header {
+        display: flex; align-items: center; gap: 8px; flex: 0 0 auto; min-height: 42px;
+        padding: 6px 10px; background: var(--bar); border-bottom: 1px solid var(--border); flex-wrap: wrap;
+    }
+    header .title { font-weight: 600; white-space: nowrap; margin-right: 4px; }
+    header button, header select, header input {
+        background: var(--on); color: var(--text); border: 1px solid var(--border);
+        border-radius: 6px; padding: 4px 9px; font-size: 12px;
+    }
+    header button { cursor: pointer; }
+    header button:disabled { opacity: .5; cursor: default; }
+    header button.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }
+    header .spacer { flex: 1 1 auto; }
+    .state {
+        font-size: 11px; padding: 3px 10px; border-radius: 999px;
+        background: var(--on); color: var(--muted); white-space: nowrap;
+    }
+    .state.on { color: var(--ok); background: var(--ok-bg); }
+    .state.off { color: var(--warn); background: var(--warn-bg); }
+    .stats {
+        display: flex; gap: 6px; flex: 0 0 auto; padding: 7px 10px;
+        border-bottom: 1px solid var(--border); flex-wrap: wrap; align-items: center;
+    }
+    .chip {
+        font-size: 11px; padding: 3px 10px; border-radius: 6px;
+        background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+    }
+    .chip b { color: var(--text); font-weight: 600; margin-left: 4px; }
+    .chip.hidden-chip { color: var(--warn); border-color: var(--warn); cursor: pointer; }
+    .split { display: flex; flex: 1 1 auto; min-height: 0; }
+    .sidebar {
+        flex: 0 0 250px; width: 250px; border-right: 1px solid var(--border);
+        overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .sidebar .grp { display: flex; flex-direction: column; gap: 5px; }
+    .sidebar label { color: var(--muted); font-size: 11px; }
+    .sidebar button {
+        background: var(--on); color: var(--text); border: 1px solid var(--border);
+        border-radius: 6px; padding: 5px 8px; font-size: 11px; cursor: pointer;
+    }
+    .sidebar button.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }
+    .sidebar button:active { opacity: .8; }
+    .sidebar select, .sidebar input {
+        width: 100%; background: var(--on); color: var(--text); border: 1px solid var(--border);
+        border-radius: 6px; padding: 5px 7px; font-size: 12px;
+    }
+    .sidebar .row2 { display: flex; gap: 6px; }
+    .sidebar .row2 > * { flex: 1 1 0; min-width: 0; }
+    .filter-box { border: 1px solid var(--border); border-radius: 8px; padding: 9px; }
+    .filter-box h3 { margin: 0 0 8px; font-size: 12px; font-weight: 600; }
+    .filter-box .hint { color: var(--muted); font-size: 10px; line-height: 1.5; margin-top: 6px; }
+    .filter-box label.chk { display: flex; align-items: center; gap: 6px; color: var(--text); font-size: 11px; cursor: pointer; }
+    .filter-box .tag {
+        display: inline-flex; align-items: center; gap: 3px; font-size: 10px; padding: 1px 6px;
+        border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); margin: 2px 3px 0 0;
+    }
+    .filter-box .tag b { color: var(--muted); font-weight: 400; }
+    .main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+    .list { flex: 1 1 auto; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+    th, td {
+        padding: 4px 7px; text-align: left; border-bottom: 1px solid var(--border);
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    th { color: var(--muted); font-weight: 400; position: sticky; top: 0; background: var(--bg); z-index: 1; }
+    td.t { width: 74px; } td.ins { width: 120px; } td.tabx { width: 130px; }
+    td.m { width: 60px; } td.s { width: 52px; } td.ty { width: 74px; }
+    td.sz { width: 62px; text-align: right; } td.dur { width: 62px; text-align: right; }
+    tbody tr { cursor: pointer; }
+    tbody tr:hover { background: var(--on); }
+    tbody tr.sel { background: var(--accent-soft); }
+    tbody tr.filtered-out { opacity: .45; }
+    .st-2 { color: var(--ok); } .st-3 { color: var(--accent); }
+    .st-4 { color: var(--warn); } .st-5 { color: var(--danger); }
+    .ty-img { color: var(--muted); }
+    .empty { padding: 24px 12px; color: var(--muted); text-align: center; }
+    .toolbar-mini { display: flex; gap: 6px; padding: 5px 8px; border-top: 1px solid var(--border); align-items: center; flex-wrap: wrap; }
+    .toolbar-mini button {
+        background: var(--on); color: var(--text); border: 1px solid var(--border);
+        border-radius: 6px; padding: 3px 9px; font-size: 11px; cursor: pointer;
+    }
+    .toolbar-mini .hint { color: var(--muted); font-size: 11px; }
+    .detail-panel {
+        flex: 0 0 auto; max-height: 40%; overflow: auto; border-top: 1px solid var(--border);
+        padding: 0; display: none;
+    }
+    .detail-panel.open { display: block; }
+    .detail-panel .dhead {
+        display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+        background: var(--bar); position: sticky; top: 0; border-bottom: 1px solid var(--border);
+    }
+    .detail-panel .dhead .u { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .detail-panel .dhead button {
+        background: var(--on); color: var(--text); border: 1px solid var(--border);
+        border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer;
+    }
+    .detail-tabs { display: flex; gap: 4px; padding: 6px 10px 0; }
+    .detail-tabs button {
+        background: none; color: var(--muted); border: 0; border-bottom: 2px solid transparent;
+        padding: 4px 10px; font-size: 11px; cursor: pointer;
+    }
+    .detail-tabs button.on { color: var(--accent); border-bottom-color: var(--accent); }
+    pre.detail-body {
+        margin: 0; padding: 8px 10px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        font-size: 11px; white-space: pre-wrap; word-break: break-all; color: var(--muted); line-height: 1.5;
+    }
+    @media (max-width: 860px) {
+        .sidebar { flex-basis: 200px; width: 200px; }
+        td.tabx, td.ins { display: none; }
+    }
+</style>
+</head>
+<body>
+<header>
+    <span class="title" data-i18n="全局抓包">全局抓包</span>
+    <span class="state" id="engineState" role="status" aria-live="polite">—</span>
+    <button id="btnToggle" type="button" class="primary" data-i18n="暂停采集">暂停采集</button>
+    <button id="btnClear" type="button" data-i18n="清空">清空</button>
+    <button id="btnExport" type="button" data-i18n="导出 CSV">导出 CSV</button>
+    <button id="btnFilter" type="button" data-i18n="过滤规则">过滤规则</button>
+    <span class="spacer"></span>
+    <button id="btnBack" type="button" data-i18n="返回面板">返回面板</button>
+</header>
+
+<div class="stats" id="stats"></div>
+
+<div class="split">
+    <aside class="sidebar">
+        <div class="grp">
+            <label data-i18n="浏览器 / 实例">浏览器 / 实例</label>
+            <select id="fInst"><option value="" data-i18n="全部浏览器">全部浏览器</option></select>
+        </div>
+        <div class="grp">
+            <label data-i18n="页面 / 标签">页面 / 标签</label>
+            <select id="fTab"><option value="" data-i18n="全部页面">全部页面</option></select>
+        </div>
+        <div class="grp">
+            <label data-i18n="资源类型">资源类型</label>
+            <select id="fType"><option value="" data-i18n="全部类型">全部类型</option></select>
+        </div>
+        <div class="row2">
+            <div class="grp">
+                <label data-i18n="状态码">状态码</label>
+                <select id="fStatus">
+                    <option value="">ALL</option><option value="2xx">2xx</option>
+                    <option value="3xx">3xx</option><option value="4xx">4xx</option><option value="5xx">5xx</option>
+                </select>
+            </div>
+            <div class="grp">
+                <label data-i18n="方法">方法</label>
+                <select id="fMethod"><option value="">ALL</option><option>GET</option><option>POST</option><option>PUT</option><option>DELETE</option><option>PATCH</option></select>
+            </div>
+        </div>
+        <div class="grp">
+            <label data-i18n="URL / 标题关键字">URL / 标题关键字</label>
+            <input id="fKw" type="text" autocomplete="off" spellcheck="false" data-i18n-title="输入关键字过滤" placeholder="URL / 标题关键字…">
+        </div>
+        <div class="grp row2">
+            <button id="btnApply" type="button" class="primary" data-i18n="应用筛选">应用筛选</button>
+            <button id="btnReset" type="button" data-i18n="重置">重置</button>
+        </div>
+        <label><input type="checkbox" id="fHidden" data-i18n-title="把被过滤规则隐藏的请求也显示出来"> <span data-i18n="显示已隐藏的请求">显示已隐藏的请求</span></label>
+
+        <div class="filter-box" id="filterBox" style="display:none">
+            <h3 data-i18n="过滤规则（隐藏但计数）">过滤规则（隐藏但计数）</h3>
+            <label data-i18n="隐藏的资源类型">隐藏的资源类型</label>
+            <div id="hideTypesChips"></div>
+            <label style="margin-top:6px" data-i18n="隐藏状态码（逗号分隔，如 4xx,404）">隐藏状态码（逗号分隔，如 4xx,404）</label>
+            <input id="hideStatus" type="text" spellcheck="false" placeholder="4xx,5xx,404">
+            <label style="margin-top:6px" data-i18n="隐藏 URL 关键字（逗号分隔）">隐藏 URL 关键字（逗号分隔）</label>
+            <input id="hideKw" type="text" spellcheck="false" placeholder="google-analytics,logo.png">
+            <label style="margin-top:6px" data-i18n="隐藏正则（URL 匹配）">隐藏正则（URL 匹配）</label>
+            <input id="hideRegex" type="text" spellcheck="false" placeholder="\\.(png|jpg)$">
+            <label style="margin-top:6px" data-i18n="仅显示关键字（逗号分隔，空=全部）">仅显示关键字（逗号分隔，空=全部）</label>
+            <input id="onlyKw" type="text" spellcheck="false" placeholder="api.example.com">
+            <div class="row2" style="margin-top:8px">
+                <button id="btnSaveFilter" type="button" class="primary" data-i18n="保存">保存</button>
+                <button id="btnCloseFilter" type="button" data-i18n="收起">收起</button>
+            </div>
+            <div class="hint" data-i18n="被隐藏的请求不计入列表，但会计入顶部统计与「已隐藏」计数。">被隐藏的请求不计入列表，但会计入顶部统计与「已隐藏」计数。</div>
+        </div>
+    </aside>
+
+    <section class="main">
+        <div class="list" id="listWrap">
+            <table>
+                <thead><tr>
+                    <th class="t" data-i18n="时间">时间</th>
+                    <th class="ins" data-i18n="浏览器">浏览器</th>
+                    <th class="tabx" data-i18n="页面">页面</th>
+                    <th class="m" data-i18n="方法">方法</th>
+                    <th data-i18n="URL">URL</th>
+                    <th class="s" data-i18n="状态">状态</th>
+                    <th class="ty" data-i18n="类型">类型</th>
+                    <th class="sz" data-i18n="大小">大小</th>
+                    <th class="dur" data-i18n="耗时">耗时</th>
+                </tr></thead>
+                <tbody id="reqBody"></tbody>
+            </table>
+            <div class="empty" id="empty" data-i18n="等待请求…">等待请求…</div>
+        </div>
+        <div class="toolbar-mini">
+            <span class="hint" id="rowInfo">0 / 0</span>
+            <button id="btnLoadMore" type="button" data-i18n="加载更多">加载更多</button>
+            <button id="btnLocate" type="button" data-i18n="在 DevTools 中定位标签">在 DevTools 中定位标签</button>
+        </div>
+        <div class="detail-panel" id="detailPanel">
+            <div class="dhead">
+                <span class="u" id="detailUrl"></span>
+                <button id="btnDetailClose" type="button" data-i18n="关闭">关闭</button>
+            </div>
+            <div class="detail-tabs">
+                <button class="on" data-tab="overview" type="button" data-i18n="概览">概览</button>
+                <button data-tab="reqh" type="button" data-i18n="请求头">请求头</button>
+                <button data-tab="resh" type="button" data-i18n="响应头">响应头</button>
+                <button data-tab="body" type="button" data-i18n="内容">内容</button>
+            </div>
+            <pre class="detail-body" id="detailBody"></pre>
+        </div>
+    </section>
+</div>
+
+<script src="/static/js/theme-init.js"></script>
+<script src="/static/js/00-shared.js"></script>
+<script src="/static/js/07-sniff.js"></script>
+</body>
+</html>

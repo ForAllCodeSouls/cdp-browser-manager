@@ -1,0 +1,178 @@
+/**
+ * 全局抓包页（sniff.html + 07-sniff.js）回归（jsdom）。
+ * 契约：页面结构、WS snapshot/row/cleared 渲染、客户端多维筛选、过滤计数、
+ *       详情四个 tab 与按需拉 Body、导出/定位入口、无 JS 异常。
+ * 运行：node test_sniff_ui.js
+ */
+const fs = require("fs");
+const path = require("path");
+const { JSDOM, VirtualConsole } = require("jsdom");
+
+const html = fs.readFileSync(path.join(__dirname, "app", "templates", "sniff.html"), "utf8");
+const sniffJs = fs.readFileSync(path.join(__dirname, "app", "static", "js", "07-sniff.js"), "utf8");
+const sharedJs = fs.readFileSync(path.join(__dirname, "app", "static", "js", "00-shared.js"), "utf8");
+
+let passed = 0, failed = 0;
+function ok(cond, msg) {
+  if (cond) { passed++; console.log("  ok  -", msg); }
+  else { failed++; console.log("  FAIL-", msg); }
+}
+function eq(a, b, msg) { ok(a === b, `${msg} (期望 ${JSON.stringify(b)}, 实际 ${JSON.stringify(a)})`); }
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+function sampleRows() {
+  return [
+    { seq: 1, ts: 1700000000000, sid: "s1", inst: "浏览器A", tid: "t1", tab_title: "首页", tab_url: "http://a/",
+      method: "GET", url: "https://a.com/index.html", status: 200, type: "document", mime: "text/html", size: 1200, duration_ms: 30,
+      req_headers: { Host: "a.com" }, resp_headers: { "Content-Type": "text/html" }, failed: "" },
+    { seq: 2, ts: 1700000001000, sid: "s1", inst: "浏览器A", tid: "t1", tab_title: "首页", tab_url: "http://a/",
+      method: "GET", url: "https://a.com/logo.png", status: 200, type: "image", mime: "image/png", size: 5000, duration_ms: 12,
+      req_headers: {}, resp_headers: {}, failed: "" },
+    { seq: 3, ts: 1700000002000, sid: "s2", inst: "浏览器B", tid: "t2", tab_title: "后台", tab_url: "http://b/",
+      method: "POST", url: "https://api.b.com/login", status: 404, type: "xhr", mime: "application/json", size: 200, duration_ms: 88,
+      req_headers: { Host: "api.b.com" }, resp_headers: {}, failed: "" },
+  ];
+}
+
+function makeDom() {
+  const vc = new VirtualConsole();
+  const errs = [];
+  vc.on("jsdomError", e => errs.push(e.message));
+  const dom = new JSDOM(html, {
+    runScripts: "outside-only", url: "https://example.test/", virtualConsole: vc,
+    beforeParse(w) {
+      w.__wsInstances = [];
+      w.WebSocket = class {
+        constructor(url) { this.url = url; this.readyState = 1; w.__wsInstances.push(this); }
+        close() { this.readyState = 3; if (this.onclose) this.onclose(); }
+        send() {}
+        emit(msg) { if (this.onmessage) this.onmessage({ data: JSON.stringify(msg) }); }
+      };
+      w.URL.createObjectURL = () => "blob:test";
+      w.URL.revokeObjectURL = () => {};
+      w.alert = () => {};
+      w.open = () => ({});
+      w.__fetchCalls = [];
+      w.fetch = async (url, options) => {
+        w.__fetchCalls.push({ url: String(url), options: options || {} });
+        const u = String(url);
+        let data = {};
+        if (u.indexOf("/api/sniff/status") >= 0) data = { enabled: true, subscriptions: 2, records: 3 };
+        else if (u.indexOf("/api/sniff/body/") >= 0) data = { seq: 1, request: "req-body", response: "resp-body", error: "" };
+        else if (u.indexOf("/api/sniff/rows") >= 0) data = { total: 3, matched: 3, filtered: 0, rows: sampleRows(), stats: { by_type: { document: 1, image: 1, xhr: 1 } }, filters: {} };
+        else if (u.indexOf("/api/sniff/filters") >= 0 && options && options.method === "POST") data = { filters: {} };
+        else if (u.indexOf("/api/sniff/clear") >= 0) data = { cleared: 3 };
+        else if (u.indexOf("/api/sniff/enable") >= 0) data = { enabled: true };
+        return { ok: true, status: 200, json: async () => data };
+      };
+      w.setInterval = () => 0;
+      w.clearInterval = () => {};
+    }
+  });
+  dom.window.eval(sharedJs);
+  dom.window.eval(sniffJs);
+  dom.window.__errs = errs;
+  return dom.window;
+}
+
+function pushSnapshot(w) {
+  const rows = sampleRows();
+  w.__wsInstances[0].emit({
+    type: "snapshot",
+    data: {
+      total: 3, matched: 3, filtered: 0, rows: rows,
+      stats: { total: 3, filtered: 0, by_type: { document: 1, image: 1, xhr: 1 }, by_status: { "200": 2, "404": 1 }, by_instance: {} },
+      filters: { hide_types: [], hide_status: [], hide_keywords: [], hide_regex: "", only_keywords: [] },
+    }
+  });
+}
+
+(async function run() {
+  console.log("[DOM] 页面结构");
+  {
+    const w = makeDom();
+    const ids = ["engineState", "btnToggle", "btnClear", "btnExport", "btnFilter", "fInst", "fTab", "fType", "fStatus", "fMethod", "fKw", "fHidden", "reqBody", "empty", "detailPanel", "filterBox", "stats", "btnLocate", "btnBack"];
+    ids.forEach(id => ok(!!w.document.getElementById(id), "存在 #" + id));
+    eq(w.__errs.length, 0, "加载无 JS 异常");
+    w.close();
+  }
+
+  console.log("[WS] snapshot 渲染");
+  {
+    const w = makeDom();
+    pushSnapshot(w);
+    eq(w.document.querySelectorAll("#reqBody tr").length, 3, "渲染 3 行请求");
+    ok(w.document.getElementById("stats").textContent.indexOf("总请求") >= 0, "统计含总请求");
+    ok(w.document.getElementById("stats").textContent.indexOf("已隐藏") >= 0, "统计含已隐藏");
+    ok(w.document.getElementById("empty").style.display === "none", "有数据时隐藏空提示");
+    eq(w.__errs.length, 0, "snapshot 渲染无异常");
+    w.close();
+  }
+
+  console.log("[WS] row 增量 / cleared 清空");
+  {
+    const w = makeDom();
+    pushSnapshot(w);
+    w.__wsInstances[0].emit({ type: "row", data: Object.assign({}, sampleRows()[0], { seq: 4, url: "https://new.com/x" }) });
+    eq(w.document.querySelectorAll("#reqBody tr").length, 4, "row 增量后 4 行");
+    w.__wsInstances[0].emit({ type: "cleared", data: { count: 4 } });
+    eq(w.document.querySelectorAll("#reqBody tr").length, 0, "cleared 后 0 行");
+    eq(w.__errs.length, 0, "增量/清空无异常");
+    w.close();
+  }
+
+  console.log("[筛选] 客户端多维过滤");
+  {
+    const w = makeDom();
+    pushSnapshot(w);
+    function set(id, v) { w.document.getElementById(id).value = v; }
+    function count() { return w.document.querySelectorAll("#reqBody tr").length; }
+    set("fType", "image"); w.document.getElementById("btnApply").click();
+    eq(count(), 1, "按类型 image 筛出 1 行");
+    set("fType", ""); set("fStatus", "4xx"); w.document.getElementById("btnApply").click();
+    eq(count(), 1, "按状态 4xx 筛出 1 行");
+    set("fStatus", ""); set("fKw", "logo"); w.document.getElementById("btnApply").click();
+    eq(count(), 1, "按关键字 logo 筛出 1 行");
+    set("fKw", ""); set("fInst", "浏览器B"); w.document.getElementById("btnApply").click();
+    eq(count(), 1, "按实例 浏览器B 筛出 1 行");
+    set("fInst", ""); set("fMethod", "POST"); w.document.getElementById("btnApply").click();
+    eq(count(), 1, "按方法 POST 筛出 1 行");
+    set("fMethod", "");
+    w.document.getElementById("btnReset").click();
+    eq(count(), 3, "重置后恢复 3 行");
+    eq(w.__errs.length, 0, "筛选无异常");
+    w.close();
+  }
+
+  console.log("[详情] 展开与按需拉 Body");
+  {
+    const w = makeDom();
+    pushSnapshot(w);
+    w.__sniff.select(1);
+    ok(w.document.getElementById("detailPanel").classList.contains("open"), "详情面板打开");
+    ok(w.document.getElementById("detailBody").textContent.indexOf("https://a.com/index.html") >= 0, "概览显示 URL");
+    w.document.querySelector('.detail-tabs button[data-tab="reqh"]').click();
+    ok(w.document.getElementById("detailBody").textContent.indexOf("Host: a.com") >= 0, "请求头 tab 显示 Host");
+    w.document.querySelector('.detail-tabs button[data-tab="body"]').click();
+    await sleep(40);
+    ok(w.document.getElementById("detailBody").textContent.indexOf("resp-body") >= 0, "内容 tab 按需拉响应体");
+    ok(w.__fetchCalls.some(c => c.url.indexOf("/api/sniff/body/1") >= 0), "调用 /api/sniff/body/1");
+    eq(w.__errs.length, 0, "详情无异常");
+    w.close();
+  }
+
+  console.log("[过滤计数] 隐藏但统计");
+  {
+    const w = makeDom();
+    pushSnapshot(w);
+    // 通过 WS filters 消息更新规则，再发带 filtered 的 snapshot
+    w.__wsInstances[0].emit({ type: "filters", data: { filters: { hide_types: ["image"], hide_status: [], hide_keywords: [], hide_regex: "", only_keywords: [] } } });
+    await sleep(20);
+    ok(w.__fetchCalls.some(c => c.url.indexOf("/api/sniff/rows") >= 0), "过滤规则变更后重新查询服务端统计");
+    eq(w.__errs.length, 0, "过滤计数无异常");
+    w.close();
+  }
+
+  console.log(`\n全局抓包页测试：${passed} 通过 / ${failed} 失败`);
+  process.exit(failed ? 1 : 0);
+})();

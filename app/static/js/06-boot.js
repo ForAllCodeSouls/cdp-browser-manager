@@ -108,6 +108,21 @@
             else toast("已打开低暴露抓包", "ok");
         }
 
+        // 全局抓包：常驻订阅所有实例所有标签的请求，汇总到 /sniff 展示。
+        // 入口不需要选中实例（抓取范围是全局），只需回填票据/密钥。
+        function openSniff() {
+            $("toolMenu").classList.remove("open");
+            const base = location.origin;
+            let url = base + "/sniff";
+            if (apiKey) {
+                url += "&" + (ticketValid() ? "ticket=" + encodeURIComponent(uiTicket.v)
+                                             : "key=" + encodeURIComponent(apiKey));
+            }
+            const w = window.open(url, "_blank", "noopener");
+            if (!w) toast("弹窗被拦截，请允许本站点打开新窗口");
+            else toast("已打开全局抓包", "ok");
+        }
+
         // 原生 DevTools：复用同源代理的 inspector.html + CDP WS。
         // 本机路径 /<port>/devtools/...；远端主机路径 /remote/<host>/<port>/devtools/...。
         // 远端静态前端由通用远端 HTTP 代理转发，WS 由 remote_ws_proxy 注入远端密钥。

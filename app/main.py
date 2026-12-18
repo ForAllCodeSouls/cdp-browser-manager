@@ -931,7 +931,7 @@ def auth_exempt(path: str, method: str) -> bool:
     """
     # /cast 与 /share 一样是纯页面壳：页面本身不含数据，实例列表 / CDP 命令 /
     # 抓屏 WS 各自按 API_KEY 或分享令牌鉴权，所以页面本身免鉴权打开。
-    if path in ("/", "/api/health", "/share", "/cast", "/devtools", "/quiet"):
+    if path in ("/", "/api/health", "/share", "/cast", "/devtools", "/quiet", "/sniff"):
         return True
     if path == "/api/share/view" and method == "GET":
         return True  # 观看端没有 API_KEY，由分享令牌 + 有效期单独鉴权
@@ -3520,6 +3520,26 @@ if _lr().is_local():
     log.info("运行时后端=local（本地进程模式，无需 Docker）")
 
 
+# 全局抓包（sniff）：常驻订阅所有实例所有标签的 Network 域，汇总到一处展示。
+# 依赖经 bind_core_deps 显式注入；协调线程在 register 内部 import 期启动，
+# 与其它后台线程（cdp_monitor_loop 等）同构。SNIFF_DISABLED=1 可整体关闭。
+SNIFF_ENABLED = os.environ.get("SNIFF_DISABLED", "").strip() not in ("1", "true", "True")
+if SNIFF_ENABLED:
+    if __package__:
+        from .global_capture_core import (
+            register as _register_global_capture,
+            start_engine as _start_sniff_engine,
+        )
+    else:
+        from global_capture_core import (
+            register as _register_global_capture,
+            start_engine as _start_sniff_engine,
+        )
+    bind_core_deps("global_capture_core", sys.modules[__name__])
+    _register_global_capture(app)
+    _start_sniff_engine()
+
+
 # 远端聚合并发上限（B-14）：串行时 N 台主机 = N×30s，最慢一台拖垮整个列表。
 # 可用环境变量覆盖；Semaphore 限流避免 fan-out 放大远端压力。
 REMOTE_FETCH_CONCURRENCY = max(1, int(os.environ.get("REMOTE_FETCH_CONCURRENCY", "4")))
@@ -3746,6 +3766,18 @@ async def quiet_page(request: Request):
     页面本身免鉴权（同 /devtools）：实例列表 / WS / 体检 API 各自按凭据鉴权。
     """
     return templates.TemplateResponse(request, "quiet.html", {})
+
+
+@app.get("/sniff", response_class=HTMLResponse)
+async def sniff_page(request: Request):
+    """全局抓包页：常驻订阅所有实例所有标签的 Network 流量，汇总展示与筛选。
+
+    页面本身免鉴权（同 /devtools / /quiet）：数据 API 与 /ws/sniff 各自按凭据鉴权。
+    SNIFF_DISABLED=1 时返回 404（与 API/WS 一致地关闭）。
+    """
+    if not SNIFF_ENABLED:
+        raise HTTPException(status_code=404, detail="全局抓包已关闭")
+    return templates.TemplateResponse(request, "sniff.html", {})
 
 
 # 已知会触发页面侧序列化副作用的「高风险」域：Runtime / Log / Console / Debugger。

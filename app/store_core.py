@@ -59,6 +59,8 @@ STORE_FILES = {
     "notify_config": DATA_DIR / "notify_config.json",
     # 敏感配置保险库：{salt, verifier, secrets:{name: blob}}，主密码永不落盘。
     "vault": DATA_DIR / "vault.json",
+    # 全局抓包过滤规则：{hide_types, hide_status, hide_keywords, hide_regex, only_keywords}。
+    "sniff_filters": DATA_DIR / "sniff_filters.json",
 }
 
 # CDP 脚本注入的运行态：注入记录 + 自动跟随新标签守护。

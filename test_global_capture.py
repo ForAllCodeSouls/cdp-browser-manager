@@ -1,0 +1,229 @@
+"""全局抓包后端核心回归：聚合、多维筛选、过滤计数、环形缓冲、事件规整。
+
+依赖 app.main 已完成 core 绑定的事实；测试直接操作 global_capture_core 的
+缓冲与函数，避免真实 CDP 连接（本机无 Docker）。
+"""
+import sys
+import unittest
+
+import app.main  # noqa: F401 —— 触发 core 注册与 bind_core_deps
+from app import global_capture_core as g
+
+
+def _make_rec(seq, url, sid="s1", tid="t1", typ="script", status=200,
+              inst="浏览器A", method="GET", title="页面一"):
+    return {
+        "seq": seq, "ts": 1700000000000 + seq, "sid": sid, "inst": inst,
+        "mode": "full", "tid": tid, "tab_title": title, "tab_url": "http://tab/",
+        "rid": "r%d" % seq, "method": method, "url": url, "status": status,
+        "status_text": "", "type": typ, "mime": "", "size": 100,
+        "duration_ms": 12, "req_headers": {"Host": "a.com"},
+        "resp_headers": {"Content-Type": "text/plain"}, "failed": "",
+        "from_cache": False, "wall_time": "",
+    }
+
+
+class GlobalCaptureTests(unittest.TestCase):
+    def setUp(self):
+        with g._RECORD_LOCK:
+            g._RECORDS.clear()
+            g._PENDING.clear()
+        with g._BODY_CACHE_LOCK:
+            g._BODY_CACHE.clear()
+        g._SEQ[0] = 0
+        g._save_filters(g.default_filters())
+
+    def tearDown(self):
+        self.setUp()
+
+    def _add(self, url, **kw):
+        with g._RECORD_LOCK:
+            g._SEQ[0] += 1
+            rec = _make_rec(g._SEQ[0], url, **kw)
+            g._RECORDS.append(rec)
+            return rec
+
+    # ---- 聚合与统计 ----
+    def test_aggregate_and_stats(self):
+        self._add("https://a.com/x.js", typ="script", status=200)
+        self._add("https://a.com/logo.png", typ="image", status=200)
+        self._add("https://b.com/api", sid="s2", tid="t2", typ="xhr",
+                  status=404, inst="浏览器B", method="POST")
+        r = g.query_rows({})
+        self.assertEqual(r["total"], 3)
+        self.assertEqual(r["stats"]["by_type"]["script"], 1)
+        self.assertEqual(r["stats"]["by_type"]["image"], 1)
+        self.assertEqual(r["stats"]["by_status"]["404"], 1)
+        self.assertEqual(r["stats"]["by_instance"]["浏览器B"], 1)
+        self.assertEqual(r["stats"]["by_method"]["POST"], 1)
+
+    # ---- 多维筛选 ----
+    def test_filter_by_sid(self):
+        self._add("https://a.com/1", sid="s1")
+        self._add("https://b.com/2", sid="s2")
+        self.assertEqual(g.query_rows({"sid": "s1"})["matched"], 1)
+
+    def test_filter_by_tid(self):
+        self._add("https://a.com/1", tid="t1")
+        self._add("https://a.com/2", tid="t2")
+        self.assertEqual(g.query_rows({"tid": "t2"})["matched"], 1)
+
+    def test_filter_by_type(self):
+        self._add("https://a.com/1", typ="script")
+        self._add("https://a.com/2", typ="image")
+        self.assertEqual(g.query_rows({"type": "image"})["matched"], 1)
+
+    def test_filter_by_status_class(self):
+        self._add("https://a.com/1", status=200)
+        self._add("https://a.com/2", status=404)
+        self._add("https://a.com/3", status=500)
+        self.assertEqual(g.query_rows({"status": "4xx"})["matched"], 1)
+        self.assertEqual(g.query_rows({"status": "5xx"})["matched"], 1)
+        self.assertEqual(g.query_rows({"status": "404"})["matched"], 1)
+
+    def test_filter_by_method(self):
+        self._add("https://a.com/1", method="GET")
+        self._add("https://a.com/2", method="POST")
+        self.assertEqual(g.query_rows({"method": "POST"})["matched"], 1)
+
+    def test_filter_by_keyword(self):
+        self._add("https://a.com/login")
+        self._add("https://b.com/home")
+        self.assertEqual(g.query_rows({"q": "login"})["matched"], 1)
+
+    # ---- 过滤规则：隐藏但计数 ----
+    def test_hide_type_counts_but_excludes(self):
+        self._add("https://a.com/x.js", typ="script")
+        self._add("https://a.com/logo.png", typ="image")
+        f = g.default_filters()
+        f["hide_types"] = ["image"]
+        g._save_filters(f)
+        r = g.query_rows({})
+        self.assertEqual(r["total"], 2)             # 全量统计
+        self.assertEqual(r["filtered"], 1)          # 被隐藏计数
+        self.assertEqual(len(r["rows"]), 1)         # 仅显示未隐藏
+        self.assertEqual(r["rows"][0]["type"], "script")
+        self.assertEqual(r["stats"]["by_type"]["image"], 1)  # 统计仍含隐藏
+
+    def test_hide_keyword_and_include_hidden(self):
+        self._add("https://a.com/ga.js", typ="script")
+        self._add("https://a.com/app.js", typ="script")
+        f = g.default_filters()
+        f["hide_keywords"] = ["ga.js"]
+        g._save_filters(f)
+        self.assertEqual(g.query_rows({})["filtered"], 1)
+        self.assertEqual(len(g.query_rows({})["rows"]), 1)
+        inc = g.query_rows({"include_hidden": 1})
+        self.assertEqual(len(inc["rows"]), 2)
+
+    def test_hide_status_class(self):
+        self._add("https://a.com/1", status=200)
+        self._add("https://a.com/2", status=500)
+        f = g.default_filters()
+        f["hide_status"] = ["5xx"]
+        g._save_filters(f)
+        self.assertEqual(g.query_rows({})["filtered"], 1)
+        self.assertEqual(len(g.query_rows({})["rows"]), 1)
+
+    def test_only_keywords(self):
+        self._add("https://api.example.com/x", typ="xhr")
+        self._add("https://other.com/y", typ="xhr")
+        f = g.default_filters()
+        f["only_keywords"] = ["api.example.com"]
+        g._save_filters(f)
+        self.assertEqual(len(g.query_rows({})["rows"]), 1)
+
+    # ---- 环形缓冲 ----
+    def test_ring_buffer_cap(self):
+        original = g.RING_MAX
+        try:
+            g.RING_MAX = 10
+            g._RECORDS = g.deque(maxlen=10)
+            for i in range(25):
+                self._add("https://a.com/%d" % i)
+            r = g.query_rows({"limit": 100})
+            self.assertEqual(r["total"], 10)
+        finally:
+            g.RING_MAX = original
+            g._RECORDS = g.deque(maxlen=original)
+
+    # ---- 事件规整 ----
+    def test_event_aggregation(self):
+        params = {"requestId": "rq1", "request": {
+            "url": "https://a.com/page", "method": "GET", "headers": {"Host": "a.com"}},
+            "type": "document", "fromDiskCache": False, "timestamp": 100.0}
+        rec = g._apply_event("s1", "t1", "浏览器A", "标题", "http://tab/",
+                             "Network.requestWillBeSent", params)
+        self.assertEqual(rec["url"], "https://a.com/page")
+        self.assertEqual(rec["type"], "document")
+        g._apply_event("s1", "t1", "浏览器A", "标题", "http://tab/",
+                       "Network.responseReceived",
+                       {"requestId": "rq1", "type": "document", "response": {
+                           "status": 200, "statusText": "OK", "mimeType": "text/html",
+                           "encodedDataLength": 512, "headers": {"Content-Type": "text/html"}}})
+        self.assertEqual(rec["status"], 200)
+        self.assertEqual(rec["mime"], "text/html")
+        self.assertEqual(rec["size"], 512)
+        g._apply_event("s1", "t1", "浏览器A", "标题", "http://tab/",
+                       "Network.loadingFinished",
+                       {"requestId": "rq1", "encodedDataLength": 600, "timestamp": 100.5})
+        self.assertEqual(rec["size"], 600)
+        self.assertEqual(rec["duration_ms"], 500)
+
+    def test_public_strips_internal(self):
+        rec = self._add("https://a.com/x")
+        rec["_req_ts"] = 100.0
+        pub = g._public(rec)
+        self.assertNotIn("_req_ts", pub)
+        self.assertIn("url", pub)
+
+    def test_clear(self):
+        self._add("https://a.com/1")
+        self._add("https://a.com/2")
+        n = g.clear_records()
+        self.assertEqual(n, 2)
+        self.assertEqual(g.query_rows({})["total"], 0)
+
+
+class GlobalCaptureContractTests(unittest.TestCase):
+    """静态契约：路由注册、鉴权白名单、关闭开关、打包/文档。"""
+
+    def setUp(self):
+        import app.main as m
+        self.m = m
+
+    def test_routes_registered(self):
+        paths = set(r.path for r in self.m.app.routes)
+        for p in ("/sniff", "/api/sniff/rows", "/api/sniff/status",
+                  "/api/sniff/filters", "/api/sniff/body/{seq}", "/ws/sniff"):
+            self.assertIn(p, paths, "缺少路由 " + p)
+
+    def test_sniff_page_auth_exempt(self):
+        self.assertTrue(self.m.auth_exempt("/sniff", "GET"))
+
+    def test_sniff_api_requires_auth(self):
+        self.assertFalse(self.m.auth_exempt("/api/sniff/rows", "GET"))
+        self.assertFalse(self.m.auth_exempt("/api/sniff/filters", "POST"))
+
+    def test_sniff_enabled_default(self):
+        self.assertTrue(getattr(self.m, "SNIFF_ENABLED", False))
+
+    def test_source_contract(self):
+        import os
+        root = os.path.dirname(os.path.abspath(__file__))
+        core = open(os.path.join(root, "app", "global_capture_core.py"), encoding="utf-8").read()
+        self.assertIn("Network.enable", core)       # 低暴露：只启用 Network
+        self.assertNotIn("Runtime.enable", core)    # 不启用 Runtime
+        self.assertIn("RING_MAX", core)             # 环形缓冲
+        self.assertIn("filtered", core)             # 过滤计数
+        self.assertIn("register(app)", core)        # core 契约
+        js = open(os.path.join(root, "app", "static", "js", "07-sniff.js"), encoding="utf-8").read()
+        self.assertIn("/ws/sniff", js)
+        self.assertIn("include_hidden", js)
+        html = open(os.path.join(root, "app", "templates", "sniff.html"), encoding="utf-8").read()
+        self.assertIn("theme-vars.css", html)       # 接入主题系统
+        self.assertIn("theme-init.js", html)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
