@@ -333,7 +333,15 @@
     async function refreshStatus() {
         try {
             const d = await api("/api/sniff/status", {}, 8000);
-            setEngine(!!d.enabled, (d.subscriptions != null ? d.subscriptions : "") + " " + tr("个订阅"));
+            let detail = "";
+            if (d.shared_enabled && d.shared_links != null && d.shared_links > 0) {
+                // 共享模式：强调「多标签共用少量连接」
+                detail = (d.shared_sessions || 0) + " " + tr("标签") + " / " +
+                         (d.cdp_connections != null ? d.cdp_connections : d.shared_links) + " " + tr("条连接");
+            } else {
+                detail = (d.subscriptions != null ? d.subscriptions : "") + " " + tr("个订阅");
+            }
+            setEngine(!!d.enabled, detail);
         } catch (e) { setEngine(false, tr("连接失败")); }
     }
     function bind() {

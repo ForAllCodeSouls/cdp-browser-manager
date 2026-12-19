@@ -34,13 +34,14 @@ function sampleRows() {
   ];
 }
 
-function makeDom() {
+function makeDom(statusObj) {
   const vc = new VirtualConsole();
   const errs = [];
   vc.on("jsdomError", e => errs.push(e.message));
   const dom = new JSDOM(html, {
     runScripts: "outside-only", url: "https://example.test/", virtualConsole: vc,
     beforeParse(w) {
+      w.__sniffStatus = statusObj;
       w.__wsInstances = [];
       w.WebSocket = class {
         constructor(url) { this.url = url; this.readyState = 1; w.__wsInstances.push(this); }
@@ -57,7 +58,7 @@ function makeDom() {
         w.__fetchCalls.push({ url: String(url), options: options || {} });
         const u = String(url);
         let data = {};
-        if (u.indexOf("/api/sniff/status") >= 0) data = { enabled: true, subscriptions: 2, records: 3 };
+        if (u.indexOf("/api/sniff/status") >= 0) data = w.__sniffStatus || { enabled: true, subscriptions: 2, records: 3 };
         else if (u.indexOf("/api/sniff/body/") >= 0) data = { seq: 1, request: "req-body", response: "resp-body", error: "" };
         else if (u.indexOf("/api/sniff/rows") >= 0) data = { total: 3, matched: 3, filtered: 0, rows: sampleRows(), stats: { by_type: { document: 1, image: 1, xhr: 1 } }, filters: {} };
         else if (u.indexOf("/api/sniff/filters") >= 0 && options && options.method === "POST") data = { filters: {} };
@@ -94,6 +95,24 @@ function pushSnapshot(w) {
     const ids = ["engineState", "btnToggle", "btnClear", "btnExport", "btnFilter", "fInst", "fTab", "fType", "fStatus", "fMethod", "fKw", "fHidden", "reqBody", "empty", "detailPanel", "filterBox", "stats", "btnLocate", "btnBack"];
     ids.forEach(id => ok(!!w.document.getElementById(id), "存在 #" + id));
     eq(w.__errs.length, 0, "加载无 JS 异常");
+    w.close();
+  }
+
+  console.log("[状态栏] 共享/回退连接信息");
+  {
+    const w = makeDom({ enabled: true, shared_enabled: true, shared_links: 1,
+                        shared_sessions: 3, cdp_connections: 1, subscriptions: 0, records: 3 });
+    await sleep(10);
+    const txt = w.document.getElementById("engineState").textContent;
+    ok(txt.indexOf("3") >= 0 && txt.indexOf("1") >= 0, "共享模式显示「3 标签 / 1 条连接」");
+    eq(w.__errs.length, 0, "共享状态栏无异常");
+    w.close();
+  }
+  {
+    const w = makeDom();
+    await sleep(10);
+    const txt = w.document.getElementById("engineState").textContent;
+    ok(txt.indexOf("个订阅") >= 0, "回退模式显示「N 个订阅」");
     w.close();
   }
 

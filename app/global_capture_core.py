@@ -3,9 +3,14 @@
 设计要点
 --------
 * 与 `/quiet` 的单 tab 按需订阅不同：全局抓包在 import 期起一条守护协调线程，
-  周期性枚举 INSTANCES 里 status=running 的实例，对每个实例的每个 page 标签
-  建立一条 CDP WebSocket（只启用 Network 域，低暴露），把 Network 事件规整成
-  统一的请求记录，写入进程内环形缓冲。实例 / 标签的增减会被协调线程自动跟踪。
+  周期性枚举 INSTANCES 里 status=running 的实例，把 Network 事件规整成统一的
+  请求记录，写入进程内环形缓冲。实例 / 标签的增减会被协调线程自动跟踪。
+* 连接模型（省连接）：默认「共享模式」——每个实例只建 **一条浏览器级 CDP WS**，
+  对每个 page 标签用 `Target.attachToTarget(flatten=true)` 拿到独立 sessionId，
+  命令与事件都带 sessionId 区分。N 个标签只占 1 条连接（连接数从 O(总标签)
+  降为 O(实例数)）。若浏览器不支持 browser 级连接 / flatten session，则按实例
+  自动回退到「每标签一条 CDP WS」的旧模式（Subscription）。`SNIFF_SHARED_CDP=0`
+  可全局关闭共享模式。两种模式都只启用 Network 域（低暴露）。
 * 所有 CDP 访问统一走 main 的 `container_ip_for_sid`，兼容 Docker 与本地进程后端。
 * 环形缓冲 + 每请求聚合：requestWillBeSent 建骨架，responseReceived / loadingFinished /
   loadingFailed 补齐状态、耗时、大小；按 requestId 去重（重定向同 id 更新）。
@@ -17,6 +22,7 @@
 对 main 的依赖走 `_m()`（deps 注入），保持测试 patch 生效。
 """
 
+import os
 import sys
 import re
 import json
@@ -96,9 +102,16 @@ _SEQ = [0]                                   # 自增序号
 _PENDING = OrderedDict()                     # (sid,tid,requestId) -> record 引用（在途）
 _BODY_CACHE = OrderedDict()                  # seq -> {"request":..., "response":...}
 
-# 协调线程状态：key=(sid,tid) -> Subscription
+# 协调线程状态：key=(sid,tid) -> Subscription（回退模式：每标签一条连接）
 _SUBS = {}
 _SUBS_LOCK = threading.RLock()
+# 共享模式：key=sid -> BrowserLink（每实例一条浏览器级连接 + flatten sessions）
+_LINKS = {}
+_LINKS_LOCK = threading.RLock()
+# mode per instance: sid -> "shared" | "fallback"
+_MODES = {}
+# 是否启用共享模式（SNIFF_SHARED_CDP=0 关闭，全走回退）
+_SHARED_ENABLED = os.environ.get("SNIFF_SHARED_CDP", "").strip().lower() not in ("0", "false", "no")
 _ENGINE = {"enabled": True, "started": False, "errors": 0, "last_reconcile": 0.0}
 _FILTERS = None
 _FILTERS_LOCK = threading.RLock()
@@ -448,6 +461,198 @@ def _stop_sub(key):
             pass
 
 
+# ---------------------------------------------------------------------------
+# 共享连接：每实例一条 browser 级 CDP WS + flatten session（省连接）
+# ---------------------------------------------------------------------------
+class BrowserLink:
+    """一个实例一条浏览器级 CDP WS，用 flatten session 承载该实例所有标签。
+
+    连接地址取 `/json/version` 的 webSocketDebuggerUrl 路径（/devtools/browser/...），
+    host 换成可达 IP。对每个 page 标签 `Target.attachToTarget(flatten=true)` 拿到
+    sessionId，在该 session 上 `Network.enable`；事件按 sessionId 路由回标签。
+    命令响应按 id 分发（与 session 无关）。
+    """
+
+    def __init__(self, sid, ip, label, ws_url):
+        self.sid = sid
+        self.ip = ip
+        self.label = label
+        self.ws_url = ws_url
+        self.stop = threading.Event()
+        self.ws = None
+        self.thread = None
+        self.alive = True
+        self.send_lock = threading.Lock()
+        self.cmd_id = [10000]                 # 与 per-tab 订阅的 id 空间隔开
+        self.pending = {}                     # id -> {"event","msg"}
+        self.pending_lock = threading.Lock()
+        self.sessions = {}                    # tid -> sessionId
+        self.tid_by_session = {}              # sessionId -> tid
+        self.meta = {}                        # tid -> (title, url)
+        self.meta_lock = threading.RLock()
+
+    def command_local(self, method, params, session_id=None, timeout=5):
+        """在本连接上发命令并等响应；session_id 非空则带上（flatten 路由）。"""
+        if not self.ws or not self.alive:
+            raise RuntimeError("共享订阅会话不可用")
+        with self.send_lock:
+            self.cmd_id[0] += 1
+            cid = self.cmd_id[0]
+            slot = {"event": threading.Event(), "msg": None}
+            with self.pending_lock:
+                self.pending[cid] = slot
+            msg = {"id": cid, "method": method, "params": params or {}}
+            if session_id:
+                msg["sessionId"] = session_id
+            self.ws.send(json.dumps(msg))
+        try:
+            if not slot["event"].wait(timeout):
+                raise TimeoutError("CDP 命令超时")
+            resp = slot["msg"] or {}
+            if "error" in resp:
+                raise RuntimeError(str(resp["error"]))
+            return resp.get("result", {})
+        finally:
+            with self.pending_lock:
+                self.pending.pop(cid, None)
+
+    def command(self, tid, method, params, timeout=5):
+        """在指定标签的 session 上发命令（供 get_body 复用同一会话取响应体）。"""
+        with self.meta_lock:
+            sess = self.sessions.get(tid)
+        if not sess:
+            raise RuntimeError("标签 session 不存在")
+        return self.command_local(method, params, session_id=sess, timeout=timeout)
+
+    def attach(self, tid, title, url):
+        with self.meta_lock:
+            if tid in self.sessions:
+                self.meta[tid] = (title, url)
+                return
+        res = self.command_local("Target.attachToTarget", {"targetId": tid, "flatten": True})
+        sess = str(res.get("sessionId") or "")
+        if not sess:
+            raise RuntimeError("attachToTarget 未返回 sessionId")
+        self.command_local("Network.enable", {}, session_id=sess)
+        with self.meta_lock:
+            self.sessions[tid] = sess
+            self.tid_by_session[sess] = tid
+            self.meta[tid] = (title, url)
+
+    def detach(self, tid):
+        with self.meta_lock:
+            sess = self.sessions.pop(tid, None)
+            if sess:
+                self.tid_by_session.pop(sess, None)
+            self.meta.pop(tid, None)
+        if sess:
+            try:
+                self.command_local("Target.detachFromTarget", {"sessionId": sess})
+            except Exception:
+                pass
+
+    def update_meta(self, tid, title, url):
+        with self.meta_lock:
+            if tid in self.sessions:
+                self.meta[tid] = (title, url)
+
+    def pump(self):
+        import websocket as ws_client
+        log = _m().log
+        try:
+            self.ws = ws_client.create_connection(
+                self.ws_url, timeout=6, suppress_origin=True)
+            self.ws.settimeout(1)
+            while not self.stop.is_set():
+                try:
+                    raw = self.ws.recv()
+                except Exception as e:
+                    msg = str(e).lower()
+                    if ("timed out" in msg) or ("timeout" in msg):
+                        continue
+                    break
+                try:
+                    m = json.loads(raw)
+                except Exception:
+                    continue
+                if not isinstance(m, dict):
+                    continue
+                # 命令响应：按 id 分发（与 session 无关）
+                if "id" in m and "method" not in m:
+                    cid = m.get("id")
+                    with self.pending_lock:
+                        slot = self.pending.get(cid)
+                    if slot is not None:
+                        slot["msg"] = m
+                        slot["event"].set()
+                    continue
+                method = m.get("method", "")
+                if not method.startswith("Network."):
+                    continue
+                sess = str(m.get("sessionId") or "")
+                with self.meta_lock:
+                    tid = self.tid_by_session.get(sess)
+                    if not tid:
+                        continue
+                    title, url = self.meta.get(tid, ("", ""))
+                try:
+                    _apply_event(self.sid, tid, self.label, title, url,
+                                 method, m.get("params") or {})
+                except Exception as e:
+                    log.debug("sniff link event %s 处理失败: %s", method, e)
+        except Exception as e:
+            log.debug("sniff 共享连接 %s 失败: %s", self.sid[:8], e)
+            with _ENGINE_LOCK:
+                _ENGINE["errors"] += 1
+        finally:
+            self.alive = False
+            try:
+                if self.ws:
+                    self.ws.close()
+            except Exception:
+                pass
+
+
+def _browser_ws_url(sid, ip):
+    """从 /json/version 取 browser WS 路径，host 换成可达 IP。失败抛异常。"""
+    ver = _m().cdp_http(sid, "/json/version")
+    wsurl = str(ver.get("webSocketDebuggerUrl") or "") if isinstance(ver, dict) else ""
+    if not wsurl:
+        raise RuntimeError("CDP 未提供 webSocketDebuggerUrl")
+    try:
+        from urllib.parse import urlparse
+        p = urlparse(wsurl)
+        path = p.path or "/devtools/browser/"
+    except Exception:
+        path = "/devtools/browser/"
+    return f"ws://{ip}:9222{path}"
+
+
+def _stop_link(sid):
+    with _LINKS_LOCK:
+        link = _LINKS.pop(sid, None)
+    if link:
+        link.stop.set()
+        try:
+            if link.ws:
+                link.ws.close()
+        except Exception:
+            pass
+
+
+def _send_command(sid, tid, method, params, timeout=5):
+    """统一命令通道：共享模式走 BrowserLink.session，回退模式走 Subscription。"""
+    if _MODES.get(sid) == "shared":
+        link = _LINKS.get(sid)
+        if link and link.alive:
+            return link.command(tid, method, params, timeout)
+        raise RuntimeError("共享抓包会话已断开")
+    sub = _SUBS.get((sid, tid))
+    if sub and sub.alive:
+        return sub.command(method, params, timeout)
+    raise RuntimeError("抓包会话不可用")
+
+
 def _inst_label(sid, item) -> str:
     """实例显示名：优先 instance_meta 的 name，其次 profile_name / 容器名 / sid。"""
     try:
@@ -463,8 +668,60 @@ def _inst_label(sid, item) -> str:
     return str(item.get("profile_name") or item.get("container_name") or sid[:8])[:120]
 
 
+def _reconcile_shared(sid, ip, label, tabs):
+    """协调单个实例的共享连接（每实例 1 条 CDP WS）。成功返回 True，失败返回 False。"""
+    log = _m().log
+    with _LINKS_LOCK:
+        link = _LINKS.get(sid)
+    if link is not None and link.alive:
+        # 增量：detach 消失的、attach 新增的、更新 title/url
+        wanted_ids = set(tabs)
+        with link.meta_lock:
+            existing_ids = set(link.sessions)
+        for tid in existing_ids - wanted_ids:
+            link.detach(tid)
+        for tid, (title, url) in tabs.items():
+            if tid not in existing_ids:
+                try:
+                    link.attach(tid, title, url)
+                    log.debug("sniff 共享连接附加标签 %s/%s", sid[:8], tid[:8])
+                except Exception as e:
+                    log.debug("sniff 共享连接 attach 失败 %s/%s: %s", sid[:8], tid[:8], e)
+            else:
+                link.update_meta(tid, title, url)
+        _MODES[sid] = "shared"
+        return True
+
+    # 需要新建共享连接：先尝试建，失败则回退该实例到 per-tab
+    try:
+        ws_url = _browser_ws_url(sid, ip)
+        link = BrowserLink(sid, ip, label, ws_url)
+        with _LINKS_LOCK:
+            _LINKS[sid] = link
+        t = threading.Thread(target=link.pump, daemon=True,
+                             name=f"sniff-link-{sid[:6]}")
+        link.thread = t
+        t.start()
+        # 等连接建立（最多 ~6s），再 attach 标签
+        deadline = time.time() + 6
+        while time.time() < deadline and not link.ws and link.alive:
+            time.sleep(0.05)
+        if not link.alive or not link.ws:
+            raise RuntimeError("共享连接未能建立")
+        for tid, (title, url) in tabs.items():
+            link.attach(tid, title, url)
+        _MODES[sid] = "shared"
+        log.debug("sniff 实例 %s 使用共享连接（%d 标签，1 条 CDP WS）", sid[:8], len(tabs))
+        return True
+    except Exception as e:
+        log.debug("sniff 实例 %s 共享连接失败，回退每标签连接: %s", sid[:8], e)
+        _stop_link(sid)
+        _MODES.pop(sid, None)
+        return False
+
+
 def _reconcile_loop():
-    """协调线程：周期性枚举实例/标签，增删订阅。"""
+    """协调线程：周期性枚举实例/标签，增删订阅（共享优先，失败回退 per-tab）。"""
     log = _m().log
     while True:
         try:
@@ -472,7 +729,8 @@ def _reconcile_loop():
                 with _m().LOCK:
                     items = {sid: dict(it) for sid, it in _m().INSTANCES.items()
                              if it.get("status") == "running"}
-                wanted = {}
+                # 按实例聚合 page 标签
+                per_sid = {}
                 for sid, item in items.items():
                     try:
                         targets = _m().cdp_http(sid, "/json/list")
@@ -484,26 +742,42 @@ def _reconcile_loop():
                     if not ip:
                         continue
                     label = _inst_label(sid, item)
+                    tabs = {}
                     for t in targets:
                         if not isinstance(t, dict) or t.get("type") != "page":
                             continue
                         tid = str(t.get("id") or "")
                         if not tid:
                             continue
-                        wanted[(sid, tid)] = (
-                            ip, label, str(t.get("title") or ""),
-                            str(t.get("url") or "")[:MAX_URL],
-                        )
+                        tabs[tid] = (str(t.get("title") or ""),
+                                     str(t.get("url") or "")[:MAX_URL])
+                    per_sid[sid] = (ip, label, tabs)
+
+                # 停止已消失实例的共享连接
+                with _LINKS_LOCK:
+                    for stale_sid in set(_LINKS) - set(per_sid):
+                        _stop_link(stale_sid)
+                        _MODES.pop(stale_sid, None)
+
+                wanted_subs = {}  # (sid, tid) -> (ip, label, title, url)
+                for sid, (ip, label, tabs) in per_sid.items():
+                    shared_ok = False
+                    if _SHARED_ENABLED and tabs:
+                        shared_ok = _reconcile_shared(sid, ip, label, tabs)
+                    if shared_ok:
+                        continue
+                    # 回退：该实例按每标签一条连接
+                    for tid, (title, url) in tabs.items():
+                        wanted_subs[(sid, tid)] = (ip, label, title, url)
+
                 with _SUBS_LOCK:
                     existing = set(_SUBS.keys())
-                # 停掉已消失 / 实例已停止的订阅
-                for key in existing - set(wanted.keys()):
+                for key in existing - set(wanted_subs.keys()):
                     _stop_sub(key)
-                # 新增订阅
-                for key, (ip, label, title, url) in wanted.items():
+                for key, (ip, label, title, url) in wanted_subs.items():
                     if key not in existing:
                         _start_sub(key[0], key[1], ip, label, title, url)
-                        log.debug("sniff 订阅新标签 %s/%s", key[0][:8], key[1][:8])
+                        log.debug("sniff 回退订阅新标签 %s/%s", key[0][:8], key[1][:8])
                 with _ENGINE_LOCK:
                     _ENGINE["last_reconcile"] = time.time()
         except Exception as e:
@@ -621,7 +895,21 @@ def get_tabs() -> list:
                 "tab_title": sub.tab_title,
                 "tab_url": sub.tab_url,
                 "alive": sub.alive,
+                "mode": "fallback",
             })
+    with _LINKS_LOCK:
+        links = list(_LINKS.values())
+    for link in links:
+        with link.meta_lock:
+            for tid, (title, url) in link.meta.items():
+                out.append({
+                    "sid": link.sid, "tid": tid,
+                    "inst": link.label,
+                    "tab_title": title,
+                    "tab_url": url,
+                    "alive": link.alive,
+                    "mode": "shared",
+                })
     return out
 
 
@@ -643,24 +931,20 @@ def get_body(seq: int) -> dict:
 
     result = {"seq": seq, "request": "", "response": "", "error": ""}
     # getResponseBody 只能在当初 Network.enable 的那条 CDP 会话上取；
-    # 复用该标签的订阅会话发命令，新开连接会报 "No resource with given identifier found"。
-    with _SUBS_LOCK:
-        sub = _SUBS.get((rec["sid"], rec["tid"]))
-    if sub is None or not sub.alive:
-        result["error"] = "该标签的抓包会话已断开，无法读取内容"
-    else:
-        try:
-            req_body = _sub_command(sub, "Network.getRequestPostData",
-                                    {"requestId": rec["rid"]}, timeout=5)
-            result["request"] = _extract_body(req_body)
-        except Exception:
-            result["request"] = ""
-        try:
-            resp_body = _sub_command(sub, "Network.getResponseBody",
-                                     {"requestId": rec["rid"]}, timeout=5)
-            result["response"] = _extract_body(resp_body)
-        except Exception as e:
-            result["error"] = str(e)[:200]
+    # 复用该标签的订阅会话（共享模式的 flatten session / 回退模式的 per-tab WS）
+    # 发命令，新开连接会报 "No resource with given identifier found"。
+    try:
+        req_body = _send_command(rec["sid"], rec["tid"], "Network.getRequestPostData",
+                                 {"requestId": rec["rid"]}, timeout=5)
+        result["request"] = _extract_body(req_body)
+    except Exception:
+        result["request"] = ""
+    try:
+        resp_body = _send_command(rec["sid"], rec["tid"], "Network.getResponseBody",
+                                  {"requestId": rec["rid"]}, timeout=5)
+        result["response"] = _extract_body(resp_body)
+    except Exception as e:
+        result["error"] = str(e)[:200]
 
     with _BODY_CACHE_LOCK:
         _BODY_CACHE[seq] = result
@@ -740,11 +1024,19 @@ def register(app):
             eng = dict(_ENGINE)
         with _SUBS_LOCK:
             subs = len(_SUBS)
+        with _LINKS_LOCK:
+            links = len(_LINKS)
+            shared_sessions = sum(len(l.sessions) for l in _LINKS.values() if l.alive)
         with _RECORD_LOCK:
             records = len(_RECORDS)
-        eng["subscriptions"] = subs
+        eng["subscriptions"] = subs                 # 回退模式的 per-tab 连接数
+        eng["shared_links"] = links                  # 共享模式的实例连接数
+        eng["shared_sessions"] = shared_sessions     # 共享连接承载的标签数
+        eng["shared_enabled"] = bool(_SHARED_ENABLED)
         eng["records"] = records
         eng["ws_clients"] = len(_WS_CLIENTS)
+        # cdp_connections：当前实际占用的 CDP WS 条数（共享模式通常远小于标签数）
+        eng["cdp_connections"] = links + subs
         return eng
 
     @app.post("/api/sniff/enable")
@@ -759,6 +1051,11 @@ def register(app):
                 keys = list(_SUBS.keys())
             for key in keys:
                 _stop_sub(key)
+            with _LINKS_LOCK:
+                sids = list(_LINKS.keys())
+            for sid in sids:
+                _stop_link(sid)
+            _MODES.clear()
         return {"enabled": enabled}
 
     @app.get("/api/sniff/rows")

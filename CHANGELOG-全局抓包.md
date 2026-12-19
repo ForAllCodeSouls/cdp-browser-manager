@@ -18,10 +18,11 @@
 ## 三、实现要点
 
 - **后端**：新增 `app/global_capture_core.py`，按项目 `*_core.py` 契约（`register(app)` + `REQUIRED_DEPS` + `_m()`）通过 `bind_core_deps` 接入 `main.py`。
-  - 协调线程每 2 秒枚举所有 running 实例的 `/json/list`，为每个 page 标签建 CDP WebSocket（只发 `Network.enable`，低暴露，与 `/quiet` 同策略），自动跟随实例 / 标签增减；CDP 访问统一走 `container_ip_for_sid`，Docker 与本地进程后端都支持。
-  - 事件规整：`requestWillBeSent` 建骨架，`responseReceived` / `loadingFinished` / `loadingFailed` 补状态、耗时、大小、响应头；按 requestId 去重（重定向同 id 更新）。线程安全环形缓冲默认 3000 条。
-  - 详情响应体复用该标签的订阅会话发 `Network.getResponseBody`（新开 CDP 会话取不到已释放的响应），带 LRU 缓存。
-  - REST：`/api/sniff/rows`（多维查询 + 全量统计 + 被过滤计数）、`status`、`tabs`、`stats`、`filters`（GET/POST）、`body/{seq}`、`clear`、`enable`；WS `/ws/sniff`（snapshot + row/cleared/filters 增量，服务端单一 writer 串行推送，慢客户端丢帧不阻塞）。
+  - 协调线程每 2 秒枚举所有 running 实例的 `/json/list`，自动跟随实例 / 标签增减；CDP 访问统一走 `container_ip_for_sid`，Docker 与本地进程后端都支持。
+  - **连接模型（省连接）**：默认「共享模式」——每个实例只建 **1 条浏览器级 CDP WS**（取 `/json/version` 的 `webSocketDebuggerUrl` 路径，host 换成可达 IP），对每个 page 标签 `Target.attachToTarget(flatten=true)` 拿独立 sessionId，命令与事件都带 sessionId 区分。连接数从 O(总标签) 降为 O(实例数)：N 个标签只占 1 条。若浏览器不支持 browser 级连接 / flatten session，则**按实例自动回退**到「每标签 1 条 CDP WS」的旧模式（Subscription）。只发 `Network.enable`（低暴露，与 `/quiet` 同策略）。`SNIFF_SHARED_CDP=0` 可全局关闭共享、全走回退。
+  - 事件规整：`requestWillBeSent` 建骨架，`responseReceived` / `loadingFinished` / `loadingFailed` 补状态、耗时、大小、响应头；按 requestId 去重（重定向同 id 更新）。共享模式下 Network 事件先按 sessionId 路由回对应标签再聚合。线程安全环形缓冲默认 3000 条。
+  - 详情响应体复用该标签的会话（共享模式的 flatten session / 回退模式的 per-tab WS）发 `Network.getResponseBody`（新开 CDP 会话取不到已释放的响应），带 LRU 缓存。统一命令通道 `_send_command` 屏蔽两种模式差异。
+  - REST：`/api/sniff/rows`（多维查询 + 全量统计 + 被过滤计数）、`status`（新增 `shared_links`/`shared_sessions`/`cdp_connections`/`shared_enabled` 字段，便于核对连接数）、`tabs`、`stats`、`filters`（GET/POST）、`body/{seq}`、`clear`、`enable`；WS `/ws/sniff`（snapshot + row/cleared/filters 增量，服务端单一 writer 串行推送，慢客户端丢帧不阻塞）。
   - `SNIFF_DISABLED=1` 可整体关闭（不启动线程、不注册路由）。过滤规则持久化到 `DATA_DIR/sniff_filters.json`。
 - **前端**：新增 `app/templates/sniff.html` + `app/static/js/07-sniff.js`，接入主题系统（`theme-vars.css` + `theme-init.js`）；复用 `00-shared.js` 的鉴权 / 换票 / 断网文案。管理页工具菜单新增「全局抓包」入口（`06-boot.js` 的 `openSniff()`）。`07-sniff.js` 在缺少抓包页元素时直接跳过初始化，避免被 `loadPanelScripts` 灌进主页面时报错。
 - **文档**：README「功能」与环境变量表、功能说明「五·补」章节、API 清单同步更新。
@@ -31,12 +32,13 @@
 - `python -m unittest test_global_capture -v`：20 项全过（聚合 / 多维筛选 / 过滤隐藏计数 / 环形缓冲 / 事件规整 / 清空）。
 - `node test_sniff_ui.js`：43 项全过（页面结构 / WS snapshot+row+cleared / 客户端多维筛选 / 详情四 tab 与按需拉 Body / 过滤计数 / 无 JS 异常）。
 - `npm run test:ci`：全套件 EXIT=0（含新增 `test_sniff_ui.js`）。
-- `python -m unittest discover -p "test_*.py"`：790 通过 / 7 跳过，EXIT=0。
+- `python -m unittest discover -p "test_*.py"`：803 通过 / 7 跳过，EXIT=0（含新增 `test_sniff_shared_link.py` 8 项：共享连接 attach/事件路由/命令 sessionId/失败回退/状态字段）。
+- `demo_sniff_hidden_rules.py`：5 条隐藏规则演示，验证「显示 + 隐藏 = 总数恒 12，隐藏项仍计入 by_type/by_status」。
 - 真实浏览器（Edge 无头）：`/sniff` 加载无 JS 异常，WS 收到 snapshot；经 `/api/sniff/filters` 触发的服务端广播能实时推送到页面（frameTypes = snapshot, filters）；深/浅色主题下布局与对比度正常，过滤规则盒 11 个资源类型 chip 正常渲染。
 
 ## 五、注意事项（给团队）
 
-1. **常驻开销**：默认每个运行实例的每个 page 标签各占一条 CDP WS；标签越多开销越大。不需要全局抓包时用顶栏「暂停采集」或 `SNIFF_DISABLED=1` 关闭。
+1. **常驻开销**：默认共享模式下每个运行实例只占 1 条 CDP WS（该实例所有标签复用），连接数≈实例数；不支持共享的浏览器自动回退到「每标签 1 条」。顶栏状态栏会显示「N 标签 / M 条连接」，可直接核对省连接效果。不需要全局抓包时用顶栏「暂停采集」或 `SNIFF_DISABLED=1` 关闭。共享模式可用 `SNIFF_SHARED_CDP=0` 关闭。
 2. **侵入性**：只启用 Network 域（与 `/quiet` 一致），不启用 Runtime/Log/Console/Debugger，规避 V8 inspector 的 getter 探针；但「只订阅 Network 域」本身无法被页面 JS 用标准 API 查询，体检结论仍是静态推断而非「检测通过」证明。
 3. **响应体时效**：`getResponseBody` 依赖浏览器仍保留该请求的响应数据；关闭或刷新过的标签可能取不到，详情区会给出提示。内容仅在点开「内容」tab 时按需拉取，并有 LRU 缓存。
 4. **缓冲是进程内**：服务重启后历史请求清空（过滤规则会保留），如需长期留存请用「导出 CSV」。
