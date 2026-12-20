@@ -43,6 +43,7 @@
     let detailTab = "overview";
     let ws = null, retryTimer = null;
     let limit = 200;
+    let hiddenSeqs = new Set(); // 实时推送中已计入「已隐藏」计数的 seq（避免重复计数）
 
     // ---------- 状态 ----------
     function setEngine(on, detail) {
@@ -66,8 +67,10 @@
                 applySnapshot(lastSnapshot);
             } else if (m.type === "row") {
                 onRow(m.data);
+            } else if (m.type === "row_update") {
+                onRowUpdate(m.data);
             } else if (m.type === "cleared") {
-                allRows = []; render();
+                allRows = []; hiddenSeqs.clear(); render();
             } else if (m.type === "filters") {
                 filters = (m.data && m.data.filters) || filters;
                 refreshFromServer();
@@ -83,18 +86,33 @@
 
     function applySnapshot(snap) {
         allRows = Array.isArray(snap.rows) ? snap.rows.slice() : [];
+        hiddenSeqs.clear(); // 快照行已由服务端按规则过滤，实时计数基线重置
         statsNow = { total: snap.total || 0, filtered: snap.filtered || 0, matched: snap.matched || 0 };
         buildFilterOptions();
         render();
         renderStats();
     }
-    function onRow(row) {
+    function upsertRow(row) {
         if (!row) return;
-        allRows.push(row);
-        if (allRows.length > limit + 400) allRows.splice(0, allRows.length - (limit + 400));
-        statsNow.total += 1;
+        const i = allRows.findIndex(function (r) { return r.seq === row.seq; });
+        const isNew = i < 0;
+        const wasHidden = hiddenSeqs.has(row.seq);
+        if (isNew) {
+            allRows.push(row);
+            if (allRows.length > limit + 400) allRows.splice(0, allRows.length - (limit + 400));
+            statsNow.total += 1;
+        } else {
+            // 同 seq 到达（重定向骨架 / 完成帧 / 重连重复帧）：合并，不重复计数
+            allRows[i] = row;
+        }
+        // 与 rows 查询保持一致：被规则隐藏的行计入「已隐藏」，默认不进列表。
+        // hidden 状态可能随响应到达而变化（如按 4xx 隐藏），据此同步计数。
+        if (row.hidden && !wasHidden) { statsNow.filtered += 1; hiddenSeqs.add(row.seq); }
+        else if (!row.hidden && wasHidden) { statsNow.filtered = Math.max(0, statsNow.filtered - 1); hiddenSeqs.delete(row.seq); }
         render();
     }
+    function onRow(row) { upsertRow(row); }
+    function onRowUpdate(row) { upsertRow(row); }
 
     // ---------- 筛选构建 ----------
     function buildFilterOptions() {
@@ -137,6 +155,8 @@
     }
 
     function filterLocal(row, p) {
+        // 实时推送的隐藏行：未勾选「显示已隐藏」时不进列表（统计仍计入）
+        if (row.hidden && !p.include_hidden) return false;
         if (p.inst && row.inst !== p.inst) return false;
         if (p.tid && row.tid !== p.tid) return false;
         if (p.type && row.type !== p.type) return false;
@@ -304,6 +324,7 @@
             const d = await api("/api/sniff/rows?" + qs.toString(), {}, 15000);
             lastSnapshot = d;
             allRows = Array.isArray(d.rows) ? d.rows.slice() : [];
+            hiddenSeqs.clear(); // 以服务端数据为新基线，实时计数重新累积
             statsNow = { total: d.total || 0, filtered: d.filtered || 0, matched: d.matched || 0 };
             buildFilterOptions(); render(); renderStats();
         } catch (e) {}

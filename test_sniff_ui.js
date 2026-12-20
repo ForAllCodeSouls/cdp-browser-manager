@@ -140,6 +140,41 @@ function pushSnapshot(w) {
     w.close();
   }
 
+  console.log("[WS] row_update 合并状态 / hidden 过滤计数");
+  {
+    const w = makeDom();
+    pushSnapshot(w);
+    const base = Object.assign({}, sampleRows()[0], { seq: 5, url: "https://new.com/a.js", type: "script", hidden: false });
+    w.__wsInstances[0].emit({ type: "row", data: base });
+    eq(w.document.querySelectorAll("#reqBody tr").length, 4, "新骨架行入列");
+    // 完成帧带状态/大小/耗时，按 seq 合并而非追加
+    w.__wsInstances[0].emit({ type: "row_update", data: Object.assign({}, base, { status: 200, size: 2048, duration_ms: 42 }) });
+    eq(w.document.querySelectorAll("#reqBody tr").length, 4, "row_update 不产生重复行");
+    const cell = w.document.querySelector('#reqBody tr[data-seq="5"] .s');
+    ok(cell && cell.textContent.indexOf("200") >= 0, "row_update 后状态显示 200");
+    // 隐藏行：计入「已隐藏」但不进列表
+    w.__wsInstances[0].emit({ type: "row", data: Object.assign({}, base, { seq: 6, url: "https://new.com/x.png", type: "image", hidden: true }) });
+    eq(w.document.querySelectorAll("#reqBody tr").length, 4, "hidden 行不进列表");
+    ok(w.document.getElementById("stats").textContent.indexOf("已隐藏") >= 0, "统计条仍含已隐藏");
+    eq(w.__errs.length, 0, "row_update/hidden 无异常");
+    w.close();
+  }
+
+  console.log("[WS] 同 seq 重复帧幂等（重定向/重连）");
+  {
+    const w = makeDom();
+    pushSnapshot(w);
+    const row = Object.assign({}, sampleRows()[0], { seq: 9, url: "https://dup.com/" });
+    w.__wsInstances[0].emit({ type: "row", data: row });
+    w.__wsInstances[0].emit({ type: "row", data: Object.assign({}, row, { url: "https://dup.com/final" }) });
+    eq(w.document.querySelectorAll("#reqBody tr").length, 4, "同 seq 两帧只保留 1 行");
+    // 「总请求」= 快照 3 + 实时 1 = 4，不应因重复帧变成 5
+    const stats = w.document.getElementById("stats").textContent;
+    ok(stats.indexOf("总请求") >= 0, "统计条存在");
+    eq(w.__errs.length, 0, "幂等无异常");
+    w.close();
+  }
+
   console.log("[筛选] 客户端多维过滤");
   {
     const w = makeDom();

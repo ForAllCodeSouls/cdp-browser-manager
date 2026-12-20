@@ -223,6 +223,20 @@ def _on_request(sid, tid, inst_label, tab_title, tab_url, params):
     for k, v in (req.get("headers") or {}).items():
         headers[str(k)[:128]] = str(v)[:MAX_HEADER]
     with _RECORD_LOCK:
+        key = (sid, tid, rid)
+        # 同一 requestId 再次 requestWillBeSent（典型：HTTP 重定向）复用原记录，
+        # 避免产生一条 status 永远停在 0 的「幽灵请求」。更新为目标 URL 与最新元数据，
+        # 使后续 responseReceived/loadingFinished 仍聚合到这唯一一条记录上。
+        rec = _PENDING.get(key)
+        if rec is not None:
+            rec["url"] = url
+            rec["method"] = str(req.get("method") or "GET")[:16]
+            rec["type"] = _type_of(params)
+            rec["req_headers"] = headers
+            rec["from_cache"] = bool(params.get("fromDiskCache"))
+            rec["wall_time"] = params.get("wallTime", "")
+            _PENDING.move_to_end(key)
+            return rec
         _SEQ[0] += 1
         rec = {
             "seq": _SEQ[0],
@@ -249,7 +263,6 @@ def _on_request(sid, tid, inst_label, tab_title, tab_url, params):
             "wall_time": params.get("wallTime", ""),
         }
         _RECORDS.append(rec)
-        key = (sid, tid, rid)
         _PENDING[key] = rec
         while len(_PENDING) > PENDING_MAX:
             _PENDING.popitem(last=False)
@@ -268,7 +281,7 @@ def _on_response(sid, tid, params):
     resp = params.get("response") or {}
     rec = _find_pending(sid, tid, params)
     if rec is None:
-        return
+        return None
     with _RECORD_LOCK:
         rec["status"] = int(resp.get("status") or 0)
         rec["status_text"] = str(resp.get("statusText") or "")[:80]
@@ -280,12 +293,13 @@ def _on_response(sid, tid, params):
             hdrs[str(k)[:128]] = str(v)[:MAX_HEADER]
         rec["resp_headers"] = hdrs
         rec["from_cache"] = bool(resp.get("fromDiskCache") or rec.get("from_cache"))
+    return rec
 
 
 def _on_finished(sid, tid, params):
     rec = _find_pending(sid, tid, params)
     if rec is None:
-        return
+        return None
     with _RECORD_LOCK:
         enc = params.get("encodedDataLength")
         if enc is not None:
@@ -294,15 +308,30 @@ def _on_finished(sid, tid, params):
         if rt is not None and rec.get("_req_ts") is not None:
             rec["duration_ms"] = max(0, int((float(rt) - float(rec["_req_ts"])) * 1000))
         _PENDING.pop((sid, tid, str(params.get("requestId") or "")), None)
+    return rec
 
 
 def _on_failed(sid, tid, params):
     rec = _find_pending(sid, tid, params)
     if rec is None:
-        return
+        return None
     with _RECORD_LOCK:
         rec["failed"] = str(params.get("errorText") or "error")[:200]
         _PENDING.pop((sid, tid, str(params.get("requestId") or "")), None)
+    return rec
+
+
+def _row_payload(rec: dict) -> dict:
+    """对外记录 + 是否命中过滤规则（hidden）。实时推送据此与 rows 查询保持一致的
+    「隐藏但计数」语义：hidden 的记录仍广播（前端计入统计），但默认不进列表。"""
+    data = _public(rec)
+    try:
+        filters = _load_filters()
+        data["hidden"] = bool(_is_hidden(rec, filters,
+                                          _compile_regex(filters.get("hide_regex", ""))))
+    except Exception:
+        data["hidden"] = False
+    return data
 
 
 def _apply_event(sid, tid, inst_label, tab_title, tab_url, method, params):
@@ -315,14 +344,20 @@ def _apply_event(sid, tid, inst_label, tab_title, tab_url, method, params):
             if ts is not None:
                 with _RECORD_LOCK:
                     rec["_req_ts"] = float(ts)
-            _broadcast("row", _public(rec))
+            _broadcast("row", _row_payload(rec))
             result = rec
     elif method == "Network.responseReceived":
-        _on_response(sid, tid, params)
+        rec = _on_response(sid, tid, params)
+        if rec is not None:
+            _broadcast("row_update", _row_payload(rec))
     elif method == "Network.loadingFinished":
-        _on_finished(sid, tid, params)
+        rec = _on_finished(sid, tid, params)
+        if rec is not None:
+            _broadcast("row_update", _row_payload(rec))
     elif method == "Network.loadingFailed":
-        _on_failed(sid, tid, params)
+        rec = _on_failed(sid, tid, params)
+        if rec is not None:
+            _broadcast("row_update", _row_payload(rec))
     return result
 
 

@@ -177,6 +177,72 @@ class GlobalCaptureTests(unittest.TestCase):
         self.assertNotIn("_req_ts", pub)
         self.assertIn("url", pub)
 
+    def test_broadcast_row_and_update_carry_hidden(self):
+        """实时推送：骨架带 hidden 标记，完成时补 row_update 且状态已就绪。"""
+        frames = []
+        orig = g._broadcast
+        try:
+            g._broadcast = lambda kind, payload: frames.append((kind, payload))
+            f = g.default_filters()
+            f["hide_types"] = ["image"]
+            g._save_filters(f)
+            g._apply_event("s1", "t1", "浏览器A", "标题", "http://tab/",
+                           "Network.requestWillBeSent",
+                           {"requestId": "q1", "type": "image", "timestamp": 100.0,
+                            "request": {"url": "https://a.com/logo.png", "method": "GET"}})
+            g._apply_event("s1", "t1", "浏览器A", "标题", "http://tab/",
+                           "Network.responseReceived",
+                           {"requestId": "q1", "type": "image", "response": {
+                               "status": 200, "mimeType": "image/png", "encodedDataLength": 100}})
+            g._apply_event("s1", "t1", "浏览器A", "标题", "http://tab/",
+                           "Network.loadingFinished",
+                           {"requestId": "q1", "encodedDataLength": 150, "timestamp": 100.5})
+        finally:
+            g._broadcast = orig
+        kinds = [k for k, _ in frames]
+        self.assertIn("row", kinds)
+        self.assertIn("row_update", kinds)
+        self.assertTrue(frames[0][1]["hidden"])          # image 命中隐藏规则
+        last = [p for k, p in frames if k == "row_update"][-1]
+        self.assertEqual(last["status"], 200)            # 更新帧状态已就绪
+        self.assertEqual(last["size"], 150)
+        self.assertEqual(last["duration_ms"], 500)
+        self.assertTrue(last["hidden"])
+
+    def test_redirect_reuses_record(self):
+        """同一 requestId 的重定向复用原记录，不留 status=0 的幽灵行。"""
+        g._apply_event("s1", "t1", "浏览器A", "标题", "http://tab/",
+                       "Network.requestWillBeSent",
+                       {"requestId": "r1", "type": "document", "timestamp": 100.0,
+                        "request": {"url": "http://a/old", "method": "GET"}})
+        g._apply_event("s1", "t1", "浏览器A", "标题", "http://tab/",
+                       "Network.requestWillBeSent",
+                       {"requestId": "r1", "type": "document", "timestamp": 100.1,
+                        "redirectResponse": {"status": 301},
+                        "request": {"url": "http://a/new", "method": "GET"}})
+        g._apply_event("s1", "t1", "浏览器A", "标题", "http://tab/",
+                       "Network.responseReceived",
+                       {"requestId": "r1", "type": "document",
+                        "response": {"status": 200, "mimeType": "text/html"}})
+        r = g.query_rows({})
+        self.assertEqual(r["total"], 1)              # 去重后只有一条
+        self.assertEqual(r["rows"][0]["url"], "http://a/new")
+        self.assertEqual(r["rows"][0]["status"], 200)
+
+    def test_broadcast_row_hidden_false_when_no_rule(self):
+        frames = []
+        orig = g._broadcast
+        try:
+            g._broadcast = lambda kind, payload: frames.append((kind, payload))
+            g._apply_event("s1", "t1", "浏览器A", "标题", "http://tab/",
+                           "Network.requestWillBeSent",
+                           {"requestId": "q2", "type": "script",
+                            "request": {"url": "https://a.com/app.js", "method": "GET"}})
+        finally:
+            g._broadcast = orig
+        self.assertEqual(len(frames), 1)
+        self.assertFalse(frames[0][1]["hidden"])
+
     def test_clear(self):
         self._add("https://a.com/1")
         self._add("https://a.com/2")
