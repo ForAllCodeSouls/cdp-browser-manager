@@ -3442,8 +3442,12 @@ STATIC_DIR = _app_dir() / "static"
 
 @app.get("/static/{fname:path}")
 async def serve_static(fname: str):
-    f = (STATIC_DIR / fname).resolve()
-    if not str(f).startswith(str(STATIC_DIR.resolve())) or not f.is_file():
+    # 用 is_relative_to 做路径边界判定，不能用字符串前缀：
+    # str("/app/static_evil/x").startswith("/app/static") 为 True，
+    # 攻击者可用 /static/../static_evil/secret 读到 static 之外的兄弟目录。
+    root = STATIC_DIR.resolve()
+    f = (root / fname).resolve()
+    if not f.is_relative_to(root) or not f.is_file():
         raise HTTPException(status_code=404, detail="静态资源不存在")
     return FileResponse(f, headers={"Cache-Control": "no-cache, must-revalidate"})
 
