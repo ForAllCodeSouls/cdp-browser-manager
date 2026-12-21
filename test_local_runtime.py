@@ -145,6 +145,23 @@ class LocalRuntimeTests(unittest.TestCase):
                 self.assertEqual(ver, "159.0.0.1")
                 self.assertTrue(found.endswith("chrome"))
 
+    def test_resolve_browser_exe_picks_latest_numerically(self):
+        """跨位数版本：100.x 应比 99.x 新，字典序会选错。"""
+        with tempfile.TemporaryDirectory() as d:
+            for ver in ("99.0.4844.51", "100.0.4896.60"):
+                exe = Path(d) / "full" / ver / "chrome-linux64" / "chrome"
+                exe.parent.mkdir(parents=True)
+                exe.write_bytes(b"stub")
+            with patch.object(lr, "browser_root", return_value=Path(d)):
+                found, ver = lr.resolve_browser_exe("full")
+                self.assertEqual(ver, "100.0.4896.60")
+                self.assertTrue(found.endswith("chrome"))
+
+    def test_version_sort_key(self):
+        self.assertGreater(lr.version_sort_key("100.0.1"), lr.version_sort_key("99.9.9"))
+        self.assertGreater(lr.version_sort_key("10.0"), lr.version_sort_key("9.0"))
+        self.assertGreater(bf.version_sort_key("120.0.1"), bf.version_sort_key("119.9.9"))
+
     def test_resolve_headless_new_uses_full(self):
         with tempfile.TemporaryDirectory() as d:
             exe = Path(d) / "full" / "159.0.0.1" / "chrome-linux64" / "chrome"

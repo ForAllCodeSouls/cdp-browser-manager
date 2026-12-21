@@ -215,15 +215,21 @@ def download_zip(url, dest, timeout=60, progress=None):
             part.unlink()
 
 
+def version_sort_key(name):
+    """点分数字版本排序键：按段数值比较，避免字典序把 99 排在 100 之后。"""
+    parts = str(name).split(".")
+    return tuple((1, int(p)) if p.isdigit() else (0, p) for p in parts)
+
+
 def list_installed(out_dir):
-    """列出已安装的内核版本。"""
+    """列出已安装的内核版本（按版本号数值降序，最新在前）。"""
     root = Path(out_dir)
     result = []
     for mode in MODE_KEYS:
         mdir = root / mode
         if not mdir.is_dir():
             continue
-        for vdir in sorted(mdir.iterdir()):
+        for vdir in sorted(mdir.iterdir(), key=lambda p: version_sort_key(p.name)):
             if not vdir.is_dir():
                 continue
             exe_rel = MODE_KEYS[mode]["exe"]

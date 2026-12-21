@@ -215,6 +215,15 @@ def _exe_rel(mode):
     }.get(mode)
 
 
+def version_sort_key(name):
+    """点分数字版本排序键：按段数值比较，避免字典序把 99 排在 100 之后。
+
+    非数字段（如自定义版本标签）回退为字符串，保证混合命名也可稳定排序。
+    """
+    parts = str(name).split(".")
+    return tuple((1, int(p)) if p.isdigit() else (0, p) for p in parts)
+
+
 def resolve_browser_exe(mode, version=""):
     """按 browser_fetch.py 的目录约定找可执行文件，找不到返回空串。
 
@@ -233,8 +242,8 @@ def resolve_browser_exe(mode, version=""):
     if ver:
         candidates.append(root / ver)
     if root.is_dir():
-        # 版本目录按字典序倒序（Chrome 版本号是点分数字，字典序近似够用）
-        for d in sorted(root.iterdir(), reverse=True):
+        # 版本目录按数值化版本倒序（最新优先）；字典序会在 9/10、99/100 处选错。
+        for d in sorted(root.iterdir(), key=lambda p: version_sort_key(p.name), reverse=True):
             if d.is_dir() and d not in candidates:
                 candidates.append(d)
     for d in candidates:
