@@ -501,6 +501,21 @@ class InvalidJsonShapeTests(_PatchedMainTest):
         for bad in ([], "x", 123):
             self._assert_400_not_500("post", "/api/instance/fakesid/cmd", bad)
 
+    def test_cdp_cmd_rejects_non_dict_params(self):
+        # params 非 dict 时旧实现会一路透传给 CDP，返回 502 而非明确的 400
+        for bad in ([], "junk", 5, True):
+            r = self.client.post("/api/instance/fakesid/cmd", json={
+                "target_id": "a" * 32, "method": "Page.reload", "params": bad,
+            })
+            self.assertEqual(r.status_code, 400, f"params={bad!r} -> {r.status_code}")
+
+    def test_cdp_command_rejects_invalid_target_id(self):
+        # 内部调用方（如定时任务）可能传入持久化文件里的畸形 tid，
+        # 必须在拼 ws://.../devtools/page/{tid} 之前拦下
+        for bad in ("", "../browser", "a" * 32 + "/x", "a?b", "a#b"):
+            with self.assertRaises(ValueError):
+                APPMain.cdp_command("fakesid", bad, "Page.reload", {})
+
     def test_new_instance_rejects_non_dict_body(self):
         # new_instance 的 proxy 读取在 try 之外，[] body 曾触发 AttributeError 500。
         # mock 掉创建函数抛标记异常：能进入创建逻辑即证明 body 校验已通过。

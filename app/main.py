@@ -3386,6 +3386,10 @@ def cdp_command(sid: str, target_id: str, method: str, params: dict) -> dict:
     """通过 CDP WebSocket 向指定标签下发命令，等待对应 id 的响应。"""
     import websocket
 
+    # 防御性校验：定时任务等内部调用方可能把持久化文件里的 tid 直接传进来，
+    # 若含 / ? # 等字符会拼出非预期的 ws://.../devtools/page/... 路径。
+    if not valid_target_id(target_id):
+        raise ValueError("非法的标签 ID")
     item = get_instance(sid)
     ip = container_ip_for_sid(item.get("sid") or "", item)
     if not ip:
@@ -4447,9 +4451,13 @@ async def api_cdp_cmd(sid: str, request: Request):
         raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
     tid = str(payload.get("target_id", "") or "")
     method = str(payload.get("method", "") or "")
-    params = payload.get("params") or {}
+    params = payload.get("params")
+    if params is None:
+        params = {}
     if not tid or not method:
         raise HTTPException(status_code=400, detail="缺少 target_id 或 method")
+    if not isinstance(params, dict):
+        raise HTTPException(status_code=400, detail="params 必须是 JSON 对象")
     if not valid_target_id(tid):
         raise HTTPException(status_code=400, detail="非法的标签 ID")
     # 导航条的后退/前进需要读取历史栈并按 entryId 回退/前进；

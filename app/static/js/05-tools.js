@@ -867,6 +867,10 @@
         ];
         let snippetLibKey = "pydoll";
         let snippetSid = "";
+        // 代码区占位文本（与真实生成代码区分；真实代码首行是 "# pip install ..."，
+        // 不能用 startsWith("# ") 判断"未生成"，否则永远复制不了生成的代码）。
+        const SNIPPET_PLACEHOLDER =
+            "# 正在读取 WS 地址，或读取失败——可手动粘贴 webSocketDebuggerUrl 到上方";
 
         function openSnippet() {
             const sel = currentSel();
@@ -924,11 +928,14 @@
             const ws = $("snippetWs").value.trim();
             $("snippetCode").textContent = (ws && ws !== "读取中…")
                 ? lib.code(ws)
-                : "# 正在读取 WS 地址，或读取失败——可手动粘贴 webSocketDebuggerUrl 到上方";
+                : SNIPPET_PLACEHOLDER;
         }
         async function copySnippetCode() {
             const code = $("snippetCode").textContent || "";
-            if (!code || code.startsWith("# ")) { toast("代码还没生成，请先看 WS 地址是否读取成功"); return; }
+            if (!code || code === SNIPPET_PLACEHOLDER) {
+                toast("代码还没生成，请先看 WS 地址是否读取成功");
+                return;
+            }
             await copyTextValue(code, libLabel() + " 连接代码");
         }
         function libLabel() {
@@ -1299,7 +1306,9 @@
         function dropToMonitor(ev) {
             ev.preventDefault();
             const sid = (ev.dataTransfer && ev.dataTransfer.getData("text/plain")) || dragSid;
-            if (!sid || !instances[sid] || !monitorSids.includes(sid)) toggleMonitorSid(sid, true);
+            // 无效 sid 不能进监控清单：否则 "" 或已消失的 sid 会被 push 并同步到所有主机。
+            if (!sid || !instances[sid]) return;
+            if (!monitorSids.includes(sid)) toggleMonitorSid(sid, true);
             if (ev.currentTarget) ev.currentTarget.classList.remove("over");
         }
         function dropOnMonitorCard(ev, targetSid) {
