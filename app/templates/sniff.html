@@ -32,6 +32,7 @@
     header button { cursor: pointer; }
     header button:disabled { opacity: .5; cursor: default; }
     header button.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }
+    header button.danger { background: var(--danger-bg); color: var(--danger); border-color: var(--danger); font-weight: 600; }
     header .spacer { flex: 1 1 auto; }
     .state {
         font-size: 11px; padding: 3px 10px; border-radius: 999px;
@@ -196,6 +197,7 @@
             <button id="btnReset" type="button" data-i18n="重置">重置</button>
         </div>
         <label><input type="checkbox" id="fHidden" data-i18n-title="把被过滤规则隐藏的请求也显示出来"> <span data-i18n="显示已隐藏的请求">显示已隐藏的请求</span></label>
+        <label><input type="checkbox" id="fRedact" checked data-i18n-title="敏感头脱敏：输出时将 Authorization / Cookie 等值掩码为 ***"> <span data-i18n="敏感头脱敏（Authorization / Cookie 等显示为 ***）">敏感头脱敏（Authorization / Cookie 等显示为 ***）</span></label>
 
         <div class="filter-box" id="filterBox" style="display:none">
             <h3 data-i18n="过滤规则（隐藏但计数）">过滤规则（隐藏但计数）</h3>
@@ -213,7 +215,7 @@
                 <button id="btnSaveFilter" type="button" class="primary" data-i18n="保存">保存</button>
                 <button id="btnCloseFilter" type="button" data-i18n="收起">收起</button>
             </div>
-            <div class="hint" data-i18n="被隐藏的请求不计入列表，但会计入顶部统计与「已隐藏」计数。">被隐藏的请求不计入列表，但会计入顶部统计与「已隐藏」计数。</div>
+            <div class="hint" data-i18n="被隐藏的请求不计入列表，但会计入顶部统计与「已隐藏」计数；敏感头脱敏默认开启，关闭后可见原始 Authorization / Cookie。">被隐藏的请求不计入列表，但会计入顶部统计与「已隐藏」计数；敏感头脱敏默认开启，关闭后可见原始 Authorization / Cookie。</div>
         </div>
     </aside>
 

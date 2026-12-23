@@ -338,5 +338,77 @@ class GlobalCaptureContractTests(unittest.TestCase):
         self.assertIn("theme-init.js", html)
 
 
+class SniffPrivacyTests(unittest.TestCase):
+    """敏感头脱敏：默认掩码、可关闭、不修改原始记录、筛选规则持久化布尔值。"""
+
+    def setUp(self):
+        with g._RECORD_LOCK:
+            g._RECORDS.clear()
+            g._PENDING.clear()
+        g._SEQ[0] = 0
+        g._save_filters(g.default_filters())
+
+    def tearDown(self):
+        self.setUp()
+
+    def _rec_with_secrets(self):
+        g._SEQ[0] += 1
+        rec = _make_rec(g._SEQ[0], "https://a.com/api")
+        rec["req_headers"] = {"Host": "a.com", "Authorization": "Bearer secret-token",
+                              "COOKIE": "sid=abc", "X-Custom": "keep-me"}
+        rec["resp_headers"] = {"Content-Type": "text/plain", "Set-Cookie": "sid=xyz",
+                               "X-Api-Key": "k-123"}
+        with g._RECORD_LOCK:
+            g._RECORDS.append(rec)
+        return rec
+
+    def test_mask_headers_case_insensitive(self):
+        h = g._mask_headers({"authorization": "Bearer x", "Cookie": "a=1", "Host": "a.com"})
+        self.assertEqual(h["authorization"], "***")
+        self.assertEqual(h["Cookie"], "***")
+        self.assertEqual(h["Host"], "a.com")
+        self.assertEqual(g._mask_headers(None), {})
+
+    def test_public_masks_by_default_without_mutating_record(self):
+        rec = self._rec_with_secrets()
+        out = g._public(rec)
+        self.assertEqual(out["req_headers"]["Authorization"], "***")
+        self.assertEqual(out["req_headers"]["COOKIE"], "***")
+        self.assertEqual(out["req_headers"]["X-Custom"], "keep-me")
+        self.assertEqual(out["resp_headers"]["Set-Cookie"], "***")
+        self.assertEqual(out["resp_headers"]["X-Api-Key"], "***")
+        # 原记录不变（存储层保留原始值，仅对外输出脱敏）
+        self.assertEqual(rec["req_headers"]["Authorization"], "Bearer secret-token")
+
+    def test_public_can_disable_redaction(self):
+        rec = self._rec_with_secrets()
+        out = g._public(rec, redact=False)
+        self.assertEqual(out["req_headers"]["Authorization"], "Bearer secret-token")
+        self.assertEqual(out["resp_headers"]["Set-Cookie"], "sid=xyz")
+
+    def test_query_rows_respects_toggle_and_saves_bool(self):
+        self._rec_with_secrets()
+        d = g.query_rows({})
+        self.assertEqual(d["rows"][0]["req_headers"]["Authorization"], "***")
+        self.assertIs(d["filters"]["redact_headers"], True)
+
+        f = dict(g.default_filters())
+        f["redact_headers"] = False
+        saved = g._save_filters(f)
+        self.assertIs(saved["redact_headers"], False)
+        d = g.query_rows({})
+        self.assertEqual(d["rows"][0]["req_headers"]["Authorization"], "Bearer secret-token")
+
+        # 旧配置缺字段时回落默认开启
+        saved = g._save_filters({"hide_types": ["image"]})
+        self.assertIs(saved["redact_headers"], True)
+
+    def test_ws_row_payload_masks_sensitive_headers(self):
+        rec = self._rec_with_secrets()
+        payload = g._row_payload(rec)
+        self.assertEqual(payload["req_headers"]["Authorization"], "***")
+        self.assertIn("hidden", payload)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

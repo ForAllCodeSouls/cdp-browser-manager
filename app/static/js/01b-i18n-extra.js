@@ -607,4 +607,9 @@ Object.assign(I18N, {
     "角色主题的立绘为本项目自制生成的原创角色插画（与任何既有作品、角色无关），仅作界面装饰；如不使用可在下方切回深色 / 浅色。": {en:"Character-theme illustrations are original artwork generated for this project (unrelated to any existing work or character) and are purely decorative; switch back to Dark / Light above if you prefer.", ja:"キャラクターテーマのイラストは本プロジェクト用に生成したオリジナル画（既存の作品・キャラクターとは無関係）で、装飾のみです。不要な場合は上でダーク / ライトに戻せます。"},
     // 全局抓包状态栏（共享连接模式）
     "条连接": {en:"connections", ja:"接続"},
+    // 全局抓包：清空二次确认 / 敏感头脱敏 / 枚举退避
+    "再点一次确认清空": {en:"Click again to confirm clear", ja:"もう一度クリックでクリア確定"},
+    "敏感头脱敏（Authorization / Cookie 等显示为 ***）": {en:"Redact sensitive headers (Authorization / Cookie shown as ***)", ja:"機密ヘッダーをマスク（Authorization / Cookie などは *** 表示）"},
+    "个实例退避中": {en:"instances backing off", ja:"インスタンスがバックオフ中"},
+    "被隐藏的请求不计入列表，但会计入顶部统计与「已隐藏」计数；敏感头脱敏默认开启，关闭后可见原始 Authorization / Cookie。": {en:"Hidden requests are excluded from the list but still counted in the stats and the Hidden counter. Sensitive-header redaction is on by default; turn it off to see raw Authorization / Cookie values.", ja:"非表示のリクエストは一覧に出ませんが、上部統計と「非表示」件数には含まれます。機密ヘッダーのマスクは既定で有効で、オフにすると元の Authorization / Cookie が表示されます。"},
 });

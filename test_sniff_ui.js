@@ -231,6 +231,41 @@ function pushSnapshot(w) {
     w.close();
   }
 
+  console.log("[清空] 二次确认");
+  {
+    const w = makeDom();
+    pushSnapshot(w);
+    const btn = w.document.getElementById("btnClear");
+    btn.click();
+    ok(btn.textContent.indexOf("再点一次确认清空") >= 0, "首次点击进入待确认态");
+    ok(!w.__fetchCalls.some(c => c.url.indexOf("/api/sniff/clear") >= 0), "首次点击不发送清空请求");
+    btn.click();
+    await sleep(20);
+    ok(w.__fetchCalls.some(c => c.url.indexOf("/api/sniff/clear") >= 0), "第二次点击才发送清空请求");
+    eq(btn.textContent, "清空", "清空后按钮文案恢复");
+    eq(w.__errs.length, 0, "二次确认无异常");
+    w.close();
+  }
+
+  console.log("[脱敏] 敏感头开关与保存");
+  {
+    const w = makeDom();
+    pushSnapshot(w);
+    ok(!!w.document.getElementById("fRedact"), "存在 #fRedact 开关");
+    eq(w.document.getElementById("fRedact").checked, true, "默认开启脱敏");
+    w.__wsInstances[0].emit({ type: "filters", data: { filters: { hide_types: [], hide_status: [], hide_keywords: [], hide_regex: "", only_keywords: [], redact_headers: false } } });
+    await sleep(20);
+    w.document.getElementById("btnFilter").click();
+    eq(w.document.getElementById("fRedact").checked, false, "规则关闭时开关同步为未勾选");
+    w.document.getElementById("fRedact").checked = true;
+    w.document.getElementById("btnSaveFilter").click();
+    await sleep(20);
+    const post = w.__fetchCalls.filter(c => c.url.indexOf("/api/sniff/filters") >= 0 && c.options && c.options.method === "POST").pop();
+    ok(!!post && String(post.options.body).indexOf('"redact_headers":true') >= 0, "保存规则携带 redact_headers 开关");
+    eq(w.__errs.length, 0, "脱敏开关无异常");
+    w.close();
+  }
+
   console.log(`\n全局抓包页测试：${passed} 通过 / ${failed} 失败`);
   process.exit(failed ? 1 : 0);
 })();

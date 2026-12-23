@@ -3397,12 +3397,20 @@ def instance_by_novnc_port(port: int) -> dict | None:
     return None
 
 
-def cdp_http(sid: str, path: str, method: str = "GET") -> object:
-    """从容器内网访问 CDP HTTP 端点，返回解析后的 JSON。"""
+def cdp_http(sid: str, path: str, method: str = "GET", timeout: float = None) -> object:
+    """从容器内网访问 CDP HTTP 端点，返回解析后的 JSON。
+
+    `timeout` 默认 5 秒；高频枚举路径（全局抓包协调线程）可传更短的超时，
+    避免单个失联实例拖慢整轮协调。越界值会被夹到 [0.2, 30] 秒。
+    """
     import urllib.request
 
     if not path.startswith("/"):
         raise RuntimeError("非法 CDP 路径")
+    try:
+        tmo = 5.0 if timeout is None else max(0.2, min(30.0, float(timeout)))
+    except (TypeError, ValueError):
+        tmo = 5.0
     item = get_instance(sid)
     ip = container_ip_for_sid(item.get("sid") or "", item)
     if not ip:
@@ -3410,7 +3418,7 @@ def cdp_http(sid: str, path: str, method: str = "GET") -> object:
     url = f"http://{ip}:9222{path}"
     try:
         req = urllib.request.Request(url, method=method)
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=tmo) as resp:
             raw = resp.read().decode("utf-8", "replace")
             return json.loads(raw) if raw.strip() else {}
     except json.JSONDecodeError:

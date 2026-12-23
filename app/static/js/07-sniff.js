@@ -302,6 +302,7 @@
             hide_keywords: parseList($("hideKw").value),
             hide_regex: $("hideRegex").value.trim(),
             only_keywords: parseList($("onlyKw").value),
+            redact_headers: $("fRedact") ? !!$("fRedact").checked : true,
         };
         const d = await api("/api/sniff/filters", { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()), body: JSON.stringify({ filters: f }) });
         if (d && d.filters) { filters = d.filters; fillFilterInputs(); refreshFromServer(); }
@@ -313,6 +314,7 @@
         $("hideKw").value = (filters.hide_keywords || []).join(",");
         $("hideRegex").value = filters.hide_regex || "";
         $("onlyKw").value = (filters.only_keywords || []).join(",");
+        if ($("fRedact")) $("fRedact").checked = filters.redact_headers !== false;
     }
 
     // ---------- 服务端查询（用于过滤规则变更后重新取带统计的数据） ----------
@@ -352,6 +354,8 @@
 
     // ---------- 事件绑定 ----------
     async function refreshStatus() {
+        // 后台标签页不轮询，恢复可见时由 visibilitychange 立即补一次
+        if (document.visibilityState === "hidden") return;
         try {
             const d = await api("/api/sniff/status", {}, 8000);
             let detail = "";
@@ -362,8 +366,20 @@
             } else {
                 detail = (d.subscriptions != null ? d.subscriptions : "") + " " + tr("个订阅");
             }
+            if (d.enum_backoff > 0) detail += " · " + d.enum_backoff + " " + tr("个实例退避中");
             setEngine(!!d.enabled, detail);
         } catch (e) { setEngine(false, tr("连接失败")); }
+    }
+    let clearArmed = false, clearArmTimer = null;
+    function disarmClear() {
+        clearArmed = false;
+        if (clearArmTimer) { clearTimeout(clearArmTimer); clearArmTimer = null; }
+        const b = $("btnClear");
+        if (b) { b.classList.remove("danger"); b.textContent = tr("清空"); }
+    }
+    async function doClear() {
+        await api("/api/sniff/clear", { method: "POST", headers: authHeaders() });
+        allRows = []; render(); refreshFromServer();
     }
     function bind() {
         $("btnToggle").onclick = async function () {
@@ -371,7 +387,20 @@
             await api("/api/sniff/enable", { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()), body: JSON.stringify({ enabled: !d.enabled }) });
             refreshStatus();
         };
-        $("btnClear").onclick = async function () { await api("/api/sniff/clear", { method: "POST", headers: authHeaders() }); allRows = []; render(); refreshFromServer(); };
+        // 清空二次确认：首次点击仅进入待确认态（3 秒内再次点击才真正清空），避免误触丢数据
+        $("btnClear").onclick = async function () {
+            const b = $("btnClear");
+            if (!clearArmed) {
+                clearArmed = true;
+                b.classList.add("danger");
+                b.textContent = tr("再点一次确认清空");
+                if (clearArmTimer) clearTimeout(clearArmTimer);
+                clearArmTimer = setTimeout(disarmClear, 3000);
+                return;
+            }
+            disarmClear();
+            await doClear();
+        };
         $("btnExport").onclick = exportCsv;
         // 筛选即时生效（本地 render），后台再刷新一次服务端统计与数据。
         $("btnApply").onclick = function () { render(); refreshFromServer(); };
@@ -417,4 +446,5 @@
     refreshStatus();
     connect();
     setInterval(refreshStatus, 10000);
+    document.addEventListener("visibilitychange", function () { if (document.visibilityState !== "hidden") refreshStatus(); });
 })();

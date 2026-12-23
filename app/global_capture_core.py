@@ -64,10 +64,25 @@ def _env_int(name, default, lo, hi):
     return max(lo, min(hi, val))
 
 
+def _env_float(name, default, lo, hi):
+    """读取浮点环境变量并夹到 [lo, hi]；非法值回落默认。"""
+    try:
+        val = float(str(os.environ.get(name, "") or default).strip())
+    except Exception:
+        val = float(default)
+    return max(lo, min(hi, val))
+
+
 # 内存极简默认值：常驻只保留最近 1000 条请求（原 3000），可用环境变量调回。
 RING_MAX = _env_int("SNIFF_RING_MAX", 1000, 50, 20000)
 RECONCILE_INTERVAL = 2.0     # 协调线程枚举实例/标签的间隔（秒）
 ENUM_WORKERS = max(1, min(8, int(os.environ.get("SNIFF_ENUM_WORKERS", "8"))))
+# 枚举专用短超时：失联实例不再占用 5 秒，避免单轮协调被拖慢（默认 2 秒）。
+ENUM_TIMEOUT = _env_float("SNIFF_ENUM_TIMEOUT", 2.0, 0.5, 10.0)
+# 连续失败达到阈值后进入指数退避（2s → 4s → … 上限 30s），成功一次即清零。
+ENUM_BACKOFF_FAILS = _env_int("SNIFF_ENUM_BACKOFF_FAILS", 3, 1, 20)
+ENUM_BACKOFF_BASE = _env_float("SNIFF_ENUM_BACKOFF_BASE", 2.0, 1.0, 60.0)
+ENUM_BACKOFF_MAX = _env_float("SNIFF_ENUM_BACKOFF_MAX", 30.0, 2.0, 600.0)
 PENDING_MAX = _env_int("SNIFF_PENDING_MAX", 2000, 100, 20000)   # 在途 requestId 表上限
 BODY_CACHE_MAX = _env_int("SNIFF_BODY_CACHE_MAX", 100, 1, 2000)  # 响应体缓存条数
 # 响应体缓存的总字节预算：只限条数时，100 条大响应可达数百 MB；
@@ -79,6 +94,13 @@ BODY_MAX_CHARS = _env_int("SNIFF_BODY_MAX_CHARS", 128 * 1024, 1024, 4 * 1024 * 1
 MAX_URL = 2048
 MAX_HEADER = 4096
 MAX_HEADERS_BYTES = 8 * 1024   # 单条记录请求头/响应头合计上限，防畸形头撑大记录
+
+# 敏感头（不区分大小写）：默认在对外输出（API / WS / 导出）时掩码为 ***。
+SENSITIVE_HEADERS = (
+    "authorization", "proxy-authorization", "cookie", "set-cookie",
+    "x-api-key", "x-auth-token", "x-csrf-token",
+)
+MASKED_VALUE = "***"
 
 # 资源类型（CDP Network.requestWillBeSent.type）
 RESOURCE_TYPES = (
@@ -102,13 +124,14 @@ def _filter_path():
 
 
 def default_filters() -> dict:
-    """默认不隐藏任何请求，只给出结构。"""
+    """默认不隐藏任何请求，只给出结构。redact_headers 默认开启。"""
     return {
         "hide_types": [],          # 隐藏的资源类型，如 ["image","font"]
         "hide_status": [],         # 隐藏的状态码段：字符串 "4xx"/"5xx" 或具体 "404"
         "hide_keywords": [],       # URL 含任一关键字则隐藏（子串匹配，不区分大小写）
         "hide_regex": "",          # URL 正则（单条，置空关闭），编译失败自动忽略
         "only_keywords": [],       # 仅显示 URL 含这些关键字之一（全为空=不限制）
+        "redact_headers": True,    # 敏感头（Authorization/Cookie 等）输出时掩码为 ***
     }
 
 
@@ -132,6 +155,9 @@ _MODES = {}
 # 是否启用共享模式（SNIFF_SHARED_CDP=0 关闭，全走回退）
 _SHARED_ENABLED = os.environ.get("SNIFF_SHARED_CDP", "").strip().lower() not in ("0", "false", "no")
 _ENGINE = {"enabled": True, "started": False, "errors": 0, "last_reconcile": 0.0}
+# 枚举失败退避状态：sid -> {"fails": 连续失败次数, "next": 下次允许枚举的时间戳}
+_ENUM_FAILS = {}
+_ENUM_LOCK = threading.Lock()
 _FILTERS = None
 _FILTERS_LOCK = threading.RLock()
 
@@ -152,7 +178,14 @@ def _load_filters() -> dict:
             base = default_filters()
             if isinstance(raw, dict):
                 for k in base:
-                    if k in raw and isinstance(raw[k], list if isinstance(base[k], list) else str):
+                    if k not in raw:
+                        continue
+                    if isinstance(base[k], bool):
+                        if isinstance(raw[k], bool):
+                            base[k] = raw[k]
+                        elif isinstance(raw[k], (int, float)):
+                            base[k] = bool(raw[k])
+                    elif isinstance(raw[k], list if isinstance(base[k], list) else str):
                         base[k] = raw[k]
             _FILTERS = base
         return dict(_FILTERS)
@@ -166,6 +199,10 @@ def _save_filters(filters: dict) -> dict:
         if isinstance(vals, list):
             clean[k] = [str(x).strip() for x in vals if str(x).strip()][:100]
     clean["hide_regex"] = str(filters.get("hide_regex", "") or "")[:500]
+    # 脱敏开关：缺省（未提交该字段）保持默认开启；显式 false / 0 / "0" 才关闭。
+    if "redact_headers" in filters:
+        rv = filters.get("redact_headers")
+        clean["redact_headers"] = not (rv is False or rv in (0, "0", "false", "False"))
     with _FILTERS_LOCK:
         _FILTERS = clean
         try:
@@ -246,6 +283,17 @@ def _clip_headers(raw):
         hdrs[ks] = vs
         total += len(ks) + len(vs)
     return hdrs
+
+
+def _mask_headers(hdrs):
+    """敏感头（Authorization / Cookie 等）值替换为 ***，返回新字典不修改原记录。"""
+    if not isinstance(hdrs, dict):
+        return {}
+    out = {}
+    for k, v in hdrs.items():
+        key = str(k).strip().lower()
+        out[k] = MASKED_VALUE if key in SENSITIVE_HEADERS else v
+    return out
 
 
 def _on_request(sid, tid, inst_label, tab_title, tab_url, params):
@@ -354,11 +402,14 @@ def _on_failed(sid, tid, params):
 def _row_payload(rec: dict) -> dict:
     """对外记录 + 是否命中过滤规则（hidden）。实时推送据此与 rows 查询保持一致的
     「隐藏但计数」语义：hidden 的记录仍广播（前端计入统计），但默认不进列表。"""
-    data = _public(rec)
     try:
         filters = _load_filters()
-        data["hidden"] = bool(_is_hidden(rec, filters,
-                                          _compile_regex(filters.get("hide_regex", ""))))
+    except Exception:
+        filters = None
+    data = _public(rec, redact=bool(filters.get("redact_headers", True)) if filters else True)
+    try:
+        data["hidden"] = bool(_is_hidden(rec, filters or default_filters(),
+                                          _compile_regex(filters.get("hide_regex", "") if filters else "")))
     except Exception:
         data["hidden"] = False
     return data
@@ -391,9 +442,23 @@ def _apply_event(sid, tid, inst_label, tab_title, tab_url, method, params):
     return result
 
 
-def _public(rec: dict) -> dict:
-    """对外记录（去掉内部字段）。"""
+def _public(rec: dict, redact=None) -> dict:
+    """对外记录（去掉内部字段）。
+
+    `redact` 为 None 时按当前过滤规则里的 redact_headers（默认开启）；
+    开启时把 req_headers / resp_headers 中的敏感头值掩码为 ***（不改原记录）。
+    """
     d = {k: v for k, v in rec.items() if not k.startswith("_")}
+    if redact is None:
+        try:
+            redact = bool(_load_filters().get("redact_headers", True))
+        except Exception:
+            redact = True
+    if redact:
+        if isinstance(d.get("req_headers"), dict):
+            d["req_headers"] = _mask_headers(d["req_headers"])
+        if isinstance(d.get("resp_headers"), dict):
+            d["resp_headers"] = _mask_headers(d["resp_headers"])
     return d
 
 
@@ -785,11 +850,20 @@ def _reconcile_shared(sid, ip, label, tabs):
         return False
 
 
+def _enum_http(sid, path):
+    """调用 main.cdp_http 枚举端点，尽量传短超时；兼容不接受 timeout 的旧桩函数。"""
+    fn = _m().cdp_http
+    try:
+        return fn(sid, path, timeout=ENUM_TIMEOUT)
+    except TypeError:
+        return fn(sid, path)
+
+
 def _enumerate_targets(sid, item, log=None):
     """枚举单个实例的 page 标签；失败返回 None（调用方应保留该实例现有订阅）。"""
     log = log or _m().log
     try:
-        targets = _m().cdp_http(sid, "/json/list")
+        targets = _enum_http(sid, "/json/list")
         if not isinstance(targets, list):
             return None
         ip = _m().container_ip_for_sid(sid, item)
@@ -818,12 +892,26 @@ def _reconcile_once(items=None, log=None):
         with _m().LOCK:
             items = {sid: dict(it) for sid, it in _m().INSTANCES.items()
                      if it.get("status") == "running"}
-    # 并发枚举：避免单个失联实例的 CDP 超时（5s）串行阻塞所有其它实例
+    # 并发枚举：避免单个失联实例的 CDP 超时串行阻塞所有其它实例。
+    # 连续失败达到阈值的实例进入指数退避：本轮跳过枚举、保留其现有订阅，不再累加 errors。
+    now = time.time()
+    due = {}
+    skipped_sids = set()
+    with _ENUM_LOCK:
+        for sid in list(_ENUM_FAILS):
+            if sid not in items:
+                _ENUM_FAILS.pop(sid, None)
+        for sid, item in items.items():
+            st = _ENUM_FAILS.get(sid)
+            if st and st.get("fails", 0) >= ENUM_BACKOFF_FAILS and now < st.get("next", 0):
+                skipped_sids.add(sid)
+            else:
+                due[sid] = item
     per_sid = {}
-    if items:
-        with ThreadPoolExecutor(max_workers=min(ENUM_WORKERS, len(items))) as pool:
+    if due:
+        with ThreadPoolExecutor(max_workers=min(ENUM_WORKERS, len(due))) as pool:
             futs = {pool.submit(_enumerate_targets, sid, item, log): sid
-                    for sid, item in items.items()}
+                    for sid, item in due.items()}
             for fut, sid in futs.items():
                 try:
                     val = fut.result()
@@ -831,10 +919,25 @@ def _reconcile_once(items=None, log=None):
                     val = None
                 if val is not None:
                     per_sid[sid] = val
-    failed_sids = set(items) - set(per_sid)
+    failed_sids = set(due) - set(per_sid)
     if failed_sids:
+        with _ENUM_LOCK:
+            for sid in failed_sids:
+                st = _ENUM_FAILS.get(sid) or {"fails": 0, "next": 0.0}
+                st["fails"] = int(st.get("fails", 0)) + 1
+                if st["fails"] >= ENUM_BACKOFF_FAILS:
+                    exp = st["fails"] - ENUM_BACKOFF_FAILS  # 0,1,2...
+                    delay = min(ENUM_BACKOFF_MAX, ENUM_BACKOFF_BASE * (2 ** min(exp, 10)))
+                    st["next"] = now + delay
+                    log.debug("sniff 枚举退避 %s：连续失败 %d 次，%ss 后再试",
+                              str(sid)[:8], st["fails"], round(delay, 2))
+                _ENUM_FAILS[sid] = st
         with _ENGINE_LOCK:
             _ENGINE["errors"] += len(failed_sids)
+    if per_sid:
+        with _ENUM_LOCK:
+            for sid in per_sid:
+                _ENUM_FAILS.pop(sid, None)
 
     # 只停止「已不在 running」实例的共享连接；枚举瞬时失败时保留现有连接
     with _LINKS_LOCK:
@@ -855,8 +958,9 @@ def _reconcile_once(items=None, log=None):
 
     with _SUBS_LOCK:
         existing = set(_SUBS.keys())
-    # 枚举失败的实例保留其回退订阅，避免一次超时导致整实例丢包
-    keep_failed = {(sid, tid) for (sid, tid) in existing if sid in failed_sids}
+    # 枚举失败 / 处于退避跳过状态的实例保留其回退订阅，避免一次超时导致整实例丢包
+    keep_sids = failed_sids | skipped_sids
+    keep_failed = {(sid, tid) for (sid, tid) in existing if sid in keep_sids}
     for key in existing - set(wanted_subs.keys()) - keep_failed:
         _stop_sub(key)
     for key, (ip, label, title, url) in wanted_subs.items():
@@ -953,7 +1057,8 @@ def query_rows(q: dict) -> dict:
         matched.append(rec)
 
     total_matched = len(matched)
-    page = [_public(r) for r in matched[offset:offset + limit]]
+    redact = bool(filters.get("redact_headers", True))
+    page = [_public(r, redact=redact) for r in matched[offset:offset + limit]]
     return {
         "total": stats["total"],
         "matched": total_matched,
@@ -1149,6 +1254,14 @@ def register(app):
         eng["shared_enabled"] = bool(_SHARED_ENABLED)
         eng["records"] = records
         eng["ws_clients"] = len(_WS_CLIENTS)
+        now_ts = time.time()
+        with _ENUM_LOCK:
+            eng["enum_timeout"] = ENUM_TIMEOUT
+            eng["enum_backoff"] = sum(
+                1 for st in _ENUM_FAILS.values()
+                if st.get("fails", 0) >= ENUM_BACKOFF_FAILS and now_ts < st.get("next", 0)
+            )
+            eng["enum_failing"] = sum(1 for st in _ENUM_FAILS.values() if st.get("fails", 0) > 0)
         # cdp_connections：当前实际占用的 CDP WS 条数（共享模式通常远小于标签数）
         eng["cdp_connections"] = links + subs
         return eng
