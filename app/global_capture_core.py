@@ -55,13 +55,30 @@ def _m():
 # ---------------------------------------------------------------------------
 # 配置 / 常量
 # ---------------------------------------------------------------------------
-RING_MAX = 3000              # 环形缓冲最多保留多少条请求
+def _env_int(name, default, lo, hi):
+    """读取整型环境变量并夹到 [lo, hi]；非法值回落默认，保证内存上限可控。"""
+    try:
+        val = int(str(os.environ.get(name, "") or default).strip())
+    except Exception:
+        val = default
+    return max(lo, min(hi, val))
+
+
+# 内存极简默认值：常驻只保留最近 1000 条请求（原 3000），可用环境变量调回。
+RING_MAX = _env_int("SNIFF_RING_MAX", 1000, 50, 20000)
 RECONCILE_INTERVAL = 2.0     # 协调线程枚举实例/标签的间隔（秒）
 ENUM_WORKERS = max(1, min(8, int(os.environ.get("SNIFF_ENUM_WORKERS", "8"))))
-PENDING_MAX = 4000           # 在途 requestId 表上限，防止永不结束的请求无界增长
-BODY_CACHE_MAX = 200         # 响应体缓存条数
+PENDING_MAX = _env_int("SNIFF_PENDING_MAX", 2000, 100, 20000)   # 在途 requestId 表上限
+BODY_CACHE_MAX = _env_int("SNIFF_BODY_CACHE_MAX", 100, 1, 2000)  # 响应体缓存条数
+# 响应体缓存的总字节预算：只限条数时，100 条大响应可达数百 MB；
+# 这里额外给总内存封顶，超出按 LRU 淘汰最久未用项。
+BODY_CACHE_BYTES_MAX = _env_int("SNIFF_BODY_CACHE_BYTES", 8 * 1024 * 1024,
+                                256 * 1024, 512 * 1024 * 1024)
+# 单条请求/响应详情展示上限（字符）：超出截断并附标记。
+BODY_MAX_CHARS = _env_int("SNIFF_BODY_MAX_CHARS", 128 * 1024, 1024, 4 * 1024 * 1024)
 MAX_URL = 2048
 MAX_HEADER = 4096
+MAX_HEADERS_BYTES = 8 * 1024   # 单条记录请求头/响应头合计上限，防畸形头撑大记录
 
 # 资源类型（CDP Network.requestWillBeSent.type）
 RESOURCE_TYPES = (
@@ -215,15 +232,29 @@ def _type_of(params: dict) -> str:
     return t if t in RESOURCE_TYPES else "other"
 
 
+def _clip_headers(raw):
+    """规整 headers 为受限字典：整条合计不超过 MAX_HEADERS_BYTES。"""
+    hdrs = {}
+    total = 0
+    if not isinstance(raw, dict):
+        return hdrs
+    for k, v in raw.items():
+        ks = str(k)[:128]
+        vs = str(v)[:MAX_HEADER]
+        if total + len(ks) + len(vs) > MAX_HEADERS_BYTES:
+            break
+        hdrs[ks] = vs
+        total += len(ks) + len(vs)
+    return hdrs
+
+
 def _on_request(sid, tid, inst_label, tab_title, tab_url, params):
     req = params.get("request") or {}
     url = str(req.get("url") or "")[:MAX_URL]
     rid = str(params.get("requestId") or "")
     if not url or not rid:
         return None
-    headers = {}
-    for k, v in (req.get("headers") or {}).items():
-        headers[str(k)[:128]] = str(v)[:MAX_HEADER]
+    headers = _clip_headers(req.get("headers"))
     with _RECORD_LOCK:
         key = (sid, tid, rid)
         # 同一 requestId 再次 requestWillBeSent（典型：HTTP 重定向）复用原记录，
@@ -290,10 +321,7 @@ def _on_response(sid, tid, params):
         rec["mime"] = str(resp.get("mimeType") or "")[:120]
         rec["type"] = _type_of(params) if params.get("type") else rec.get("type", "other")
         rec["size"] = int(resp.get("encodedDataLength") or 0)
-        hdrs = {}
-        for k, v in (resp.get("headers") or {}).items():
-            hdrs[str(k)[:128]] = str(v)[:MAX_HEADER]
-        rec["resp_headers"] = hdrs
+        rec["resp_headers"] = _clip_headers(resp.get("headers"))
         rec["from_cache"] = bool(resp.get("fromDiskCache") or rec.get("from_cache"))
     return rec
 
@@ -1012,14 +1040,31 @@ def get_body(seq: int) -> dict:
     except Exception as e:
         result["error"] = str(e)[:200]
 
-    with _BODY_CACHE_LOCK:
-        _BODY_CACHE[seq] = result
-        while len(_BODY_CACHE) > BODY_CACHE_MAX:
-            _BODY_CACHE.popitem(last=False)
+    _cache_body(seq, result)
     return result
 
 
 _BODY_CACHE_LOCK = threading.RLock()
+
+
+def _body_size(item) -> int:
+    if not isinstance(item, dict):
+        return 0
+    return len(item.get("request") or "") + len(item.get("response") or "")
+
+
+def _cache_body(seq: int, result: dict) -> None:
+    """写入响应体缓存：同时受条数上限与总字节预算约束，超出按 LRU 淘汰。"""
+    if _body_size(result) > BODY_CACHE_BYTES_MAX:
+        return  # 单条就超总预算：不缓存，避免一条大响应把整个预算挤空
+    with _BODY_CACHE_LOCK:
+        _BODY_CACHE[seq] = result
+        _BODY_CACHE.move_to_end(seq)
+        while _BODY_CACHE:
+            total = sum(_body_size(v) for v in _BODY_CACHE.values())
+            if len(_BODY_CACHE) <= BODY_CACHE_MAX and total <= BODY_CACHE_BYTES_MAX:
+                break
+            _BODY_CACHE.popitem(last=False)
 
 
 def _extract_body(result) -> str:
@@ -1038,7 +1083,10 @@ def _extract_body(result) -> str:
             return "<binary " + str(len(raw)) + " bytes>"
         except Exception:
             return "<binary>"
-    return str(text)[:200000]
+    text = str(text)
+    if len(text) > BODY_MAX_CHARS:
+        return text[:BODY_MAX_CHARS] + "\n…[已截断，原始 " + str(len(text)) + " 字符]"
+    return text
 
 
 # ---------------------------------------------------------------------------

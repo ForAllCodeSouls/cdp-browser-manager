@@ -174,7 +174,7 @@
 | 维度 | 现状 | 瓶颈 | 优化方案 |
 |---|---|---|---|
 | 启动耗时 | Docker 拉镜像 + Chrome 启动；local 后端直接拉进程 | 冷启动秒级 | 预热池模板（按版本/模式/指纹组合预启动 1–2 个空闲实例），命中后直接分配；local 后端最快 |
-| 内存占用 | 每实例独立 Chrome 进程；抓包环形缓冲 3000 条、body LRU 200 条、pending 4000 条 | 实例数线性增长；长跑 Chrome 内存泄漏 | 已有界缓冲；增加 cgroup 水位监控 + 空闲实例 TTL 回收 + 超限拒绝新建（P1-5） |
+| 内存占用 | 每实例独立 Chrome 进程；manager 自身已做内存极简（见下）：抓包环形缓冲默认 1000 条、body LRU 100 条 + 8MB 总字节预算、pending 2000 条、单条头部 ≤8KB；local 后端不导入 docker SDK；二进制 onedir 33MB / 常驻约 60MB | 实例数线性增长；长跑 Chrome 内存泄漏 | 已有界缓冲 + 总字节预算；增加 cgroup 水位监控 + 空闲实例 TTL 回收 + 超限拒绝新建（P1-5）。后续可评估：去掉 FastAPI/pydantic 依赖改 Starlette 裸用（再省约 5MB 磁盘/数 MB 内存，迁移成本高） |
 | 日志堆积 | `LOG_BUFFER` 500 条内存环形；401/403 聚合落盘 | 长时间运行后 stdout/stderr 仍可能膨胀 | Docker `logging.options.max-size/max-file` 落到 compose 默认配置；提供日志导出后清理入口 |
 | 并发 | CDP 枚举现并发 8；WS 全局上限 64；定时任务 8 worker | 高实例数下枚举与前端渲染 | 枚举退避 + 前端 WS 帧批处理 + 共享 CDP 连接（已落地，O(总标签)→O(实例数)） |
 | 网络掉线 | 状态 WS 指数退避、抓屏最多重试 5 次 | CDP 订阅断线后需等下一轮协调 | 订阅断线主动触发一次 targeted reconcile，而非等 2 秒周期 |

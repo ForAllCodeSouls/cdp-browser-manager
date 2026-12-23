@@ -34,7 +34,31 @@ from pathlib import Path
 from typing import Dict
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 
-import docker
+class _LazyDockerModule:
+    """Docker SDK 惰性加载代理（极简体积/内存）。
+
+    docker SDK 会连带 requests/urllib3 等一整串模块（实测约 14MB 常驻）。
+    本地进程后端（RUNTIME_BACKEND=local）与启动早期根本用不到它，因此 import
+    期只挂一个代理，真正访问 docker.from_env / docker.errors.* 时才导入。
+    兼容测试的两种打桩方式：patch('docker.from_env') 与 patch.object(main.docker, ...)——
+    后者 setattr 直接落在代理实例 __dict__，不再触发 __getattr__。
+    """
+
+    _real = None
+
+    def _load(self):
+        real = object.__getattribute__(self, "_real")
+        if real is None:
+            import importlib
+            real = importlib.import_module("docker")
+            object.__setattr__(self, "_real", real)
+        return real
+
+    def __getattr__(self, name):
+        return getattr(self._load(), name)
+
+
+docker = _LazyDockerModule()
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
@@ -1322,11 +1346,24 @@ class _LazyDockerClient:
         return getattr(client, name)
 
 
-try:
-    client = docker.from_env()
-except Exception as _docker_err:
-    log.warning("Docker 客户端初始化失败，降级为惰性重试: %s", _docker_err)
+def _local_backend_active() -> bool:
+    """当前是否本地进程后端（local 模式无需 Docker，也不该在启动期导入 docker SDK）。"""
+    try:
+        return bool(_lr().is_local())
+    except Exception:
+        return False
+
+
+if _local_backend_active():
+    # 本地后端：跳过 docker.from_env()（省一次必然失败的连接尝试 + 约 14MB 导入内存）。
+    # 后续若真有端点访问 client，_LazyDockerClient 会按需重试 from_env。
     client = _LazyDockerClient()
+else:
+    try:
+        client = docker.from_env()
+    except Exception as _docker_err:
+        log.warning("Docker 客户端初始化失败，降级为惰性重试: %s", _docker_err)
+        client = _LazyDockerClient()
 # 完整内核与无头内核是两份独立镜像，改哪个只重新构建哪个。
 # 兼容旧部署：若仍只设置了 BROWSER_IMAGE，则作为 full 镜像沿用。
 BROWSER_IMAGE_FULL = os.environ.get(

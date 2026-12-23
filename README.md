@@ -152,6 +152,10 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 | `LOCAL_LOOPBACK_BASE` / `LOCAL_LOOPBACK_START` | `127.0.0` / `2` | 本地模式分配实例的回环 IP 段与起始号（`127.0.0.2` 起）；目标机若不支持该段需改并预配路由 |
 | `WS_DRIVER` | `websockets-sansio` | 二进制入口的 WS 实现；旧 uvicorn/websockets 环境设 `auto` 回退默认 |
 | `SNIFF_DISABLED` | 空 | 设为 `1` / `true` 关闭全局抓包（不启动常驻订阅、不注册 `/sniff` 与 `/api/sniff/*`），降低常驻 CDP 连接开销 |
+| `SNIFF_RING_MAX` | `1000` | 全局抓包环形缓冲条数上限（50–20000）。内存极简默认 1000（原 3000），需要更长历史可调大 |
+| `SNIFF_PENDING_MAX` | `2000` | 在途 requestId 追踪表上限（100–20000） |
+| `SNIFF_BODY_CACHE_MAX` / `SNIFF_BODY_CACHE_BYTES` | `100` / `8388608`（8MB） | 详情响应体缓存的条数上限与**总字节预算**（256KB–512MB，同时生效，超出按 LRU 淘汰；单条超预算不缓存） |
+| `SNIFF_BODY_MAX_CHARS` | `131072`（128K 字符） | 单条请求/响应详情展示上限，超出截断并附截断标记 |
 | `AUTO_PULL_IMAGES` | `1` | 开启定时自动更新；设 `0` 关闭（local 模式自动跳过镜像拉取） |
 | `AUTO_UPDATE_INTERVAL_HOURS` | `6` | 定时自动更新的检查间隔（小时，最小 1）：默认每 6 小时检查一次，仅当无运行实例时拉取 |
 | `PUBLIC_HOST` | 空 | 反向代理时填对外地址，如 `https://cdp.example.com`；留空按请求 Host 生成链接 |
@@ -266,7 +270,7 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 - **低暴露抓包 + 暴露度体检（新增并列模式 `/quiet`，原有模式不变）**：实例详情栏「工具」组新增「低暴露抓包」按钮（也可直达 `/quiet?sid=&tid=`），打开独立页面——左侧网络请求列表（点一行用 `Network.getResponseBody` 读响应体），右侧按 DevTools 模式对比的暴露度卡片。WS 走 `/ws/inspect/{sid}/{tid}?domain=network-quiet`，**只启用 `Network.enable`**，不启用 `Runtime` / `Log` / `Console` / `Debugger`：`Runtime.enable` 会让 V8 inspector 为 console 参数构建预览、读取页面挂载的 getter（经典 CDP 检测探针），而纯 Network 域无此副作用，页面 JS 也没有标准 API 可查询「谁订阅了 Network 域」。`INSPECT_DOMAINS` 原有的 `network` / `console` / `performance` / `all` 四项**一字未动**，同屏整合页 `/devtools`、`D` 键、原生 DevTools 全部保持原样。
   - **体检是诚实推断，不是「检测通过」证明**：`GET /api/devtools/exposure`（可带 `?domain=` 过滤）只读返回各模式会启用哪些域、是否含 `Runtime.enable`、以及 `low` / `medium` / `high` 静态风险推断，每项带 `signals` 说明；`console_probe` 固定返回 `n/a`，明确告知后端无法代跑页面侧探针。无头渲染、IP 信誉、行为时序、TLS 指纹**不在**体检范围内。页面本身免鉴权（同 `/devtools`），实例列表 / WS / 体检 API 各自按凭据鉴权；票据、401 换票、断网文案复用 `00-shared.js`。
   - 自检：`python -m unittest test_quiet_mode -v`（29 项）锁定域契约 / 原有四项不变 / 风险纯函数 / 体检端点只读与 domain 过滤 / 页面静态契约 / 主面板并列入口；`python -m unittest discover -s . -p "test_*.py"` 与 `npm run test:ci` 全量回归。
-- **全局抓包（新增独立页 `/sniff`，常驻汇总所有浏览器）**：工具菜单「运维治理 → 全局抓包」打开独立页面（也可直达 `/sniff`）。与 `/quiet` 的「单 tab 按需订阅」不同，全局抓包在**服务启动后常驻**：`app/global_capture_core.py` 的协调线程每 2 秒**并发枚举**所有运行实例的 `/json/list`（枚举瞬时超时会保留该实例现有订阅，不误停丢包），默认采用「共享模式」——每实例只建 1 条浏览器级 CDP WS，多标签以 `Target.attachToTarget(flatten)` 复用（连接数从 O(总标签) 降为 O(实例数)），不支持时按实例回退「每标签一条」；两种模式都**只启用 Network 域**（低暴露），把 `Network.requestWillBeSent / responseReceived / loadingFinished / loadingFailed` 规整成统一请求记录，汇总进进程内环形缓冲（默认保留最近 3000 条，可通过 `SNIFF_DISABLED=1` 整体关闭、`SNIFF_SHARED_CDP=0` 关闭共享模式、`SNIFF_ENUM_WORKERS` 调整并发枚举线程数）。实例/标签增减自动跟随（新标签自动订阅、关闭/停止自动断开）。
+- **全局抓包（新增独立页 `/sniff`，常驻汇总所有浏览器）**：工具菜单「运维治理 → 全局抓包」打开独立页面（也可直达 `/sniff`）。与 `/quiet` 的「单 tab 按需订阅」不同，全局抓包在**服务启动后常驻**：`app/global_capture_core.py` 的协调线程每 2 秒**并发枚举**所有运行实例的 `/json/list`（枚举瞬时超时会保留该实例现有订阅，不误停丢包），默认采用「共享模式」——每实例只建 1 条浏览器级 CDP WS，多标签以 `Target.attachToTarget(flatten)` 复用（连接数从 O(总标签) 降为 O(实例数)），不支持时按实例回退「每标签一条」；两种模式都**只启用 Network 域**（低暴露），把 `Network.requestWillBeSent / responseReceived / loadingFinished / loadingFailed` 规整成统一请求记录，汇总进进程内环形缓冲（默认保留最近 1000 条，`SNIFF_RING_MAX` 可调；`SNIFF_BODY_CACHE_BYTES`/`SNIFF_BODY_MAX_CHARS` 给详情缓存加总字节预算与单条截断；`SNIFF_DISABLED=1` 可整体关闭、`SNIFF_SHARED_CDP=0` 关闭共享模式、`SNIFF_ENUM_WORKERS` 调整并发枚举线程数）。实例/标签增减自动跟随（新标签自动订阅、关闭/停止自动断开）。
   - **定位到具体 tab**：左侧筛选栏支持按「浏览器 / 实例」「页面 / 标签」「资源类型」「状态码（2xx/3xx/4xx/5xx 或具体码）」「方法」「URL/标题关键字」多维筛选；选中某条请求后点「在 DevTools 中定位标签」直接打开对应实例的该 tab。WS `/ws/sniff` 增量推送新请求与统计快照，列表实时刷新。
   - **过滤隐藏但计数**：过滤规则可按资源类型、状态码段、URL 关键字或正则隐藏请求，并支持「仅显示关键字」白名单；被隐藏的请求**不显示在列表，但计入总数与各维度统计**，页面顶部显示「已隐藏 N 条」，可勾选「显示已隐藏的请求」临时查看。规则存 `DATA_DIR/sniff_filters.json`，重启不丢。
   - **摘要 + 展开详情**：列表显示时间/浏览器/页面/方法/URL/状态/类型/大小/耗时；点行展开详情，含概览、请求头、响应头、内容四个 tab。响应体通过**该标签的抓包会话**按需调用 `Network.getResponseBody` 拉取（新开 CDP 会话取不到已释放的响应，故复用订阅会话），带 LRU 缓存。
@@ -658,6 +662,8 @@ bash build_binary.sh --with-core headless --version 159.0.8154.59 --sha256 <官�
 产物在 `dist-bundle/cdp-manager-<系统>-<架构>/`，内含 `cdp-manager`（Windows 为 `.exe`）、`browsers/`（内核，若打了）、`browser_fetch.py`、`start.sh` 等。把整个目录拷到目标服务器即可，目标机**无需 Python、无需 Docker**。
 
 > `build_binary.sh` 的产物是 onedir 目录（不是单文件）：启动快、内核和 `data/` 都放在同级目录，天然持久化。数据目录默认 `<可执行文件同级>/data`，可用 `DATA_DIR` 覆盖。
+>
+> **体积与内存极简**：`cdp-manager.spec` 默认排除运行期用不到的重型可选依赖（numpy / PIL / cryptography / Cython / rich / pygments / chardet / setuptools / tzdata 与测试组件；保留 docker 需要的 pywin32 核心），非 Windows 平台自动 strip；Docker SDK 改为惰性加载，`RUNTIME_BACKEND=local` 启动不导入（少约 14MB 常驻）。本机 Windows 实测：onedir **96MB → 33MB**（-66%），启动后常驻 **76MB → 60MB**（WorkingSet）。需要再压可加 `--upx`（`PYINSTALLER_UPX=1`，默认关闭——压缩后易被杀软误报且首启变慢）。
 
 ### 第 2 步：准备浏览器内核（两种方式二选一）
 

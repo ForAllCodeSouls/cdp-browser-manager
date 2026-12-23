@@ -243,6 +243,53 @@ class GlobalCaptureTests(unittest.TestCase):
         self.assertEqual(len(frames), 1)
         self.assertFalse(frames[0][1]["hidden"])
 
+    def test_memory_guards(self):
+        """极简内存守卫：环境变量夹取、响应体缓存字节预算、详情截断、头部合计上限。"""
+        import os
+        from unittest import mock
+
+        # 环境变量非法/越界值都被夹到合法区间
+        with mock.patch.dict(os.environ, {"X_SNIFF_T": "abc"}):
+            self.assertEqual(g._env_int("X_SNIFF_T", 10, 1, 100), 10)
+        with mock.patch.dict(os.environ, {"X_SNIFF_T": "999999"}):
+            self.assertEqual(g._env_int("X_SNIFF_T", 10, 1, 100), 100)
+        with mock.patch.dict(os.environ, {"X_SNIFF_T": "-5"}):
+            self.assertEqual(g._env_int("X_SNIFF_T", 10, 1, 100), 1)
+
+        # 环形缓冲上限由常量控制（默认已从 3000 下调到 1000）
+        self.assertEqual(g._RECORDS.maxlen, g.RING_MAX)
+        self.assertLessEqual(g.RING_MAX, 1000)
+
+        # 响应体缓存总字节预算：超出时按 LRU 淘汰，总量不超预算
+        with g._BODY_CACHE_LOCK:
+            g._BODY_CACHE.clear()
+        with mock.patch.object(g, "BODY_CACHE_BYTES_MAX", 1000), \
+                mock.patch.object(g, "BODY_CACHE_MAX", 100):
+            for i in range(6):
+                g._cache_body(i, {"seq": i, "request": "", "response": "x" * 400, "error": ""})
+            total = sum(len(v["response"]) for v in g._BODY_CACHE.values())
+            self.assertLessEqual(total, 1000)
+            self.assertIn(5, g._BODY_CACHE)       # 最新一条保留
+            self.assertNotIn(0, g._BODY_CACHE)    # 最旧被淘汰
+            # 单条就超总预算：不缓存
+            g._cache_body(99, {"seq": 99, "request": "", "response": "y" * 2000, "error": ""})
+            self.assertNotIn(99, g._BODY_CACHE)
+        with g._BODY_CACHE_LOCK:
+            g._BODY_CACHE.clear()
+
+        # 详情截断：超长响应体截断并附标记
+        with mock.patch.object(g, "BODY_MAX_CHARS", 100):
+            body = g._extract_body({"body": "a" * 500})
+            self.assertTrue(len(body) < 200)
+            self.assertIn("已截断", body)
+
+        # 单条记录头部合计上限
+        raw = {("h%d" % i): ("v" * 4000) for i in range(50)}
+        clipped = g._clip_headers(raw)
+        self.assertLessEqual(sum(len(k) + len(v) for k, v in clipped.items()), g.MAX_HEADERS_BYTES)
+        self.assertTrue(clipped)
+        self.assertEqual(g._clip_headers(None), {})
+
     def test_clear(self):
         self._add("https://a.com/1")
         self._add("https://a.com/2")

@@ -20,6 +20,7 @@
 #   bash build_binary.sh --with-core headless  # 连带下载并打入无头内核
 #   bash build_binary.sh --version 159.0.8154.59 --sha256 <zip的sha256>
 #   bash build_binary.sh --platform linux64    # 交叉下载其它平台内核
+#   bash build_binary.sh --upx                 # 再用 UPX 压缩（默认关闭：压缩后易被杀软误报且首启变慢）
 
 set -euo pipefail
 
@@ -35,6 +36,7 @@ SHA256=""
 PLATFORM=""
 CORE_ZIP=""
 BROWSER_MODE=""
+USE_UPX="0"
 while [ $# -gt 0 ]; do
     case "$1" in
         --with-core) WITH_CORE="${2:-}"; shift 2 ;;
@@ -43,6 +45,7 @@ while [ $# -gt 0 ]; do
         --platform) PLATFORM="${2:-}"; shift 2 ;;
         --zip) CORE_ZIP="${2:-}"; shift 2 ;;
         --browser-mode) BROWSER_MODE="${2:-}"; shift 2 ;;
+        --upx) USE_UPX="1"; shift 1 ;;
         -h|--help) grep -E '^# ' "$0" | sed 's/^# //'; exit 0 ;;
         *) echo "未知参数: $1" >&2; exit 1 ;;
     esac
@@ -54,9 +57,9 @@ echo "[1/4] 检查依赖"
     exit 1
 }
 
-echo "[2/4] PyInstaller 打包 manager（onedir）"
+echo "[2/4] PyInstaller 打包 manager（onedir，精简依赖）"
 rm -rf build dist/cdp-manager
-"$PY" -m PyInstaller cdp-manager.spec --noconfirm
+PYINSTALLER_UPX="$USE_UPX" "$PY" -m PyInstaller cdp-manager.spec --noconfirm
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
@@ -92,6 +95,7 @@ fi
 
 echo "=== 构建完成 ==="
 echo "产物目录: $BUNDLE"
+echo "体积: $(du -sh "$BUNDLE" 2>/dev/null | cut -f1)"
 echo "二进制: $BUNDLE/cdp-manager"
 echo
 echo "目标机运行（无外网、无 Docker）："
