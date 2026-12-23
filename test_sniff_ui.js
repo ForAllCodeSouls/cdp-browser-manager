@@ -94,6 +94,10 @@ function pushSnapshot(w) {
     const w = makeDom();
     const ids = ["engineState", "btnToggle", "btnClear", "btnExport", "btnFilter", "fInst", "fTab", "fType", "fStatus", "fMethod", "fKw", "fHidden", "reqBody", "empty", "detailPanel", "filterBox", "stats", "btnLocate", "btnBack"];
     ids.forEach(id => ok(!!w.document.getElementById(id), "存在 #" + id));
+    ok(html.includes('name="viewport"'), "声明移动端 viewport");
+    ok(html.includes("max-width: 860px") && html.includes("max-width: 560px"),
+       "具备平板/手机双断点响应式规则");
+    ok(html.includes("/static/theme-vars.css"), "接入语义主题变量");
     eq(w.__errs.length, 0, "加载无 JS 异常");
     w.close();
   }

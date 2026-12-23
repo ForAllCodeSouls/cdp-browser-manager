@@ -29,6 +29,7 @@ import json
 import time
 import threading
 from collections import deque, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import HTTPException, Request, WebSocket, WebSocketDisconnect
 
@@ -56,6 +57,7 @@ def _m():
 # ---------------------------------------------------------------------------
 RING_MAX = 3000              # 环形缓冲最多保留多少条请求
 RECONCILE_INTERVAL = 2.0     # 协调线程枚举实例/标签的间隔（秒）
+ENUM_WORKERS = max(1, min(8, int(os.environ.get("SNIFF_ENUM_WORKERS", "8"))))
 PENDING_MAX = 4000           # 在途 requestId 表上限，防止永不结束的请求无界增长
 BODY_CACHE_MAX = 200         # 响应体缓存条数
 MAX_URL = 2048
@@ -755,66 +757,95 @@ def _reconcile_shared(sid, ip, label, tabs):
         return False
 
 
+def _enumerate_targets(sid, item, log=None):
+    """枚举单个实例的 page 标签；失败返回 None（调用方应保留该实例现有订阅）。"""
+    log = log or _m().log
+    try:
+        targets = _m().cdp_http(sid, "/json/list")
+        if not isinstance(targets, list):
+            return None
+        ip = _m().container_ip_for_sid(sid, item)
+        if not ip:
+            return None
+        label = _inst_label(sid, item)
+        tabs = {}
+        for t in targets:
+            if not isinstance(t, dict) or t.get("type") != "page":
+                continue
+            tid = str(t.get("id") or "")
+            if not tid:
+                continue
+            tabs[tid] = (str(t.get("title") or ""),
+                         str(t.get("url") or "")[:MAX_URL])
+        return (ip, label, tabs)
+    except Exception as e:
+        log.debug("sniff 枚举实例 %s 失败（保留现有订阅）: %s", str(sid)[:8], e)
+        return None
+
+
+def _reconcile_once(items=None, log=None):
+    """执行一次实例/标签协调，供协调线程与单测复用。"""
+    log = log or _m().log
+    if items is None:
+        with _m().LOCK:
+            items = {sid: dict(it) for sid, it in _m().INSTANCES.items()
+                     if it.get("status") == "running"}
+    # 并发枚举：避免单个失联实例的 CDP 超时（5s）串行阻塞所有其它实例
+    per_sid = {}
+    if items:
+        with ThreadPoolExecutor(max_workers=min(ENUM_WORKERS, len(items))) as pool:
+            futs = {pool.submit(_enumerate_targets, sid, item, log): sid
+                    for sid, item in items.items()}
+            for fut, sid in futs.items():
+                try:
+                    val = fut.result()
+                except Exception:
+                    val = None
+                if val is not None:
+                    per_sid[sid] = val
+    failed_sids = set(items) - set(per_sid)
+    if failed_sids:
+        with _ENGINE_LOCK:
+            _ENGINE["errors"] += len(failed_sids)
+
+    # 只停止「已不在 running」实例的共享连接；枚举瞬时失败时保留现有连接
+    with _LINKS_LOCK:
+        for stale_sid in set(_LINKS) - set(items):
+            _stop_link(stale_sid)
+            _MODES.pop(stale_sid, None)
+
+    wanted_subs = {}  # (sid, tid) -> (ip, label, title, url)
+    for sid, (ip, label, tabs) in per_sid.items():
+        shared_ok = False
+        if _SHARED_ENABLED and tabs:
+            shared_ok = _reconcile_shared(sid, ip, label, tabs)
+        if shared_ok:
+            continue
+        # 回退：该实例按每标签一条连接
+        for tid, (title, url) in tabs.items():
+            wanted_subs[(sid, tid)] = (ip, label, title, url)
+
+    with _SUBS_LOCK:
+        existing = set(_SUBS.keys())
+    # 枚举失败的实例保留其回退订阅，避免一次超时导致整实例丢包
+    keep_failed = {(sid, tid) for (sid, tid) in existing if sid in failed_sids}
+    for key in existing - set(wanted_subs.keys()) - keep_failed:
+        _stop_sub(key)
+    for key, (ip, label, title, url) in wanted_subs.items():
+        if key not in existing:
+            _start_sub(key[0], key[1], ip, label, title, url)
+            log.debug("sniff 回退订阅新标签 %s/%s", key[0][:8], key[1][:8])
+    with _ENGINE_LOCK:
+        _ENGINE["last_reconcile"] = time.time()
+
+
 def _reconcile_loop():
     """协调线程：周期性枚举实例/标签，增删订阅（共享优先，失败回退 per-tab）。"""
     log = _m().log
     while True:
         try:
             if _ENGINE.get("enabled"):
-                with _m().LOCK:
-                    items = {sid: dict(it) for sid, it in _m().INSTANCES.items()
-                             if it.get("status") == "running"}
-                # 按实例聚合 page 标签
-                per_sid = {}
-                for sid, item in items.items():
-                    try:
-                        targets = _m().cdp_http(sid, "/json/list")
-                    except Exception:
-                        continue
-                    if not isinstance(targets, list):
-                        continue
-                    ip = _m().container_ip_for_sid(sid, item)
-                    if not ip:
-                        continue
-                    label = _inst_label(sid, item)
-                    tabs = {}
-                    for t in targets:
-                        if not isinstance(t, dict) or t.get("type") != "page":
-                            continue
-                        tid = str(t.get("id") or "")
-                        if not tid:
-                            continue
-                        tabs[tid] = (str(t.get("title") or ""),
-                                     str(t.get("url") or "")[:MAX_URL])
-                    per_sid[sid] = (ip, label, tabs)
-
-                # 停止已消失实例的共享连接
-                with _LINKS_LOCK:
-                    for stale_sid in set(_LINKS) - set(per_sid):
-                        _stop_link(stale_sid)
-                        _MODES.pop(stale_sid, None)
-
-                wanted_subs = {}  # (sid, tid) -> (ip, label, title, url)
-                for sid, (ip, label, tabs) in per_sid.items():
-                    shared_ok = False
-                    if _SHARED_ENABLED and tabs:
-                        shared_ok = _reconcile_shared(sid, ip, label, tabs)
-                    if shared_ok:
-                        continue
-                    # 回退：该实例按每标签一条连接
-                    for tid, (title, url) in tabs.items():
-                        wanted_subs[(sid, tid)] = (ip, label, title, url)
-
-                with _SUBS_LOCK:
-                    existing = set(_SUBS.keys())
-                for key in existing - set(wanted_subs.keys()):
-                    _stop_sub(key)
-                for key, (ip, label, title, url) in wanted_subs.items():
-                    if key not in existing:
-                        _start_sub(key[0], key[1], ip, label, title, url)
-                        log.debug("sniff 回退订阅新标签 %s/%s", key[0][:8], key[1][:8])
-                with _ENGINE_LOCK:
-                    _ENGINE["last_reconcile"] = time.time()
+                _reconcile_once(log=log)
         except Exception as e:
             log.debug("sniff reconcile 异常: %s", e)
         time.sleep(RECONCILE_INTERVAL)

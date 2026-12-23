@@ -5,3 +5,7 @@ _patch_devtools.js
 __pycache__/
 *.pyc
 app/data/
+
+# 本地构建产物（体积基线测量用）
+dist_base/
+build_base/

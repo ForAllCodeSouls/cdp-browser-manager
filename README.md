@@ -5,6 +5,17 @@
 
 > ⚠️ **免责声明**：本项目**仅限合法授权的自动化测试、开发调试与内网运维**。严禁用于未经授权的访问、爬取、绕过风控、批量注册、刷量或任何违法违规活动。下载、部署或使用本项目即表示你已阅读并同意文末 [免责声明](#免责声明)，并自行承担全部责任。
 
+## 文档导航
+
+| 类型 | 入口 | 内容 |
+|---|---|---|
+| 部署教程 | 本文件「部署（推荐 Docker Compose）」「二进制部署（无 Docker / 无外网服务器）」「多主机统一操控」 | Docker Compose / 免 Docker 二进制 / 内核离线导入 / 多机互联 |
+| 功能手册 | [功能说明.md](功能说明.md) | 全部已上线功能、入口、开关、自检命令 |
+| 排错手册 | 本文件「故障排查」与「分层自查」 | 50+ 症状—原因—处理条目，按层定位 CDP 连不上等问题 |
+| 开发文档 | [统一CDP调试工具-开发需求规格.md](统一CDP调试工具-开发需求规格.md)、本文件「本地构建」「修改后自检」 | 模块契约、core 注册规范、CI 与测试套件 |
+| 更新日志 | `CHANGELOG-*.md`（主题与深色图标 / 全局抓包 / 抓包增强三则 / 安全复查 / 工具与CDP端点复查 / 持续迭代） | 逐轮变更、风险与验证结果 |
+| 迭代路线图 | [ITERATION-第一轮复盘与路线图.md](ITERATION-第一轮复盘与路线图.md) | 隐藏问题复盘、界面方案、竞品调研、安全审计、P0/P1/P2 roadmap |
+
 ## 架构
 
 采用**三份镜像独立构建**的设计，manager 与两种 browser 内核各自发布，改哪份只重新构建哪份：
@@ -255,11 +266,11 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 - **低暴露抓包 + 暴露度体检（新增并列模式 `/quiet`，原有模式不变）**：实例详情栏「工具」组新增「低暴露抓包」按钮（也可直达 `/quiet?sid=&tid=`），打开独立页面——左侧网络请求列表（点一行用 `Network.getResponseBody` 读响应体），右侧按 DevTools 模式对比的暴露度卡片。WS 走 `/ws/inspect/{sid}/{tid}?domain=network-quiet`，**只启用 `Network.enable`**，不启用 `Runtime` / `Log` / `Console` / `Debugger`：`Runtime.enable` 会让 V8 inspector 为 console 参数构建预览、读取页面挂载的 getter（经典 CDP 检测探针），而纯 Network 域无此副作用，页面 JS 也没有标准 API 可查询「谁订阅了 Network 域」。`INSPECT_DOMAINS` 原有的 `network` / `console` / `performance` / `all` 四项**一字未动**，同屏整合页 `/devtools`、`D` 键、原生 DevTools 全部保持原样。
   - **体检是诚实推断，不是「检测通过」证明**：`GET /api/devtools/exposure`（可带 `?domain=` 过滤）只读返回各模式会启用哪些域、是否含 `Runtime.enable`、以及 `low` / `medium` / `high` 静态风险推断，每项带 `signals` 说明；`console_probe` 固定返回 `n/a`，明确告知后端无法代跑页面侧探针。无头渲染、IP 信誉、行为时序、TLS 指纹**不在**体检范围内。页面本身免鉴权（同 `/devtools`），实例列表 / WS / 体检 API 各自按凭据鉴权；票据、401 换票、断网文案复用 `00-shared.js`。
   - 自检：`python -m unittest test_quiet_mode -v`（29 项）锁定域契约 / 原有四项不变 / 风险纯函数 / 体检端点只读与 domain 过滤 / 页面静态契约 / 主面板并列入口；`python -m unittest discover -s . -p "test_*.py"` 与 `npm run test:ci` 全量回归。
-- **全局抓包（新增独立页 `/sniff`，常驻汇总所有浏览器）**：工具菜单「运维治理 → 全局抓包」打开独立页面（也可直达 `/sniff`）。与 `/quiet` 的「单 tab 按需订阅」不同，全局抓包在**服务启动后常驻**：`app/global_capture_core.py` 的协调线程每 2 秒枚举所有运行实例的 `/json/list`，为每个 page 标签建立 CDP WebSocket（**只启用 Network 域**，低暴露），把 `Network.requestWillBeSent / responseReceived / loadingFinished / loadingFailed` 规整成统一请求记录，汇总进进程内环形缓冲（默认保留最近 3000 条，可通过 `SNIFF_DISABLED=1` 整体关闭）。实例/标签增减自动跟随（新标签自动订阅、关闭/停止自动断开）。
+- **全局抓包（新增独立页 `/sniff`，常驻汇总所有浏览器）**：工具菜单「运维治理 → 全局抓包」打开独立页面（也可直达 `/sniff`）。与 `/quiet` 的「单 tab 按需订阅」不同，全局抓包在**服务启动后常驻**：`app/global_capture_core.py` 的协调线程每 2 秒**并发枚举**所有运行实例的 `/json/list`（枚举瞬时超时会保留该实例现有订阅，不误停丢包），默认采用「共享模式」——每实例只建 1 条浏览器级 CDP WS，多标签以 `Target.attachToTarget(flatten)` 复用（连接数从 O(总标签) 降为 O(实例数)），不支持时按实例回退「每标签一条」；两种模式都**只启用 Network 域**（低暴露），把 `Network.requestWillBeSent / responseReceived / loadingFinished / loadingFailed` 规整成统一请求记录，汇总进进程内环形缓冲（默认保留最近 3000 条，可通过 `SNIFF_DISABLED=1` 整体关闭、`SNIFF_SHARED_CDP=0` 关闭共享模式、`SNIFF_ENUM_WORKERS` 调整并发枚举线程数）。实例/标签增减自动跟随（新标签自动订阅、关闭/停止自动断开）。
   - **定位到具体 tab**：左侧筛选栏支持按「浏览器 / 实例」「页面 / 标签」「资源类型」「状态码（2xx/3xx/4xx/5xx 或具体码）」「方法」「URL/标题关键字」多维筛选；选中某条请求后点「在 DevTools 中定位标签」直接打开对应实例的该 tab。WS `/ws/sniff` 增量推送新请求与统计快照，列表实时刷新。
   - **过滤隐藏但计数**：过滤规则可按资源类型、状态码段、URL 关键字或正则隐藏请求，并支持「仅显示关键字」白名单；被隐藏的请求**不显示在列表，但计入总数与各维度统计**，页面顶部显示「已隐藏 N 条」，可勾选「显示已隐藏的请求」临时查看。规则存 `DATA_DIR/sniff_filters.json`，重启不丢。
   - **摘要 + 展开详情**：列表显示时间/浏览器/页面/方法/URL/状态/类型/大小/耗时；点行展开详情，含概览、请求头、响应头、内容四个 tab。响应体通过**该标签的抓包会话**按需调用 `Network.getResponseBody` 拉取（新开 CDP 会话取不到已释放的响应，故复用订阅会话），带 LRU 缓存。
-  - 端点：`GET /api/sniff/rows`（多维查询+统计）、`/api/sniff/status`、`/api/sniff/tabs`、`/api/sniff/stats`、`/api/sniff/filters`（GET/POST）、`/api/sniff/body/{seq}`、`POST /api/sniff/clear`、`/api/sniff/enable`，以及 WS `/ws/sniff`。均需鉴权（页面壳免鉴权）。自检：`python -m unittest test_global_capture -v`（20 项）、`node test_sniff_ui.js`（43 项）。
+  - 端点：`GET /api/sniff/rows`（多维查询+统计）、`/api/sniff/status`、`/api/sniff/tabs`、`/api/sniff/stats`、`/api/sniff/filters`（GET/POST）、`/api/sniff/body/{seq}`、`POST /api/sniff/clear`、`/api/sniff/enable`，以及 WS `/ws/sniff`。均需鉴权（页面壳免鉴权）。自检：`python -m unittest test_global_capture`（23 项）、`test_sniff_shared_link`（8 项）、`test_sniff_reconcile`（5 项）、`node test_sniff_ui.js`（58 项）。
 - **多语言（中 / 英 / 日，即时切换）**：顶栏工具栏「语言」下拉可切换界面语言，当前页**即时生效、无需刷新或重开窗口**，选择持久化到 localStorage（`cdpLang`）。采用 DOM 文本节点翻译 + MutationObserver 覆盖动态内容，切换后所有可见文案即时更新，不 reload 页面、不打断抓包或调试。字典已全量补齐（中文原文当 key 策略，**63 → 约 644 条**，en/ja）；运行时数据（实例名、日志、标签标题等）由 `data-i18n-raw` 标记保护，不会被误翻译。新增翻译：在 `app/static/js/01b-i18n-extra.js` 的 `Object.assign(I18N, { "中文原文": {en:"…", ja:"…"} })` 里加一条即可；动态插入且不该被翻译的内容，给容器加 `data-i18n-raw`。DevTools 侧 zh→zh-Hans 映射未变，老用户偏好不丢。
 - **主题与快捷键**：顶栏工具菜单「切换主题」打开主题中心，可选深色 / 浅色与 4 个原创二次元角色立绘主题（详述见「界面信息架构 → 主题中心」）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
 - **面板偏好跨主机同步（2026-12-01 新增）**：主题、语言、主机筛选、分组折叠四类 UI 偏好不再只存本地——任一面板切换后推送到本机 + 所有已连远端，另一端即时应用（`applyingRemotePrefs` 防 A→B→A 回环）。服务端 `/api/prefs` 用独立 rev 做 last-write-wins，字段白名单校验；与监控勾选共用 `/ws/state` 广播和 5 秒 pull 兜底，断线重连后状态收敛。
@@ -929,6 +940,8 @@ curl -fsS http://127.0.0.1:8000/api/health        # 启动后探针
 | 弱网下偶尔误报「连接超时」 | 401 自动换票在超时重试时继承了已中止的请求信号 | 已修复：重试时重建请求控制器与计时，弱网换票慢不再误报超时 |
 | 多个标签页之间配置 / 监控清单被旧数据覆盖 | 各标签页持有独立内存态，后写入的旧态覆盖新值 | 已加同源 `storage` 事件同步配置 / 监控清单 / 分组 / 主题 / lastView；`apiKey` 敏感项外部变更只提示刷新、不静默替换 |
 | 键盘用户无法关闭弹窗 / 读屏软件读不到提示 | 弹窗无 dialog 语义、提示条无 live region | 全部弹窗支持 `Esc` 关闭（只关最上层、优先于输入框快捷键）并带 dialog 语义（`role="dialog"` / `aria-modal="true"`）与基础焦点管理；提示条加 `aria-live="polite"`、错误级置 `role="alert"` |
+| 全局抓包偶发整实例请求中断 / 多实例时枚举明显变慢 | 旧版协调线程串行枚举 `/json/list`，单个实例 5 秒超时会误停该实例全部订阅 | 已改为有界并发枚举（`SNIFF_ENUM_WORKERS`，默认 8）+ 枚举瞬时失败保留现有订阅/共享连接，仅实例真正停止时才清理；重建 manager 生效 |
+| 手机上打开 `/sniff` 列表被左侧筛选栏挤成窄条 | 旧版 860px 以下侧栏仍占 200px 并排 | 已改为 860px 以下筛选栏上置全宽、560px 以下收起次要列并增大按钮触控区；强刷页面即可 |
 
 ### 「面板能开，但实例/CDP 连不上」的分层自查
 

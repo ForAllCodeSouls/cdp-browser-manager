@@ -126,9 +126,23 @@
         margin: 0; padding: 8px 10px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
         font-size: 11px; white-space: pre-wrap; word-break: break-all; color: var(--muted); line-height: 1.5;
     }
+    /* 平板/手机：侧栏改为上方筛选条，避免挤压请求列表；移动端增大触控区 */
     @media (max-width: 860px) {
-        .sidebar { flex-basis: 200px; width: 200px; }
+        .split { flex-direction: column; }
+        .sidebar {
+            flex: 0 0 auto; width: 100%; max-height: 38vh;
+            border-right: 0; border-bottom: 1px solid var(--border);
+        }
         td.tabx, td.ins { display: none; }
+    }
+    @media (max-width: 560px) {
+        header { gap: 6px; padding: 6px 8px; }
+        header button { padding: 7px 10px; min-height: 34px; }
+        .stats { flex-wrap: nowrap; overflow-x: auto; }
+        .chip { flex: 0 0 auto; }
+        .sidebar { max-height: 34vh; }
+        td.t, td.m, td.sz, td.dur { display: none; }
+        .detail-panel { max-height: 48%; }
     }
 </style>
 </head>
