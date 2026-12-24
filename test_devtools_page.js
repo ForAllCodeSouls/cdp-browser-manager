@@ -174,9 +174,17 @@ function makeEnv(opts) {
   ok(/lang:\s*"cdpLang"/.test(sharedJs), '共享常量里 lang 的值仍是 cdpLang');
   ok(!/location\.reload|window\.location\s*=/.test(js), '切语言不整页刷新（只改 iframe src）');
 
-  // 6. 新建标签
+  // 6. 新建标签：统一风格输入弹窗（不再调用原生 prompt）
   const before = e.calls.filter(c => c.method === 'POST' && /\/api\/devtools\/\d+\/tabs$/.test(c.clean)).length;
   w.document.getElementById('btnNew').dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+  await new Promise(r => setTimeout(r, 30));
+  const dlg = w.document.querySelector('.cdmp-dlg-mask');
+  ok(!!dlg && !!dlg.querySelector('input'), '新建标签弹出统一风格输入框');
+  ok(!/window\.prompt/.test(js) && !/window\.confirm/.test(js), '同屏页不再使用原生 prompt / confirm');
+  if (dlg) {
+    dlg.querySelector('input').value = 'https://example.com';
+    dlg.querySelector('.cdmp-dlg-ops button.ok').click();
+  }
   await new Promise(r => setTimeout(r, 500));
   const after = e.calls.filter(c => c.method === 'POST' && /\/api\/devtools\/\d+\/tabs$/.test(c.clean)).length;
   ok(after === before + 1, '新建标签 POST 调用');

@@ -1,7 +1,21 @@
         // ===================================================================
         // 扩展功能：开发者工具 / 批量执行 / 脚本库 / 模板 / 定时任务 / 审计 / 监控
         // ===================================================================
-        function toggleToolMenu() { $("toolMenu").classList.toggle("open"); }
+        // 工具菜单：打开后按视口边界自动避让（底部不够向上展开，左侧不够改为左对齐）
+        function toggleToolMenu() {
+            const m = $("toolMenu");
+            if (!m) return;
+            if (m.classList.contains("open")) { m.classList.remove("open"); return; }
+            m.classList.remove("up", "left");
+            m.classList.add("open");
+            try {
+                const r = m.getBoundingClientRect();
+                const vw = window.innerWidth || document.documentElement.clientWidth;
+                const vh = window.innerHeight || document.documentElement.clientHeight;
+                if (r.bottom > vh - 8) m.classList.add("up");
+                if (r.left < 8) m.classList.add("left");
+            } catch (e) {}
+        }
         document.addEventListener("click", e => {
             const m = $("toolMenu"), wrap = $("toolMore");
             if (m && wrap && !wrap.contains(e.target)) m.classList.remove("open");
@@ -266,9 +280,11 @@
                 if (s) { $("snipCode").value = s.code; $("snipName").value = s.name; }
             });
         }
-        function deleteSnippet(id) {
+        async function deleteSnippet(id) {
+            if (!await ask("确定删除这个脚本片段？删除后无法恢复。", { title: "删除片段", okText: "删除", danger: true })) return;
             api("/api/snippets/" + encodeURIComponent(id), { method: "DELETE" })
-                .then(() => loadSnippets()).catch(e => toast("删除失败: " + e.message, "error"));
+                .then(() => { toast("片段已删除", "ok"); loadSnippets(); })
+                .catch(e => toast("删除失败: " + e.message, "error"));
         }
 
         // ---- 实例配置模板 ----
@@ -329,9 +345,11 @@
                 toast("模板已应用到新建弹窗", "ok");
             });
         }
-        function deleteTpl(id) {
+        async function deleteTpl(id) {
+            if (!await ask("确定删除这个实例配置模板？删除后无法恢复。", { title: "删除模板", okText: "删除", danger: true })) return;
             api("/api/templates/" + encodeURIComponent(id), { method: "DELETE" })
-                .then(() => loadTpls()).catch(e => toast("删除失败: " + e.message, "error"));
+                .then(() => { toast("模板已删除", "ok"); loadTpls(); })
+                .catch(e => toast("删除失败: " + e.message, "error"));
         }
 
         // ---- 定时任务 ----
@@ -379,30 +397,96 @@
         function toggleSched(id, enabled) {
             api("/api/schedules").then(d => {
                 const s = (d.schedules || []).find(x => x.id === id);
-                if (!s) return;
+                if (!s) { toast("任务不存在，可能已被删除", "error"); return; }
                 s.enabled = enabled;
                 return api("/api/schedules", { method: "POST", headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify(s) }).then(() => loadScheds());
-            });
+                    body: JSON.stringify(s) }).then(() => { toast(enabled ? "任务已启用" : "任务已停用", "ok"); loadScheds(); });
+            }).catch(e => toast((enabled ? "启用" : "停用") + "失败: " + e.message, "error"));
         }
-        function deleteSched(id) {
+        async function deleteSched(id) {
+            if (!await ask("确定删除这个定时任务？删除后不再自动执行。", { title: "删除定时任务", okText: "删除", danger: true })) return;
             api("/api/schedules/" + encodeURIComponent(id), { method: "DELETE" })
-                .then(() => loadScheds()).catch(e => toast("删除失败: " + e.message, "error"));
+                .then(() => { toast("任务已删除", "ok"); loadScheds(); })
+                .catch(e => toast("删除失败: " + e.message, "error"));
         }
 
         // ---- 操作审计 ----
-        function openAudit() { $("toolMenu").classList.remove("open"); $("auditMask").classList.add("open"); loadAudit(); }
+        let auditRows = [];        // 最近一次拉取的全部审计行
+        let auditQuery = "";       // 搜索关键字（动作 / sid / 主机 / 详情，忽略大小写）
+        let auditSearchTimer = null;
+        function auditLine(r) {
+            return "[" + new Date(r.ts * 1000).toLocaleString() + "] " +
+                esc(r.action) + (r.sid ? " " + esc(r.sid.slice(0, 8)) : "") +
+                (r.host && r.host !== CDMP_CONST.HOST_LOCAL ? " @" + esc(r.host) : "") +
+                (r.detail ? " — " + esc(r.detail) : "");
+        }
+        function auditMatched() {
+            const q = auditQuery.trim().toLowerCase();
+            if (!q) return auditRows;
+            return auditRows.filter(r => {
+                const hay = [r.action, r.sid, r.host, r.detail, new Date(r.ts * 1000).toLocaleString()]
+                    .filter(Boolean).join(" ").toLowerCase();
+                return hay.indexOf(q) >= 0;
+            });
+        }
+        function renderAudit() {
+            const el = $("auditList");
+            if (!el) return;
+            const rows = auditMatched();
+            const cnt = $("auditCount");
+            if (cnt) {
+                cnt.textContent = auditQuery.trim()
+                    ? "匹配 " + rows.length + " / " + auditRows.length + " 条"
+                    : "最近 " + auditRows.length + " 条语义化操作记录";
+            }
+            el.innerHTML = rows.length ? rows.map(r =>
+                '<div class="lvl-info">' + auditLine(r) + "</div>"
+            ).join("") : '<div class="dev-empty">' +
+                (auditQuery.trim() ? "没有匹配「" + esc(auditQuery.trim()) + "」的记录，换个关键字试试" : "暂无操作记录") + "</div>";
+        }
+        function openAudit() {
+            $("toolMenu").classList.remove("open");
+            $("auditMask").classList.add("open");
+            if ($("auditSearch")) $("auditSearch").value = "";
+            auditQuery = "";
+            loadAudit();
+        }
         function closeAudit() { $("auditMask").classList.remove("open"); }
         function loadAudit() {
             api("/api/audit").then(d => {
+                auditRows = Array.isArray(d.rows) ? d.rows : [];
+                renderAudit();
+            }).catch(e => {
                 const el = $("auditList");
-                el.innerHTML = (d.rows || []).length ? d.rows.map(r =>
-                    '<div class="lvl-info">[' + new Date(r.ts * 1000).toLocaleString() + '] ' +
-                    esc(r.action) + (r.sid ? ' ' + esc(r.sid.slice(0, 8)) : '') +
-                    (r.host && r.host !== CDMP_CONST.HOST_LOCAL ? ' @' + esc(r.host) : '') +
-                    (r.detail ? ' — ' + esc(r.detail) : '') + '</div>'
-                ).join("") : '<div class="dev-empty">暂无操作记录</div>';
-            }).catch(e => toast("加载审计失败: " + e.message, "error"));
+                if (el) el.innerHTML = '<div class="dev-empty">加载审计失败：' + esc(CDMP_SHARED.errText(e)) + "</div>";
+                toast("加载审计失败: " + e.message, "error");
+            });
+        }
+        // 审计搜索：输入防抖 160ms，纯前端过滤，不再发接口
+        function onAuditSearch() {
+            if (auditSearchTimer) clearTimeout(auditSearchTimer);
+            auditSearchTimer = setTimeout(() => {
+                auditSearchTimer = null;
+                auditQuery = $("auditSearch") ? $("auditSearch").value : "";
+                renderAudit();
+            }, 160);
+        }
+        async function copyAudit() {
+            const rows = auditMatched();
+            if (!rows.length) { toast("当前没有可复制的审计记录", "warn"); return; }
+            const text = rows.map(r => {
+                const plain = "[" + new Date(r.ts * 1000).toLocaleString() + "] " + r.action +
+                    (r.sid ? " " + r.sid.slice(0, 8) : "") +
+                    (r.host && r.host !== CDMP_CONST.HOST_LOCAL ? " @" + r.host : "") +
+                    (r.detail ? " — " + r.detail : "");
+                return plain;
+            }).join("\n");
+            try {
+                await writeClipboard(text);
+                toast("已复制 " + rows.length + " 条审计记录", "ok");
+            } catch (e) {
+                toast("复制失败，请手动选中日志复制", "error");
+            }
         }
         async function clearAudit() {
             if (!await ask("清空全部审计记录？删除后无法恢复，请确认已留存需要的证据。",
@@ -468,11 +552,33 @@
             if (persist !== false) {
                 try { localStorage.setItem("uiTheme", t); } catch (e) {}
             }
+            // 切换瞬间开启约 280ms 颜色过渡，避免深浅主题硬切闪变（首屏 applyTheme 无 body 不触发）
+            const _html = document.documentElement;
+            if (persist !== false && document.body && _html) {
+                _html.classList.add("theme-anim");
+                clearTimeout(applyTheme._animTimer);
+                applyTheme._animTimer = setTimeout(() => _html.classList.remove("theme-anim"), 300);
+            }
+            syncThemeQuick(t);
             // 主题中心开着时（例如远端主机同步过来新主题）同步刷新卡片高亮
             const _tm = document.getElementById("themeMask");
             if (_tm && _tm.classList.contains("open")) renderThemeGrid();
         }
         applyTheme(uiTheme);
+        // 顶栏一键深/浅按钮：显示当前明暗（图标 + 文案），点击调用 setTheme 同步偏好到各主机。
+        function syncThemeQuick(t) {
+            const ico = $("themeQuickIco"), lab = $("themeQuickLabel");
+            const light = (t === "light" || t === "mint");
+            if (ico) ico.setAttribute("href", light ? "#i-sun" : "#i-moon");
+            if (lab) {
+                const key = light ? "浅色" : "深色";
+                lab.setAttribute("data-i18n", key);
+                lab.textContent = (typeof T === "function") ? T(key) : key;
+            }
+        }
+        function toggleThemeQuick() {
+            setTheme((uiTheme === "light" || uiTheme === "mint") ? "dark" : "light");
+        }
         function closeTheme() { $("themeMask").classList.remove("open"); }
         function themeCardPreview(t) {
             if (t.art) {
@@ -790,9 +896,11 @@
                 ? "回放完成，已跳过 " + skipped + " 个无法回放的按键"
                 : "回放完成", "ok")).catch(e => toast("回放失败: " + e.message, "error"));
         }
-        function deleteRecording(id) {
+        async function deleteRecording(id) {
+            if (!await ask("确定删除这段录制？删除后无法回放。", { title: "删除录制", okText: "删除", danger: true })) return;
             api("/api/recordings/" + encodeURIComponent(id), { method: "DELETE" })
-                .then(() => loadRecordings()).catch(e => toast("删除失败: " + e.message, "error"));
+                .then(() => { toast("录制已删除", "ok"); loadRecordings(); })
+                .catch(e => toast("删除失败: " + e.message, "error"));
         }
 
         // ---- CDP 脚本注入 --------------------------------------------------
@@ -1486,11 +1594,12 @@
                 vaultRefreshSecrets();
             }).catch(e => toast("保存失败: " + e.message, "error"));
         }
-        function vaultDeleteSecret(enc) {
+        async function vaultDeleteSecret(enc) {
             let name;
             try { name = decodeURIComponent(enc); } catch (e) { name = enc; }
+            if (!await ask("确定删除保险库中的「" + name + "」？删除后需要重新录入。", { title: "删除密钥", okText: "删除", danger: true })) return;
             api("/api/vault/secrets", { method: "DELETE", headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ name: name }) }).then(() => {
-                toast("已删除", "ok"); vaultRefreshSecrets();
+                toast("密钥已删除", "ok"); vaultRefreshSecrets();
             }).catch(e => toast("删除失败: " + e.message, "error"));
         }

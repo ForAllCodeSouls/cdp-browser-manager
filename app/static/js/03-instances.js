@@ -400,10 +400,11 @@
             // 在唯一出口统一归一化，避免逐个调用点遗漏；业务错误与中文文案原样保留。
             t.textContent = CDMP_SHARED.errText(msg);
             t.className = "toast show " + type;
-            // R4-04：error 语气用 alert 让读屏软件立即播报，其它语气回落 status。
-            t.setAttribute("role", type === "error" ? "alert" : "status");
+            // R4-04：error / warn 语气用 alert 让读屏软件立即播报，其它语气回落 status。
+            t.setAttribute("role", (type === "error" || type === "warn") ? "alert" : "status");
             clearTimeout(t._timer);
-            t._timer = setTimeout(() => t.className = "toast", 3200);
+            // 停留时长：成功短、警告中、错误最长，留足阅读时间（与独立页共享 Toast 一致）。
+            t._timer = setTimeout(() => t.className = "toast", type === "error" ? 4600 : type === "warn" ? 3600 : 2600);
         }
 
         // 网页内确认弹窗：替代浏览器原生 confirm，风格与面板一致、支持多行文本。
@@ -1329,8 +1330,13 @@
 
         async function newTarget() {
             if (screenLocked) return;
-            const raw = prompt("新标签页打开的地址：", "about:blank");
-            if (raw === null) return;
+            // 统一风格弹窗（共享层必定已加载）；不再回退原生 prompt，避免风格割裂。
+            if (!(CDMP_SHARED && CDMP_SHARED.ask)) return;
+            const raw = await CDMP_SHARED.ask({
+                title: "新建标签页", message: "输入新标签页要打开的网址，留空则打开空白页。",
+                input: true, defaultValue: "about:blank", placeholder: "https://example.com", okText: "打开",
+            });
+            if (raw === null || raw === undefined) return;
             const url = normalizeCastUrl(raw) || "about:blank";
             const sel = currentSel();
             if (!sel) return;

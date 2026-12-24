@@ -16,6 +16,17 @@
     function esc(s) { return SHARED.esc(s == null ? "" : String(s)); }
     function jsArg(s) { return SHARED.jsArg(s); }
     function tr(key) { return (typeof T === "function") ? T(key) : key; }
+    // 统一反馈：Toast（ok / warn / error 分色）与确认弹窗走共享层，不再用原生 alert / confirm。
+    function toast(msg, type) { if (SHARED && SHARED.toast) SHARED.toast(msg, type); }
+    function errT(e) { return SHARED.errText(e); }
+    function askBox(opts) {
+        // 共享层一定先于本脚本加载；极端情况下也不回退原生 confirm（风格不统一且被回归测试禁止）。
+        if (SHARED && SHARED.ask) return SHARED.ask(opts);
+        return Promise.resolve(false);
+    }
+    let kwTimer = null;       // 关键字输入防抖句柄
+    let errToastAt = 0;       // 列表刷新失败 Toast 限频时间戳
+    let redactBusy = false;   // 脱敏开关保存中：防连点导致请求乱序
     async function api(url, options, timeoutMs) {
         return SHARED.requestJson(url, options, timeoutMs, {
             apiKey: apiKey, keyQuery: keyQuery,
@@ -301,9 +312,30 @@
         return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
     }
     function fmtSize(n) {
+        n = Number(n) || 0;
         if (n < 1024) return n + "B";
         if (n < 1048576) return Math.round(n / 1024) + "KB";
-        return (n / 1048576).toFixed(1) + "MB";
+        if (n < 1073741824) return (n / 1048576).toFixed(1) + "MB";
+        return (n / 1073741824).toFixed(2) + "GB";
+    }
+    // 本地时间友好展示：YYYY-MM-DD HH:mm:ss（取证包 created_iso 是 UTC，必须转本地）
+    function fmtClock(ms) {
+        const d = new Date(ms);
+        if (isNaN(d.getTime())) return "—";
+        const p = (n) => (n < 10 ? "0" : "") + n;
+        return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " +
+            p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+    }
+    // 相对时间（悬停提示用）：刚刚 / N 分钟前 / N 小时前 / N 天前
+    function fmtAgo(ms) {
+        const d = new Date(ms).getTime();
+        if (!d) return "";
+        const diff = Date.now() - d;
+        if (diff < 0) return "刚刚";
+        if (diff < 60000) return Math.max(1, Math.round(diff / 1000)) + " 秒前";
+        if (diff < 3600000) return Math.floor(diff / 60000) + " 分钟前";
+        if (diff < 86400000) return Math.floor(diff / 3600000) + " 小时前";
+        return Math.floor(diff / 86400000) + " 天前";
     }
 
     // ---------- 详情 ----------
@@ -382,6 +414,8 @@
         }).join("");
     }
     async function saveFilters() {
+        const btn = $("btnSaveFilter");
+        if (btn && btn.disabled) return;
         const f = {
             hide_types: Array.prototype.slice.call(document.querySelectorAll(".ht:checked")).map(function (x) { return x.value; }),
             hide_status: parseList($("hideStatus").value),
@@ -390,9 +424,20 @@
             only_keywords: parseList($("onlyKw").value),
             redact_headers: $("fRedact") ? !!$("fRedact").checked : true,
         };
-        const d = await api("/api/sniff/filters", { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()), body: JSON.stringify({ filters: f }) });
-        if (d && d.filters) { filters = d.filters; fillFilterInputs(); refreshFromServer(); }
-        $("filterBox").style.display = "none";
+        const old = btn ? btn.textContent : "";
+        if (btn) { btn.disabled = true; btn.textContent = tr("保存中…"); }
+        try {
+            const d = await api("/api/sniff/filters", { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()), body: JSON.stringify({ filters: f }) });
+            if (d && d.filters) { filters = d.filters; fillFilterInputs(); }
+            else { filters = Object.assign({}, filters, f); }
+            await refreshFromServer();
+            $("filterBox").style.display = "none";
+            toast(tr("过滤规则已保存"), "ok");
+        } catch (e) {
+            toast(tr("保存过滤规则失败: ") + errT(e), "error");
+        } finally {
+            if (btn) { btn.disabled = false; btn.textContent = old; }
+        }
     }
     function fillFilterInputs() {
         renderHideTypes();
@@ -415,7 +460,41 @@
             hiddenSeqs.clear(); // 以服务端数据为新基线，实时计数重新累积
             statsNow = { total: d.total || 0, filtered: d.filtered || 0, matched: d.matched || 0 };
             buildFilterOptions(); render(); renderStats();
-        } catch (e) {}
+        } catch (e) {
+            // 静默失败会让用户误以为筛选没生效：限频提示（5 秒内只弹一次），不打断重试
+            const now = Date.now();
+            if (now - errToastAt > 5000) {
+                errToastAt = now;
+                toast(tr("刷新列表失败: ") + errT(e), "error");
+            }
+        }
+    }
+
+    // 脱敏开关即时生效：此前改动复选框要等「过滤规则 → 保存」才写入，用户以为没反应。
+    // 立即保存 redact_headers（保留其它规则不变），失败回滚勾选状态并提示。
+    async function onRedactChange() {
+        const cb = $("fRedact");
+        if (!cb || redactBusy) return;
+        const want = !!cb.checked;
+        redactBusy = true; cb.disabled = true;
+        try {
+            const next = Object.assign({}, filters, { redact_headers: want });
+            const d = await api("/api/sniff/filters", {
+                method: "POST",
+                headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+                body: JSON.stringify({ filters: next }),
+            });
+            filters = Object.assign({}, next, (d && d.filters) || {});
+            cb.checked = filters.redact_headers !== false;
+            await refreshFromServer();
+            if (filters.redact_headers !== false) toast(tr("已开启敏感头脱敏"), "ok");
+            else toast(tr("已关闭脱敏：界面将显示原始 Cookie / Authorization，截图与分享前请留意"), "warn");
+        } catch (e) {
+            cb.checked = !want; // 回滚到实际生效的旧值
+            toast(tr("保存脱敏设置失败: ") + errT(e), "error");
+        } finally {
+            redactBusy = false; cb.disabled = false;
+        }
     }
 
     // ---------- 导出 ----------
@@ -463,6 +542,8 @@
         downloadText("sniff-detail-" + seq + ".txt", detailText || "");
     }
     async function exportHar() {
+        const btn = $("btnExportHar");
+        if (btn && btn.disabled) return;
         // HAR 1.2：复用当前筛选条件（与服务端 /api/sniff/har 同参），由后端统一脱敏后返回 JSON
         const p = clientParams();
         const qs = new URLSearchParams();
@@ -470,10 +551,17 @@
         // P1-4 第二阶段：勾选「含响应体」时请求内联请求体/响应体（服务端受限流与预算约束）
         const withBodies = !!($("harBodies") && $("harBodies").checked);
         if (withBodies) qs.set("bodies", "1");
+        const old = btn ? btn.textContent : "";
+        if (btn) { btn.disabled = true; btn.textContent = tr("导出中…"); }
         try {
             const har = await api("/api/sniff/har?" + qs.toString(), {}, withBodies ? 60000 : 30000);
             downloadText("sniff-" + Date.now() + ".har", JSON.stringify(har, null, 2), "application/json");
-        } catch (e) { alert(tr("导出 HAR 失败: ") + e.message); }
+            toast(withBodies ? tr("HAR 已导出（含响应体）") : tr("HAR 已导出"), "ok");
+        } catch (e) {
+            toast(tr("导出 HAR 失败: ") + errT(e), "error");
+        } finally {
+            if (btn) { btn.disabled = false; btn.textContent = old; }
+        }
     }
     function exportCsv() {
         const p = clientParams();
@@ -500,25 +588,40 @@
         if (!box) return;
         const show = box.style.display === "none";
         box.style.display = show ? "block" : "none";
-        if (show) renderForensics();
+        if (show) {
+            renderForensics();
+            try { $("btnCloseForensics").focus(); } catch (e) {}
+        } else {
+            try { $("btnForensics").focus(); } catch (e) {}
+        }
+    }
+    function closeForensics() {
+        const box = $("forensicsBox");
+        if (!box || box.style.display === "none") return;
+        box.style.display = "none";
+        try { $("btnForensics").focus(); } catch (e) {}
     }
     async function renderForensics() {
         const list = $("forensicsList");
         if (!list) return;
-        list.textContent = "…";
+        list.innerHTML = '<div class="fm-empty">' + esc(tr("加载中…")) + "</div>";
         try {
             const d = await api("/api/forensics", {}, 8000);
             const packs = d.packs || [];
             if (!packs.length) {
-                list.innerHTML = '<div class="fm-empty">' + esc(tr("暂无取证包")) + "</div>";
+                list.innerHTML = '<div class="fm-empty">' + esc(tr("暂无取证包：定时任务失败会自动保留，也可以点上方「采集当前筛选」手动生成")) + "</div>";
                 return;
             }
             list.innerHTML = packs.map(function (pk) {
                 const c = pk.counts || {};
                 const badge = pk.level === "sample" ? tr("成功采样") : tr("失败全量");
-                const meta = esc(String(pk.created_iso || "").replace("T", " ").slice(0, 19)) +
+                // created_iso 是 UTC，unix 毫秒用于转本地时间与相对时间，避免直接截字符串显示错时区
+                const ms = pk.created || (pk.created_iso ? Date.parse(pk.created_iso) : 0);
+                const clock = ms ? fmtClock(ms) : (pk.created_iso || "—");
+                const ago = ms ? fmtAgo(ms) : "";
+                const meta = '<span title="' + esc(ago) + '">' + esc(clock) + "</span>" +
                     " · " + (c.requests || 0) + " " + esc(tr("请求")) +
-                    " · " + (pk.bytes || 0) + " B";
+                    " · " + fmtSize(pk.bytes);
                 const sub = [pk.reason, pk.title, pk.error].filter(Boolean).map(esc).join(" · ");
                 return '<div class="fm-item"><div class="fm-line">' +
                     '<span class="fm-badge ' + (pk.level === "sample" ? "sample" : "incident") + '">' + esc(badge) + "</span>" +
@@ -529,10 +632,14 @@
                     '<button type="button" class="danger" data-f-delete="' + esc(pk.id) + '">' + esc(tr("删除")) + "</button></div></div>";
             }).join("");
         } catch (e) {
-            list.innerHTML = '<div class="fm-empty">' + esc(tr("加载失败: ")) + esc(e.message || e) + "</div>";
+            list.innerHTML = '<div class="fm-empty">' + esc(tr("加载失败: ") + errT(e)) + "</div>";
         }
     }
     async function collectForensics() {
+        const btn = $("btnForensicsCollect");
+        if (btn && btn.disabled) return;
+        const old = btn ? btn.textContent : "";
+        if (btn) { btn.disabled = true; btn.textContent = tr("采集中…"); }
         try {
             const p = clientParams();
             const shown = allRows.filter(function (r) { return filterLocal(r, p); });
@@ -547,26 +654,52 @@
                     sids: sids, tids: tids,
                 }),
             }, 30000);
+            toast(tr("已采集当前筛选为取证包"), "ok");
             await renderForensics();
-        } catch (e) { alert(tr("采集失败: ") + (e.message || e)); }
+        } catch (e) {
+            toast(tr("采集失败: ") + errT(e), "error");
+        } finally {
+            if (btn) { btn.disabled = false; btn.textContent = old; }
+        }
     }
     async function forensicsAction(el) {
         const dl = el.getAttribute("data-f-download");
         if (dl) {
+            if (el.disabled) return;
+            const old = el.textContent;
+            el.disabled = true; el.textContent = tr("下载中…");
             try {
                 const pack = await api("/api/forensics/" + encodeURIComponent(dl), {}, 15000);
                 downloadText(dl + ".json", JSON.stringify(pack, null, 2), "application/json");
-            } catch (e) { alert(tr("加载失败: ") + (e.message || e)); }
+                toast(tr("取证包已开始下载"), "ok");
+            } catch (e) {
+                toast(tr("下载失败: ") + errT(e), "error");
+            } finally {
+                el.disabled = false; el.textContent = old;
+            }
             return;
         }
         const del = el.getAttribute("data-f-delete");
         if (del) {
+            if (el.disabled) return;
+            // 高危删除二次确认：弹窗风格与全站一致，默认焦点在取消键，回车不会误删
+            const yes = await askBox({
+                title: tr("删除取证包"),
+                message: tr("删除后无法恢复，包内抓包记录、审计与调用信息会一起清除。"),
+                okText: tr("删除"), cancelText: tr("取消"), danger: true,
+            });
+            if (!yes) return;
+            el.disabled = true;
             try {
                 await api("/api/forensics/" + encodeURIComponent(del), {
                     method: "DELETE", headers: authHeaders(),
                 }, 10000);
+                toast(tr("取证包已删除"), "ok");
                 await renderForensics();
-            } catch (e) { alert(tr("删除失败: ") + (e.message || e)); }
+            } catch (e) {
+                el.disabled = false;
+                toast(tr("删除失败: ") + errT(e), "error");
+            }
         }
     }
 
@@ -596,18 +729,46 @@
         if (b) { b.classList.remove("danger"); b.textContent = tr("清空"); }
     }
     async function doClear() {
-        await api("/api/sniff/clear", { method: "POST", headers: authHeaders() });
-        allRows = []; render(); refreshFromServer();
+        const b = $("btnClear");
+        if (b && b.disabled) return;
+        if (b) b.disabled = true;
+        try {
+            await api("/api/sniff/clear", { method: "POST", headers: authHeaders() });
+            allRows = []; hiddenSeqs.clear(); render();
+            if (b) b.textContent = tr("清空中…");
+            await refreshFromServer();
+            toast(tr("已清空抓包记录"), "ok");
+        } catch (e) {
+            toast(tr("清空失败: ") + errT(e), "error");
+        } finally {
+            if (b) { b.disabled = false; b.textContent = tr("清空"); }
+        }
     }
     function bind() {
         $("btnToggle").onclick = async function () {
-            const d = await api("/api/sniff/status", {}, 8000);
-            await api("/api/sniff/enable", { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()), body: JSON.stringify({ enabled: !d.enabled }) });
-            refreshStatus();
+            const b = $("btnToggle");
+            if (b.disabled) return;
+            const old = b.textContent;
+            b.disabled = true; b.textContent = tr("切换中…");
+            let ok = false;
+            try {
+                const d = await api("/api/sniff/status", {}, 8000);
+                await api("/api/sniff/enable", { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()), body: JSON.stringify({ enabled: !d.enabled }) });
+                await refreshStatus();
+                ok = true;
+                toast(d.enabled ? tr("已暂停采集") : tr("已开始采集"), "ok");
+            } catch (e) {
+                toast(tr("切换采集状态失败: ") + errT(e), "error");
+            } finally {
+                b.disabled = false;
+                // 成功时 setEngine 已写好新按钮文案，失败才恢复旧文案
+                if (!ok) b.textContent = old;
+            }
         };
         // 清空二次确认：首次点击仅进入待确认态（3 秒内再次点击才真正清空），避免误触丢数据
         $("btnClear").onclick = async function () {
             const b = $("btnClear");
+            if (b.disabled) return;
             if (!clearArmed) {
                 clearArmed = true;
                 b.classList.add("danger");
@@ -624,13 +785,22 @@
         if ($("btnCopyDetail")) $("btnCopyDetail").onclick = copyDetail;
         if ($("btnDownloadDetail")) $("btnDownloadDetail").onclick = downloadDetail;
         // 筛选即时生效（本地 render），后台再刷新一次服务端统计与数据。
-        $("btnApply").onclick = function () { render(); refreshFromServer(); };
+        // 关键字输入 260ms 防抖，停顿后自动刷新，无需每次敲键都打接口；回车立即生效。
+        const cancelKwTimer = function () { if (kwTimer) { clearTimeout(kwTimer); kwTimer = null; } };
+        const applyNow = function () { cancelKwTimer(); render(); refreshFromServer(); };
+        $("btnApply").onclick = applyNow;
         $("btnReset").onclick = function () {
+            cancelKwTimer();
             $("fInst").value = ""; $("fTab").value = ""; $("fType").value = "";
             $("fStatus").value = ""; $("fMethod").value = ""; $("fKw").value = ""; $("fHidden").checked = false;
             render(); refreshFromServer();
         };
-        $("fKw").addEventListener("keydown", function (e) { if (e.key === "Enter") { render(); refreshFromServer(); } });
+        $("fKw").addEventListener("input", function () {
+            cancelKwTimer();
+            kwTimer = setTimeout(function () { kwTimer = null; render(); refreshFromServer(); }, 260);
+        });
+        $("fKw").addEventListener("keydown", function (e) { if (e.key === "Enter") applyNow(); });
+        if ($("fRedact")) $("fRedact").addEventListener("change", onRedactChange);
         if ($("btnDensity")) $("btnDensity").onclick = function () {
             const compact = !document.body.classList.contains("density-compact");
             try { localStorage.setItem(window.CDMP_CONST.STORAGE.sniffDensity, compact ? "compact" : "comfort"); } catch (e) {}
@@ -665,7 +835,13 @@
         };
         $("btnCloseFilter").onclick = function () { $("filterBox").style.display = "none"; };
         $("btnSaveFilter").onclick = saveFilters;
-        $("btnLoadMore").onclick = function () { limit += 200; refreshFromServer(); };
+        $("btnLoadMore").onclick = async function () {
+            const b = $("btnLoadMore");
+            if (b.disabled) return;
+            b.disabled = true;
+            try { limit += 200; await refreshFromServer(); }
+            finally { b.disabled = false; }
+        };
         $("btnDetailClose").onclick = closeDetail;
         document.querySelectorAll(".detail-tabs button").forEach(function (b) {
             b.onclick = function () {
@@ -677,7 +853,7 @@
         });
         $("btnLocate").onclick = function () {
             const r = allRows.find(function (x) { return x.seq === selectedSeq; });
-            if (!r || !r.tid) { alert(tr("请先选中一条请求")); return; }
+            if (!r || !r.tid) { toast(tr("请先在列表里选中一条请求"), "warn"); return; }
             let url = "/devtools?sid=" + encodeURIComponent(r.sid) + "&tid=" + encodeURIComponent(r.tid);
             url = keyQuery(url);
             window.open(url, "_blank", "noopener");
@@ -685,11 +861,18 @@
         $("btnBack").onclick = function () { location.href = keyQuery("/"); };
         if ($("btnForensics")) {
             $("btnForensics").onclick = openForensics;
-            $("btnCloseForensics").onclick = function () { $("forensicsBox").style.display = "none"; };
+            $("btnCloseForensics").onclick = closeForensics;
             $("btnForensicsCollect").onclick = collectForensics;
             $("forensicsList").addEventListener("click", function (e) {
                 const el = e.target.closest("[data-f-download],[data-f-delete]");
                 if (el) forensicsAction(el);
+            });
+            // 点遮罩关闭 + Esc 关闭，键盘用户不被困在弹窗里
+            $("forensicsBox").addEventListener("mousedown", function (e) {
+                if (e.target === $("forensicsBox")) closeForensics();
+            });
+            document.addEventListener("keydown", function (e) {
+                if (e.key === "Escape" && $("forensicsBox").style.display !== "none") closeForensics();
             });
         }
     }

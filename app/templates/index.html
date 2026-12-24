@@ -112,6 +112,13 @@
         <symbol id="i-theme" viewBox="0 0 24 24">
             <path d="M12 3a9 9 0 1 0 9 9c0-1.7-.5-3-1.5-4-.5 2.5-2.5 4-5 4-2.5 0-4-1.5-4-4 0-2 1-3.5 3-4-.5-1-1-1-1.5-1Z"/>
         </symbol>
+        <symbol id="i-sun" viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>
+        </symbol>
+        <symbol id="i-moon" viewBox="0 0 24 24">
+            <path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a6.6 6.6 0 0 0 9.8 9.8Z"/>
+        </symbol>
         <symbol id="i-stack" viewBox="0 0 24 24">
             <rect x="4" y="4" width="16" height="5" rx="1"/><rect x="4" y="10" width="16" height="5" rx="1"/><rect x="4" y="16" width="16" height="5" rx="1"/>
         </symbol>
@@ -150,6 +157,7 @@
                     <option value="ja">日本語</option>
                 </select>
             </label>
+            <button id="btnThemeQuick" onclick="toggleThemeQuick()" class="btn-icon" title="一键切换深色 / 浅色（角色主题点击后回到浅色）"><svg class="ico"><use id="themeQuickIco" href="#i-moon"/></svg><span id="themeQuickLabel" data-i18n="深色">深色</span></button>
             <button onclick="openSettings()" style="position:relative" class="btn-icon"><svg class="ico"><use href="#i-settings"/></svg><span>设置</span><span class="update-dot" id="updateDot" title="浏览器镜像有新版本，建议更新" style="display:none"></span></button>
             <button id="btnScreenLock" onclick="toggleScreenLock()" title="锁定画面输入，防止脚本执行时误点击" class="btn-icon"><svg class="ico"><use href="#i-unlock"/></svg><span>屏幕锁</span></button>
             <div class="tool-more" id="toolMore">
@@ -802,8 +810,11 @@
         <div class="panel wide-panel">
             <h3>操作审计日志</h3>
             <div class="dev-toolbar">
-                <span class="hint">最近 200 条语义化操作记录</span>
+                <input id="auditSearch" class="audit-search" type="text" autocomplete="off" spellcheck="false"
+                       placeholder="搜索动作 / 实例 / 详情…" oninput="onAuditSearch()" aria-label="搜索审计日志">
+                <span class="hint" id="auditCount">最近 200 条语义化操作记录</span>
                 <span class="spacer"></span>
+                <button class="btn-mini" onclick="copyAudit()" title="复制当前筛选后的日志">复制</button>
                 <button class="btn-mini btn-danger" onclick="clearAudit()" title="清空全部审计记录，删除后不可恢复">清空审计</button>
             </div>
             <div class="dev-log" id="auditList"></div>

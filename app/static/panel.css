@@ -657,6 +657,10 @@
             animation: toolMenuIn .13s ease-out; }
         @keyframes toolMenuIn { from { opacity: 0; transform: translateY(-5px); } to { opacity: 1; transform: none; } }
         .tool-menu.open { display: block; }
+        /* 靠近屏幕底部/左缘时由 toggleToolMenu 加上 up / left 类自动避让 */
+        .tool-menu.up { top: auto; bottom: calc(100% + 6px); }
+        .tool-menu.left { right: auto; left: 0; }
+        .tool-menu { max-height: calc(100vh - 76px); overflow-y: auto; }
         .tool-group + .tool-group { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border-soft); }
         .tool-group-title { font-size: 10px; color: var(--muted); letter-spacing: 1px;
             padding: 4px 10px 5px; font-weight: 600; text-transform: uppercase; }
@@ -669,6 +673,11 @@
         .panel.wide-panel { width: min(1180px, 96vw); max-width: 96vw; }
         .dev-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
         .dev-toolbar .spacer { flex: 1; }
+        /* 弹窗工具条里的搜索框：与表单输入框同圆角同焦点环，窄屏自动换行 */
+        .dev-toolbar input[type="text"] { flex: 1 1 180px; min-width: 0; max-width: 320px; padding: 6px 10px;
+            font: inherit; font-size: 12px; color: var(--text); background: var(--bg);
+            border: 1px solid var(--border); border-radius: var(--radius-sm); outline: none; }
+        .dev-toolbar input[type="text"]:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
         .dev-log { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
             font: 12px/1.6 ui-monospace, monospace; padding: 10px 12px; max-height: 46vh; overflow: auto; }
         .dev-log .lvl-error { color: var(--danger, #ff6b6b); }
@@ -1161,6 +1170,18 @@
         .toast.show { opacity: 1; transform: translateY(0); }
         .toast.error { border-left-color: var(--danger); }
         .toast.ok { border-left-color: var(--success); }
+        .toast.warn { border-left-color: var(--warn); }
+        /* 小屏提示条铺满底部，避免贴右边被裁切或挡按钮 */
+        @media (max-width: 560px) {
+            .toast { left: 12px; right: 12px; bottom: 12px; max-width: none; text-align: center; }
+        }
+        /* 主题切换瞬间（约 280ms）开启颜色过渡，由 06-boot.js 在切换时加/删 class */
+        @media (prefers-reduced-motion: no-preference) {
+            html.theme-anim *, html.theme-anim *::before, html.theme-anim *::after {
+                transition: background-color .22s ease, color .22s ease, border-color .22s ease,
+                            fill .22s ease, stroke .22s ease, box-shadow .22s ease !important;
+            }
+        }
         a.link { color: var(--accent); text-decoration: none; }
         a.link:hover { text-decoration: underline; }
 

@@ -448,7 +448,14 @@ function pushSnapshot(w) {
     const del = list.querySelector("[data-f-delete]");
     del.click();
     await sleep(30);
-    ok(w.__fetchCalls.some(c => c.url.indexOf("/api/forensics/f1234567890abcdef1234") >= 0 && c.options.method === "DELETE"), "删除调用 DELETE");
+    ok(!w.__fetchCalls.some(c => c.url.indexOf("/api/forensics/f1234567890abcdef1234") >= 0 && c.options.method === "DELETE"),
+      "删除先二次确认，确认前不发 DELETE");
+    const dlgBtn = w.document.querySelector(".cdmp-dlg-mask .cdmp-dlg-ops button.danger");
+    ok(!!dlgBtn, "删除弹出统一风格确认框（危险按钮）");
+    if (dlgBtn) dlgBtn.click();
+    await sleep(30);
+    ok(w.__fetchCalls.some(c => c.url.indexOf("/api/forensics/f1234567890abcdef1234") >= 0 && c.options.method === "DELETE"), "确认后删除调用 DELETE");
+    ok(!w.document.querySelector(".cdmp-dlg-mask"), "确认后关闭弹窗");
     w.document.getElementById("btnForensicsCollect").click();
     await sleep(30);
     const post = w.__fetchCalls.filter(c => c.url.indexOf("/api/forensics/collect") >= 0).pop();
@@ -456,6 +463,51 @@ function pushSnapshot(w) {
     w.document.getElementById("btnCloseForensics").click();
     eq(w.document.getElementById("forensicsBox").style.display, "none", "关闭按钮隐藏弹窗");
     eq(w.__errs.length, 0, "取证包弹窗无 JS 异常");
+    w.close();
+  }
+
+  console.log("[第七轮] 脱敏即时保存 / 关键字防抖 / 取证包时间与大小 / Esc 关闭");
+  {
+    const w = makeDom();
+    pushSnapshot(w);
+    await sleep(20);
+    ok(!!w.document.querySelector("header .theme-tgl[data-theme-toggle]"), "顶栏存在一键深/浅切换按钮");
+    // 脱敏开关：此前要开过滤规则面板点保存才生效，现在勾选即保存并提示
+    const cb = w.document.getElementById("fRedact");
+    const before = w.__fetchCalls.length;
+    cb.checked = false;
+    cb.dispatchEvent(new w.Event("change"));
+    await sleep(40);
+    const post = w.__fetchCalls.slice(before).find(c => c.url.indexOf("/api/sniff/filters") >= 0 && c.options.method === "POST");
+    ok(!!post, "切换脱敏开关立即提交过滤规则");
+    ok(!!post && JSON.parse(post.options.body).filters.redact_headers === false, "提交 redact_headers=false");
+    const t = w.document.getElementById("cdmpSharedToast");
+    ok(!!t && t.className.indexOf("warn") >= 0, "关闭脱敏给出黄色警告 Toast");
+    ok(!!w.document.getElementById("cdmpSharedToast") && w.document.getElementById("cdmpSharedToast").textContent.indexOf("已关闭脱敏") >= 0,
+      "警告文案说明会显示原始 Cookie / Authorization");
+    eq(cb.checked, false, "保存成功后开关保持未勾选");
+
+    // 关键字输入防抖：连续输入只在停顿后打一次接口
+    const kw = w.document.getElementById("fKw");
+    const rowsReq = () => w.__fetchCalls.filter(c => c.url.indexOf("/api/sniff/rows") >= 0).length;
+    const n0 = rowsReq();
+    kw.value = "a"; kw.dispatchEvent(new w.Event("input"));
+    kw.value = "ab"; kw.dispatchEvent(new w.Event("input"));
+    await sleep(80);
+    eq(rowsReq(), n0, "防抖窗口内不发请求");
+    await sleep(320);
+    eq(rowsReq(), n0 + 1, "停顿后只刷新一次");
+
+    // 取证包：大小格式化、本地时间、Esc 关闭
+    w.document.getElementById("btnForensics").click();
+    await sleep(40);
+    const listTxt = w.document.getElementById("forensicsList").textContent;
+    ok(listTxt.indexOf("512B") >= 0, "取证包大小自动格式化为 512B（不再显示 512 B）");
+    ok(listTxt.indexOf("T00:00:00") < 0, "取证包时间不再直接截取 UTC ISO 字符串");
+    w.document.dispatchEvent(new w.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await sleep(10);
+    eq(w.document.getElementById("forensicsBox").style.display, "none", "Esc 关闭取证包弹窗");
+    eq(w.__errs.length, 0, "第七轮交互无 JS 异常");
     w.close();
   }
 

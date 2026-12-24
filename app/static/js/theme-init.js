@@ -42,11 +42,18 @@
             + '" stroke-width="3" stroke-linecap="round"/></svg>';
         return "data:image/svg+xml," + encodeURIComponent(svg);
     }
+    let animTimer = null;
     function apply(theme, persist) {
         var t = IDS.indexOf(theme) >= 0 ? theme : "dark";
         var html = document.documentElement;
         if (t === "dark") html.removeAttribute("data-theme");
         else html.setAttribute("data-theme", t);
+        // 切换瞬间短暂开启全局颜色过渡（约 260ms），避免主题硬切闪变；首屏不需要动画。
+        if (persist && html && document.body) {
+            html.classList.add("theme-anim");
+            clearTimeout(animTimer);
+            animTimer = setTimeout(function () { html.classList.remove("theme-anim"); }, 280);
+        }
         // 换 favicon 颜色：优先改已有 <link rel=icon>，否则新建一个
         var link = document.querySelector('link[rel="icon"]');
         if (!link) {
@@ -57,10 +64,43 @@
         link.type = "image/svg+xml";
         link.href = faviconHref(t);
         if (persist) { try { window.localStorage.setItem("uiTheme", t); } catch (e) {} }
+        syncToggleButtons(t);
+    }
+    function current() {
+        var t = document.documentElement.getAttribute("data-theme");
+        return IDS.indexOf(t) >= 0 ? t : "dark";
+    }
+    function isLight(theme) { return theme === "light" || theme === "mint"; }
+    // 页面顶部的「一键深/浅」按钮：同步 aria-pressed 与提示文字。
+    function syncToggleButtons(t) {
+        try {
+            var list = document.querySelectorAll("[data-theme-toggle]");
+            for (var i = 0; i < list.length; i++) {
+                list[i].setAttribute("aria-pressed", isLight(t) ? "true" : "false");
+            }
+        } catch (e) {}
+    }
+    // 一键在深色 / 浅色之间切换（角色主题视为深色系，点一下回到浅色）。
+    // 写入 localStorage 后，其它独立页面与主应用通过 storage 事件自动跟随。
+    function toggleDarkLight() {
+        var next = isLight(current()) ? "dark" : "light";
+        apply(next, true);
+        return next;
     }
     // 暴露给页面按需调用（例如独立页面将来加主题切换按钮时）
-    window.CDMP_THEME_INIT = { ids: IDS, apply: apply, read: readTheme, faviconHref: faviconHref };
+    window.CDMP_THEME_INIT = {
+        ids: IDS, apply: apply, read: readTheme, faviconHref: faviconHref,
+        current: current, isLight: isLight, toggleDarkLight: toggleDarkLight,
+    };
     apply(readTheme(), false);
+    // 头部脚本先于按钮解析：DOM 就绪后再同步一次一键切换按钮的状态。
+    try {
+        if (document.readyState === "loading") {
+            document.addEventListener("DOMContentLoaded", function () { syncToggleButtons(current()); });
+        } else {
+            syncToggleButtons(current());
+        }
+    } catch (e) {}
     try {
         window.addEventListener("storage", function (e) {
             if (e.key === "uiTheme") apply(e.newValue || "dark", false);

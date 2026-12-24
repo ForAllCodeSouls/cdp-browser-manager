@@ -240,6 +240,159 @@ window.CDMP_SHARED = (function () {
         return rec.handle;
     }
 
+    // ===== 统一反馈原语：Toast 与轻量确认/输入弹窗 =====
+    // 独立页面（cast / devtools / quiet / share / sniff）没有 index.html 的 #toast 与 .mask/.panel，
+    // 此前各自用原生 alert / prompt / confirm，风格割裂。这里提供单点实现：
+    //   - 样式只注入一次（颜色全部走主题变量，深浅主题自动跟随），不新增外部依赖；
+    //   - toast：ok 绿 / warn 黄 / error 红 / 默认主色，错误类停留更久并立即播报；
+    //   - ask：返回 Promise，确认类 resolve(true/false)，输入类 resolve(string/null)。
+    const UI_STYLE_ID = "cdmp-shared-ui-style";
+    const UI_CSS = [
+        ".cdmp-toast{position:fixed;right:22px;bottom:22px;z-index:9999;max-width:min(380px,calc(100vw - 24px));",
+        "padding:11px 16px;border-radius:8px;font-size:13px;line-height:1.5;color:var(--text,#e6e8ef);",
+        "background:var(--surface-2,var(--surface,#1f2330));border:1px solid var(--border,#2a3042);",
+        "border-left:3px solid var(--accent,#5b8cff);box-shadow:0 10px 30px rgba(0,0,0,.28);",
+        "opacity:0;transform:translateY(10px);transition:opacity .2s,transform .2s;pointer-events:none;overflow-wrap:anywhere}",
+        ".cdmp-toast.show{opacity:1;transform:translateY(0)}",
+        ".cdmp-toast.ok{border-left-color:var(--success,var(--ok,#4ade80))}",
+        ".cdmp-toast.warn{border-left-color:var(--warn,#e0b341)}",
+        ".cdmp-toast.error{border-left-color:var(--danger,#ff6b6b)}",
+        "@media(max-width:560px){.cdmp-toast{left:12px;right:12px;bottom:12px;max-width:none}}",
+        ".cdmp-dlg-mask{position:fixed;inset:0;z-index:9998;background:rgba(4,6,12,.62);display:flex;align-items:center;",
+        "justify-content:center;padding:16px;animation:cdmpFade .14s ease-out}",
+        "@keyframes cdmpFade{from{opacity:0}to{opacity:1}}",
+        ".cdmp-dlg{width:min(420px,100%);background:var(--surface,#1c2030);color:var(--text,#e6e8ef);",
+        "border:1px solid var(--border,#2a3042);border-radius:12px;padding:18px 18px 14px;",
+        "box-shadow:0 18px 48px rgba(0,0,0,.42);font-size:13px;line-height:1.6;font-family:inherit}",
+        ".cdmp-dlg h4{margin:0 0 8px;font-size:15px;font-weight:600}",
+        ".cdmp-dlg p{margin:0 0 12px;color:var(--muted,#9aa3b5);white-space:pre-wrap;overflow-wrap:anywhere}",
+        ".cdmp-dlg input{width:100%;box-sizing:border-box;font:inherit;padding:8px 10px;margin:0 0 14px;",
+        "border-radius:8px;border:1px solid var(--border,#2a3042);background:var(--bg,#0f1117);",
+        "color:var(--text,#e6e8ef);outline:none}",
+        ".cdmp-dlg input:focus{border-color:var(--accent,#5b8cff);box-shadow:0 0 0 2px var(--accent-soft,rgba(91,140,255,.16))}",
+        ".cdmp-dlg-ops{display:flex;justify-content:flex-end;gap:8px}",
+        ".cdmp-dlg-ops button{font:inherit;font-size:12.5px;cursor:pointer;padding:7px 14px;border-radius:8px;",
+        "border:1px solid var(--border,#2a3042);background:var(--surface-2,var(--on,#2d3140));color:var(--text,#e6e8ef);",
+        "transition:border-color .16s,background-color .16s,filter .16s}",
+        ".cdmp-dlg-ops button:hover{border-color:var(--accent,#5b8cff)}",
+        ".cdmp-dlg-ops button:focus-visible{outline:2px solid var(--accent,#5b8cff);outline-offset:2px}",
+        ".cdmp-dlg-ops button.ok{background:var(--accent,#5b8cff);border-color:var(--accent,#5b8cff);color:#fff;font-weight:600}",
+        ".cdmp-dlg-ops button.ok:hover{filter:brightness(1.08)}",
+        ".cdmp-dlg-ops button.danger{background:var(--danger,#d64545);border-color:var(--danger,#d64545);color:#fff;font-weight:600}",
+        ".cdmp-dlg-ops button.danger:hover{filter:brightness(1.08)}"
+    ].join("");
+    function ensureUiStyle() {
+        if (typeof document === "undefined") return;
+        if (document.getElementById(UI_STYLE_ID)) return;
+        const st = document.createElement("style");
+        st.id = UI_STYLE_ID;
+        st.textContent = UI_CSS;
+        (document.head || document.documentElement).appendChild(st);
+    }
+    // 停留时长：成功短、警告中、错误最长，保证用户来得及读完错误。
+    const TOAST_MS = { ok: 2600, warn: 3600, error: 4600, "": 2600 };
+    function toast(msg, type, opts) {
+        if (typeof document === "undefined") return null;
+        ensureUiStyle();
+        const t = (type === "ok" || type === "warn" || type === "error") ? type : "";
+        let el = document.getElementById("cdmpSharedToast");
+        if (!el) {
+            el = document.createElement("div");
+            el.id = "cdmpSharedToast";
+            el.setAttribute("aria-live", "polite");
+            document.body.appendChild(el);
+        }
+        el.textContent = errText(msg == null ? "" : msg);
+        el.className = "cdmp-toast show" + (t ? " " + t : "");
+        // error / warn 用 alert 让读屏软件立即播报；成功等回落 polite status。
+        el.setAttribute("role", (t === "error" || t === "warn") ? "alert" : "status");
+        clearTimeout(el._cdmpTimer);
+        const dur = (opts && opts.duration) || TOAST_MS[t] || 2600;
+        el._cdmpTimer = setTimeout(function () { el.className = "cdmp-toast" + (t ? " " + t : ""); }, dur);
+        return el;
+    }
+    // 统一确认 / 输入弹窗。opts: {title, message, input, defaultValue, placeholder,
+    // okText, cancelText, danger}；返回 Promise，取消时输入类得 null、确认类得 false。
+    function ask(opts) {
+        opts = opts || {};
+        return new Promise(function (resolve) {
+            if (typeof document === "undefined") { resolve(null); return; }
+            ensureUiStyle();
+            const isInput = !!opts.input;
+            const mask = document.createElement("div");
+            mask.className = "cdmp-dlg-mask";
+            mask.setAttribute("role", "dialog");
+            mask.setAttribute("aria-modal", "true");
+            const box = document.createElement("div");
+            box.className = "cdmp-dlg";
+            const h = document.createElement("h4");
+            h.textContent = opts.title || "请确认";
+            box.appendChild(h);
+            if (opts.message) {
+                const p = document.createElement("p");
+                p.textContent = opts.message;
+                box.appendChild(p);
+            }
+            let input = null;
+            if (isInput) {
+                input = document.createElement("input");
+                input.type = "text";
+                input.autocomplete = "off";
+                input.spellcheck = false;
+                input.value = opts.defaultValue == null ? "" : String(opts.defaultValue);
+                if (opts.placeholder) input.placeholder = opts.placeholder;
+                input.setAttribute("aria-label", opts.title || "输入");
+                box.appendChild(input);
+            }
+            const ops = document.createElement("div");
+            ops.className = "cdmp-dlg-ops";
+            const cancel = document.createElement("button");
+            cancel.type = "button";
+            cancel.textContent = opts.cancelText || "取消";
+            const ok = document.createElement("button");
+            ok.type = "button";
+            ok.className = opts.danger ? "danger" : "ok";
+            ok.textContent = opts.okText || "确定";
+            ops.appendChild(cancel);
+            ops.appendChild(ok);
+            box.appendChild(ops);
+            mask.appendChild(box);
+            let done = false;
+            function finish(val) {
+                if (done) return;
+                done = true;
+                document.removeEventListener("keydown", onKey, true);
+                if (mask.parentNode) mask.parentNode.removeChild(mask);
+                resolve(val);
+            }
+            function submit() { finish(isInput ? input.value : true); }
+            function cancelFn() { finish(isInput ? null : false); }
+            // Esc 取消；Enter 确认（危险确认默认聚焦取消键，回车不会误执行删除）。
+            function onKey(e) {
+                if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancelFn(); return; }
+                if (e.key === "Enter") {
+                    // 焦点在取消键时回车取消（危险确认默认聚焦取消，避免误操作）
+                    e.preventDefault();
+                    if (e.target === cancel) cancelFn(); else submit();
+                    return;
+                }
+                if (e.key === "Tab") {
+                    const list = input ? [input, cancel, ok] : [cancel, ok];
+                    const i = list.indexOf(document.activeElement);
+                    e.preventDefault();
+                    list[(i + (e.shiftKey ? -1 : 1) + list.length) % list.length].focus();
+                }
+            }
+            cancel.onclick = cancelFn;
+            ok.onclick = submit;
+            mask.addEventListener("mousedown", function (e) { if (e.target === mask) cancelFn(); });
+            document.addEventListener("keydown", onKey, true);
+            document.body.appendChild(mask);
+            try { (input || (opts.danger ? cancel : ok)).focus(); } catch (e) {}
+            if (input) { try { input.select(); } catch (e) {} }
+        });
+    }
+
     return {
         esc: esc, jsArg: jsArg, authHeaders: authHeaders, errText: errText,
         ticketValid: ticketValid, keyQuery: keyQuery,
@@ -247,5 +400,6 @@ window.CDMP_SHARED = (function () {
         requestJson: requestJson,
         registerTimer: registerTimer, clearTimers: clearTimers,
         onVisibleInterval: onVisibleInterval,
+        toast: toast, ask: ask,
     };
 })();

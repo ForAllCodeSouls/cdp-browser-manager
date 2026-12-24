@@ -71,3 +71,34 @@ html[data-theme="mint"] {
     --radius: 10px;
     --scroll-thumb: #a9d4c6; --scroll-thumb-hover: #86bfae; --scroll-track: transparent;
 }
+
+/* ============================================================================
+   独立页面通用：一键深/浅切换按钮 + 主题切换时的短暂颜色过渡。
+   - 按钮只负责外观；点击行为与 aria-pressed 由 theme-init.js 的 toggleDarkLight 管理。
+   - theme-anim 只由 theme-init.js 在切换瞬间挂上约 280ms，平时不启用通配过渡，
+     避免影响悬停/展开等既有动画与性能。
+   ============================================================================ */
+.theme-tgl {
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    min-width: 28px; min-height: 26px; padding: 3px 7px; cursor: pointer;
+    background: var(--on, transparent); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; font: inherit; line-height: 1; flex: none;
+    transition: border-color .16s ease, color .16s ease, background-color .16s ease;
+}
+.theme-tgl:hover { border-color: var(--accent); color: var(--accent); }
+.theme-tgl:active { transform: scale(.96); }
+.theme-tgl:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.theme-tgl svg { display: block; pointer-events: none; }
+/* 键盘可达性：独立页面所有原生交互控件统一焦点环 */
+:where(button, select, input, textarea, a[href], [tabindex]):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+@media (prefers-reduced-motion: no-preference) {
+    html.theme-anim *,
+    html.theme-anim *::before,
+    html.theme-anim *::after {
+        transition: background-color .22s ease, color .22s ease, border-color .22s ease,
+                    fill .22s ease, stroke .22s ease, box-shadow .22s ease !important;
+    }
+}
