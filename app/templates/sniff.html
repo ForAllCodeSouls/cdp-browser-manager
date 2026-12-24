@@ -154,6 +154,7 @@
     <button id="btnToggle" type="button" class="primary" data-i18n="暂停采集">暂停采集</button>
     <button id="btnClear" type="button" data-i18n="清空">清空</button>
     <button id="btnExport" type="button" data-i18n="导出 CSV">导出 CSV</button>
+    <button id="btnExportHar" type="button" data-i18n="导出 HAR" title="导出 HAR 1.2（可在 Chrome DevTools / Playwright Trace Viewer 打开）">导出 HAR</button>
     <button id="btnFilter" type="button" data-i18n="过滤规则">过滤规则</button>
     <span class="spacer"></span>
     <button id="btnBack" type="button" data-i18n="返回面板">返回面板</button>
@@ -245,6 +246,8 @@
         <div class="detail-panel" id="detailPanel">
             <div class="dhead">
                 <span class="u" id="detailUrl"></span>
+                <button id="btnCopyDetail" type="button" data-i18n="复制" title="复制当前详情文本">复制</button>
+                <button id="btnDownloadDetail" type="button" data-i18n="下载" title="下载当前详情文本">下载</button>
                 <button id="btnDetailClose" type="button" data-i18n="关闭">关闭</button>
             </div>
             <div class="detail-tabs">

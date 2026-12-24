@@ -5,6 +5,7 @@
 """
 import sys
 import unittest
+from unittest import mock
 
 import app.main  # noqa: F401 —— 触发 core 注册与 bind_core_deps
 from app import global_capture_core as g
@@ -409,6 +410,142 @@ class SniffPrivacyTests(unittest.TestCase):
         self.assertEqual(payload["req_headers"]["Authorization"], "***")
         self.assertIn("hidden", payload)
 
+
+
+class HarExportTests(unittest.TestCase):
+    """HAR 1.2 导出：标准结构、脱敏、筛选与隐藏语义、截断上限、布尔参数解析。"""
+
+    def setUp(self):
+        with g._RECORD_LOCK:
+            g._RECORDS.clear()
+            g._PENDING.clear()
+        g._SEQ[0] = 0
+        g._save_filters(g.default_filters())
+
+    def tearDown(self):
+        self.setUp()
+
+    def _add(self, url, **kw):
+        with g._RECORD_LOCK:
+            g._SEQ[0] += 1
+            rec = _make_rec(g._SEQ[0], url, **kw)
+            g._RECORDS.append(rec)
+            return rec
+
+    def test_empty_har_is_valid(self):
+        har = g.build_har({})
+        self.assertEqual(har["log"]["version"], "1.2")
+        self.assertEqual(har["log"]["creator"]["name"], "CDP Browser Manager")
+        self.assertEqual(har["log"]["entries"], [])
+        self.assertEqual(har["log"]["pages"], [])
+        self.assertEqual(har["log"]["_truncated"], 0)
+
+    def test_basic_entry_structure(self):
+        rec = self._add("https://a.com/api?x=1&y=", typ="xhr", method="POST", status=201,
+                        sid="s1", tid="t1", title="首页")
+        rec["mime"] = "application/json"
+        rec["size"] = 321
+        rec["duration_ms"] = 45
+        rec["resp_headers"] = {"Content-Type": "application/json"}
+        har = g.build_har({})
+        log = har["log"]
+        self.assertEqual(len(log["pages"]), 1)
+        self.assertEqual(log["pages"][0]["id"], "s1:t1")
+        self.assertEqual(log["pages"][0]["title"], "首页")
+        self.assertEqual(len(log["entries"]), 1)
+        e = log["entries"][0]
+        self.assertEqual(e["pageref"], "s1:t1")
+        self.assertTrue(e["startedDateTime"].endswith("Z"))
+        self.assertEqual(e["time"], 45)
+        self.assertEqual(e["request"]["method"], "POST")
+        self.assertEqual(e["request"]["url"], "https://a.com/api?x=1&y=")
+        self.assertIn({"name": "Host", "value": "a.com"}, e["request"]["headers"])
+        self.assertEqual(e["request"]["queryString"],
+                         [{"name": "x", "value": "1"}, {"name": "y", "value": ""}])
+        self.assertEqual(e["response"]["status"], 201)
+        self.assertEqual(e["response"]["content"]["size"], 321)
+        self.assertEqual(e["response"]["content"]["mimeType"], "application/json")
+        self.assertEqual(e["timings"]["wait"], 45)
+        self.assertEqual(e["_resourceType"], "xhr")
+        self.assertEqual(e["_sid"], "s1")
+        self.assertEqual(e["_tid"], "t1")
+
+    def test_pages_grouped_by_sid_tid(self):
+        self._add("https://a.com/1", sid="s1", tid="t1")
+        self._add("https://a.com/2", sid="s1", tid="t2")
+        self._add("https://a.com/3", sid="s1", tid="t1")
+        har = g.build_har({})
+        self.assertEqual(len(har["log"]["pages"]), 2)
+        self.assertEqual(len(har["log"]["entries"]), 3)
+
+    def test_headers_redacted_by_default_and_toggleable(self):
+        rec = self._add("https://a.com/secret")
+        rec["req_headers"] = {"Host": "a.com", "Authorization": "Bearer tok-123"}
+        rec["resp_headers"] = {"Set-Cookie": "sid=abc", "Content-Type": "text/plain"}
+        har = g.build_har({})
+        hdrs = {h["name"]: h["value"] for h in har["log"]["entries"][0]["request"]["headers"]}
+        self.assertEqual(hdrs["Authorization"], "***")
+        rh = {h["name"]: h["value"] for h in har["log"]["entries"][0]["response"]["headers"]}
+        self.assertEqual(rh["Set-Cookie"], "***")
+        self.assertEqual(hdrs["Host"], "a.com")
+        # 关闭脱敏后导出原始值
+        f = dict(g.default_filters())
+        f["redact_headers"] = False
+        g._save_filters(f)
+        har = g.build_har({})
+        hdrs = {h["name"]: h["value"] for h in har["log"]["entries"][0]["request"]["headers"]}
+        self.assertEqual(hdrs["Authorization"], "Bearer tok-123")
+
+    def test_hidden_rule_and_include_hidden(self):
+        self._add("https://a.com/app.js", typ="script")
+        self._add("https://a.com/logo.png", typ="image")
+        f = dict(g.default_filters())
+        f["hide_types"] = ["image"]
+        g._save_filters(f)
+        har = g.build_har({})
+        self.assertEqual(len(har["log"]["entries"]), 1)
+        self.assertEqual(har["log"]["entries"][0]["request"]["url"], "https://a.com/app.js")
+        # include_hidden 字符串 "1" 才导出隐藏项；"0" / 空 均不导出
+        har = g.build_har({"include_hidden": "1"})
+        self.assertEqual(len(har["log"]["entries"]), 2)
+        har = g.build_har({"include_hidden": "0"})
+        self.assertEqual(len(har["log"]["entries"]), 1)
+
+    def test_query_filters_apply(self):
+        self._add("https://a.com/1.js", typ="script", method="GET", status=200)
+        self._add("https://b.com/login", typ="xhr", method="POST", status=401)
+        self.assertEqual(len(g.build_har({"type": "xhr"})["log"]["entries"]), 1)
+        self.assertEqual(len(g.build_har({"method": "post"})["log"]["entries"]), 1)
+        self.assertEqual(len(g.build_har({"status": "4xx"})["log"]["entries"]), 1)
+        self.assertEqual(len(g.build_har({"q": "login"})["log"]["entries"]), 1)
+        self.assertEqual(len(g.build_har({"sid": "zzz"})["log"]["entries"]), 0)
+
+    def test_truncation_cap(self):
+        for i in range(5):
+            self._add("https://a.com/%d" % i)
+        with mock.patch.object(g, "HAR_MAX_ENTRIES", 2):
+            har = g.build_har({})
+        self.assertEqual(len(har["log"]["entries"]), 2)
+        self.assertEqual(har["log"]["_total"], 5)
+        self.assertEqual(har["log"]["_truncated"], 3)
+
+    def test_truthy_and_query_rows_include_hidden_string(self):
+        self.assertFalse(g._truthy("0"))
+        self.assertFalse(g._truthy("false"))
+        self.assertFalse(g._truthy(None))
+        self.assertTrue(g._truthy("1"))
+        self.assertTrue(g._truthy(True))
+        self.assertTrue(g._truthy(1))
+        self._add("https://a.com/a.js", typ="script")
+        self._add("https://a.com/b.png", typ="image")
+        f = dict(g.default_filters())
+        f["hide_types"] = ["image"]
+        g._save_filters(f)
+        # 修复：字符串 "0" 不再被 bool() 误判为显示隐藏项
+        self.assertEqual(g.query_rows({"include_hidden": "0"})["returned"], 1)
+        self.assertEqual(g.query_rows({"include_hidden": "1"})["returned"], 2)
+        self.assertEqual(g.query_rows({"include_hidden": 0})["returned"], 1)
+        self.assertEqual(g.query_rows({"include_hidden": True})["returned"], 2)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,0 +1,8 @@
+feat: 第三轮迭代——HAR 1.2 导出 + WS 帧合批渲染 + 详情 JSON 美化与复制下载
+
+- 新增 build_har(q) 与 GET /api/sniff/har：按当前筛选条件导出标准 HAR 1.2（pages/entries/queryString/timings），遵循过滤规则与敏感头脱敏，条数上限 SNIFF_HAR_MAX_ENTRIES(2000)，响应体不内联
+- /sniff 顶栏新增「导出 HAR」按钮；详情标题栏新增「复制」「下载」；内容 tab 对 JSON 自动缩进
+- WS row/row_update 状态同步更新、DOM 重建按 16ms 合批（突发请求不再逐帧重建表格）
+- 修复 query_rows 的 include_hidden 字符串 "0" 被 bool() 误判为真的缺陷，新增 _truthy 统一解析
+- 测试：新增 HarExportTests（8 项），test_sniff_ui 68→80 项；Python 841 通过/7 跳过，前端全套 0 失败
+- 文档：新增 CHANGELOG-第三轮-HAR导出与帧合批.md，同步 README / 功能说明 / 抓包对比 / 路线图状态

@@ -51,6 +51,8 @@ function makeDom(statusObj) {
       };
       w.URL.createObjectURL = () => "blob:test";
       w.URL.revokeObjectURL = () => {};
+      w.__anchorClicks = [];
+      w.HTMLAnchorElement.prototype.click = function () { w.__anchorClicks.push({ download: this.download, href: this.href }); };
       w.alert = () => {};
       w.open = () => ({});
       w.__fetchCalls = [];
@@ -64,6 +66,7 @@ function makeDom(statusObj) {
         else if (u.indexOf("/api/sniff/filters") >= 0 && options && options.method === "POST") data = { filters: {} };
         else if (u.indexOf("/api/sniff/clear") >= 0) data = { cleared: 3 };
         else if (u.indexOf("/api/sniff/enable") >= 0) data = { enabled: true };
+        else if (u.indexOf("/api/sniff/har") >= 0) data = { log: { version: "1.2", pages: [], entries: [] } };
         return { ok: true, status: 200, json: async () => data };
       };
       w.setInterval = () => 0;
@@ -137,6 +140,7 @@ function pushSnapshot(w) {
     const w = makeDom();
     pushSnapshot(w);
     w.__wsInstances[0].emit({ type: "row", data: Object.assign({}, sampleRows()[0], { seq: 4, url: "https://new.com/x" }) });
+    await sleep(30); // WS 帧按 16ms 合批渲染
     eq(w.document.querySelectorAll("#reqBody tr").length, 4, "row 增量后 4 行");
     w.__wsInstances[0].emit({ type: "cleared", data: { count: 4 } });
     eq(w.document.querySelectorAll("#reqBody tr").length, 0, "cleared 后 0 行");
@@ -150,14 +154,17 @@ function pushSnapshot(w) {
     pushSnapshot(w);
     const base = Object.assign({}, sampleRows()[0], { seq: 5, url: "https://new.com/a.js", type: "script", hidden: false });
     w.__wsInstances[0].emit({ type: "row", data: base });
+    await sleep(30);
     eq(w.document.querySelectorAll("#reqBody tr").length, 4, "新骨架行入列");
     // 完成帧带状态/大小/耗时，按 seq 合并而非追加
     w.__wsInstances[0].emit({ type: "row_update", data: Object.assign({}, base, { status: 200, size: 2048, duration_ms: 42 }) });
+    await sleep(30);
     eq(w.document.querySelectorAll("#reqBody tr").length, 4, "row_update 不产生重复行");
     const cell = w.document.querySelector('#reqBody tr[data-seq="5"] .s');
     ok(cell && cell.textContent.indexOf("200") >= 0, "row_update 后状态显示 200");
     // 隐藏行：计入「已隐藏」但不进列表
     w.__wsInstances[0].emit({ type: "row", data: Object.assign({}, base, { seq: 6, url: "https://new.com/x.png", type: "image", hidden: true }) });
+    await sleep(30);
     eq(w.document.querySelectorAll("#reqBody tr").length, 4, "hidden 行不进列表");
     ok(w.document.getElementById("stats").textContent.indexOf("已隐藏") >= 0, "统计条仍含已隐藏");
     eq(w.__errs.length, 0, "row_update/hidden 无异常");
@@ -171,6 +178,7 @@ function pushSnapshot(w) {
     const row = Object.assign({}, sampleRows()[0], { seq: 9, url: "https://dup.com/" });
     w.__wsInstances[0].emit({ type: "row", data: row });
     w.__wsInstances[0].emit({ type: "row", data: Object.assign({}, row, { url: "https://dup.com/final" }) });
+    await sleep(30);
     eq(w.document.querySelectorAll("#reqBody tr").length, 4, "同 seq 两帧只保留 1 行");
     // 「总请求」= 快照 3 + 实时 1 = 4，不应因重复帧变成 5
     const stats = w.document.getElementById("stats").textContent;
@@ -263,6 +271,70 @@ function pushSnapshot(w) {
     const post = w.__fetchCalls.filter(c => c.url.indexOf("/api/sniff/filters") >= 0 && c.options && c.options.method === "POST").pop();
     ok(!!post && String(post.options.body).indexOf('"redact_headers":true') >= 0, "保存规则携带 redact_headers 开关");
     eq(w.__errs.length, 0, "脱敏开关无异常");
+    w.close();
+  }
+
+  console.log("[HAR] 导出按钮与请求参数");
+  {
+    const w = makeDom();
+    pushSnapshot(w);
+    const btn = w.document.getElementById("btnExportHar");
+    ok(!!btn, "存在 #btnExportHar 导出 HAR 按钮");
+    w.document.getElementById("fType").value = "xhr";
+    btn.click();
+    await sleep(30);
+    const call = w.__fetchCalls.filter(c => c.url.indexOf("/api/sniff/har") >= 0).pop();
+    ok(!!call, "点击后请求 /api/sniff/har");
+    ok(call && call.url.indexOf("type=xhr") >= 0, "HAR 导出携带当前筛选条件");
+    const dl = w.__anchorClicks.filter(x => String(x.download).endsWith(".har")).pop();
+    ok(!!dl, "触发 .har 文件下载");
+    eq(w.__errs.length, 0, "HAR 导出无异常");
+    w.close();
+  }
+
+  console.log("[详情] JSON 美化 / 复制 / 下载");
+  {
+    const w = makeDom();
+    // 让 /body 返回可解析 JSON
+    const origFetch = w.fetch;
+    w.fetch = async (url, options) => {
+      const u = String(url);
+      w.__fetchCalls.push({ url: u, options: options || {} });
+      if (u.indexOf("/api/sniff/body/") >= 0) {
+        return { ok: true, status: 200, json: async () => ({ seq: 1, request: "", response: '{"a":1,"b":[2,3]}', error: "" }) };
+      }
+      if (u.indexOf("/api/sniff/status") >= 0) return { ok: true, status: 200, json: async () => ({ enabled: true, subscriptions: 1 }) };
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+    let copied = "";
+    Object.defineProperty(w.navigator, "clipboard", { value: { writeText: async (t) => { copied = t; } }, configurable: true });
+    pushSnapshot(w);
+    w.__sniff.select(1);
+    w.document.querySelector('.detail-tabs button[data-tab="body"]').click();
+    await sleep(40);
+    const body = w.document.getElementById("detailBody").textContent;
+    ok(body.indexOf('"a": 1') >= 0, "响应 JSON 自动缩进展示");
+    w.document.getElementById("btnCopyDetail").click();
+    await sleep(10);
+    ok(copied.indexOf('"a": 1') >= 0, "复制按钮写入当前详情文本");
+    ok(w.document.getElementById("btnCopyDetail").textContent === "已复制", "复制后按钮回显已复制");
+    w.document.getElementById("btnDownloadDetail").click();
+    const dl2 = w.__anchorClicks.filter(x => String(x.download).indexOf("sniff-detail-1") >= 0).pop();
+    ok(!!dl2, "下载按钮导出详情文本文件");
+    eq(w.__errs.length, 0, "详情复制下载无异常");
+    w.close();
+  }
+
+  console.log("[WS] 突发帧合批渲染");
+  {
+    const w = makeDom();
+    pushSnapshot(w);
+    for (let i = 10; i < 30; i++) {
+      w.__wsInstances[0].emit({ type: "row", data: Object.assign({}, sampleRows()[0], { seq: i, url: "https://burst.com/" + i }) });
+    }
+    await sleep(40);
+    eq(w.document.querySelectorAll("#reqBody tr").length, 23, "20 条突发帧全部入列（合并渲染）");
+    eq(w.__errs.length, 0, "突发帧无异常");
     w.close();
   }
 

@@ -612,4 +612,8 @@ Object.assign(I18N, {
     "敏感头脱敏（Authorization / Cookie 等显示为 ***）": {en:"Redact sensitive headers (Authorization / Cookie shown as ***)", ja:"機密ヘッダーをマスク（Authorization / Cookie などは *** 表示）"},
     "个实例退避中": {en:"instances backing off", ja:"インスタンスがバックオフ中"},
     "被隐藏的请求不计入列表，但会计入顶部统计与「已隐藏」计数；敏感头脱敏默认开启，关闭后可见原始 Authorization / Cookie。": {en:"Hidden requests are excluded from the list but still counted in the stats and the Hidden counter. Sensitive-header redaction is on by default; turn it off to see raw Authorization / Cookie values.", ja:"非表示のリクエストは一覧に出ませんが、上部統計と「非表示」件数には含まれます。機密ヘッダーのマスクは既定で有効で、オフにすると元の Authorization / Cookie が表示されます。"},
+
+    // 全局抓包：HAR 导出（「复制 / 下载 / 已复制 / 复制失败」已有词条）
+    "导出 HAR": {en:"Export HAR", ja:"HAR エクスポート"},
+    "导出 HAR 失败: ": {en:"Export HAR failed: ", ja:"HAR エクスポート失敗: "},
 });

@@ -44,6 +44,8 @@
     let ws = null, retryTimer = null;
     let limit = 200;
     let hiddenSeqs = new Set(); // 实时推送中已计入「已隐藏」计数的 seq（避免重复计数）
+    let detailText = "";      // 当前详情面板文本（复制/下载用）
+    let renderScheduled = false; // WS 突发帧合并：16ms 内的多条 row/row_update 只渲染一次
 
     // ---------- 状态 ----------
     function setEngine(on, detail) {
@@ -109,7 +111,7 @@
         // hidden 状态可能随响应到达而变化（如按 4xx 隐藏），据此同步计数。
         if (row.hidden && !wasHidden) { statsNow.filtered += 1; hiddenSeqs.add(row.seq); }
         else if (!row.hidden && wasHidden) { statsNow.filtered = Math.max(0, statsNow.filtered - 1); hiddenSeqs.delete(row.seq); }
-        render();
+        scheduleRender();
     }
     function onRow(row) { upsertRow(row); }
     function onRowUpdate(row) { upsertRow(row); }
@@ -174,6 +176,12 @@
     }
 
     // ---------- 渲染 ----------
+    // 批处理：突发 3000 条 row/row_update 时只合并成每 16ms 一次 DOM 重建，降低主线程与 WS 接收竞争
+    function scheduleRender() {
+        if (renderScheduled) return;
+        renderScheduled = true;
+        setTimeout(function () { renderScheduled = false; render(); }, 16);
+    }
     function render() {
         const p = clientParams();
         const shown = allRows.filter(function (r) { return filterLocal(r, p); });
@@ -241,8 +249,17 @@
         $("detailUrl").textContent = r.url;
         renderDetail(r);
     }
+    function setDetail(text) {
+        detailText = text;
+        $("detailBody").textContent = text;
+    }
+    function prettyMaybe(text) {
+        // JSON 响应自动缩进展示（解析失败原样返回，不影响非 JSON / 截断内容）
+        const t = String(text || "").trim();
+        if (t.length < 2 || (t[0] !== "{" && t[0] !== "[")) return text;
+        try { return JSON.stringify(JSON.parse(t), null, 2); } catch (e) { return text; }
+    }
     function renderDetail(r) {
-        const box = $("detailBody");
         if (detailTab === "overview") {
             const lines = [
                 ["URL", r.url],
@@ -257,21 +274,21 @@
                 [tr("SID"), r.sid], [tr("标签 ID"), r.tid],
             ];
             if (r.failed) lines.push([tr("失败"), r.failed]);
-            box.textContent = lines.map(function (x) { return x[0] + ": " + x[1]; }).join("\n");
+            setDetail(lines.map(function (x) { return x[0] + ": " + x[1]; }).join("\n"));
         } else if (detailTab === "reqh") {
-            box.textContent = headersText(r.req_headers);
+            setDetail(headersText(r.req_headers));
         } else if (detailTab === "resh") {
-            box.textContent = headersText(r.resp_headers);
+            setDetail(headersText(r.resp_headers));
         } else if (detailTab === "body") {
-            box.textContent = tr("加载中…");
+            setDetail(tr("加载中…"));
             api("/api/sniff/body/" + r.seq, {}, 15000).then(function (d) {
                 if (selectedSeq !== r.seq || detailTab !== "body") return;
                 let out = "";
                 if (d.error) out += "[error] " + d.error + "\n";
-                out += "----- REQUEST -----\n" + (d.request || "[empty]");
-                out += "\n----- RESPONSE -----\n" + (d.response || "[empty]");
-                box.textContent = out.slice(0, 200000);
-            }).catch(function (e) { box.textContent = tr("加载失败: ") + e.message; });
+                out += "----- REQUEST -----\n" + (d.request ? prettyMaybe(d.request) : "[empty]");
+                out += "\n----- RESPONSE -----\n" + (d.response ? prettyMaybe(d.response) : "[empty]");
+                setDetail(out.slice(0, 200000));
+            }).catch(function (e) { setDetail(tr("加载失败: ") + e.message); });
         }
     }
     function headersText(h) {
@@ -333,6 +350,59 @@
     }
 
     // ---------- 导出 ----------
+    function downloadText(name, text, mime) {
+        const blob = new Blob([text], { type: mime || "text/plain;charset=utf-8" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = name;
+        a.click();
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+    }
+    function fallbackCopy(text) {
+        try {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.style.position = "fixed";
+            ta.style.left = "-9999px";
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = document.execCommand && document.execCommand("copy");
+            document.body.removeChild(ta);
+            return !!ok;
+        } catch (e) { return false; }
+    }
+    function copyDetail() {
+        const b = $("btnCopyDetail");
+        const text = detailText || "";
+        const old = tr("复制");
+        function done(okFlag) {
+            if (!b) return;
+            b.textContent = okFlag ? tr("已复制") : tr("复制失败");
+            setTimeout(function () { b.textContent = old; }, 1200);
+        }
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(fallbackCopy(text)); });
+            } else {
+                done(fallbackCopy(text));
+            }
+        } catch (e) { done(false); }
+    }
+    function downloadDetail() {
+        const r = allRows.find(function (x) { return x.seq === selectedSeq; });
+        const seq = r ? r.seq : "detail";
+        downloadText("sniff-detail-" + seq + ".txt", detailText || "");
+    }
+    async function exportHar() {
+        // HAR 1.2：复用当前筛选条件（与服务端 /api/sniff/har 同参），由后端统一脱敏后返回 JSON
+        const p = clientParams();
+        const qs = new URLSearchParams();
+        Object.keys(p).forEach(function (k) { if (p[k] !== "" && p[k] != null) qs.set(k, p[k]); });
+        try {
+            const har = await api("/api/sniff/har?" + qs.toString(), {}, 30000);
+            downloadText("sniff-" + Date.now() + ".har", JSON.stringify(har, null, 2), "application/json");
+        } catch (e) { alert(tr("导出 HAR 失败: ") + e.message); }
+    }
     function exportCsv() {
         const p = clientParams();
         const shown = allRows.filter(function (r) { return filterLocal(r, p); });
@@ -402,6 +472,9 @@
             await doClear();
         };
         $("btnExport").onclick = exportCsv;
+        if ($("btnExportHar")) $("btnExportHar").onclick = exportHar;
+        if ($("btnCopyDetail")) $("btnCopyDetail").onclick = copyDetail;
+        if ($("btnDownloadDetail")) $("btnDownloadDetail").onclick = downloadDetail;
         // 筛选即时生效（本地 render），后台再刷新一次服务端统计与数据。
         $("btnApply").onclick = function () { render(); refreshFromServer(); };
         $("btnReset").onclick = function () {

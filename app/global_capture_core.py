@@ -94,6 +94,9 @@ BODY_MAX_CHARS = _env_int("SNIFF_BODY_MAX_CHARS", 128 * 1024, 1024, 4 * 1024 * 1
 MAX_URL = 2048
 MAX_HEADER = 4096
 MAX_HEADERS_BYTES = 8 * 1024   # 单条记录请求头/响应头合计上限，防畸形头撑大记录
+# HAR 1.2 导出：单次最多导出的条目数（环形缓冲默认上限 1000，可调高 RING_MAX）
+HAR_MAX_ENTRIES = _env_int("SNIFF_HAR_MAX_ENTRIES", 2000, 50, 20000)
+HAR_CREATOR = {"name": "CDP Browser Manager", "version": "1.0"}
 
 # 敏感头（不区分大小写）：默认在对外输出（API / WS / 导出）时掩码为 ***。
 SENSITIVE_HEADERS = (
@@ -121,6 +124,17 @@ def _filter_path():
     # 兜底：与 store_core 的数据目录一致
     root = getattr(_m(), "DATA_DIR", None)
     return (Path(root) / "sniff_filters.json") if root else Path("sniff_filters.json")
+
+
+def _truthy(v) -> bool:
+    """把查询串/JSON 里的布尔值统一解析：字符串 "0" / "false" 视为假（bool("0") 为真会误判）。"""
+    if isinstance(v, bool):
+        return v
+    if v is None:
+        return False
+    if isinstance(v, (int, float)):
+        return v != 0
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
 
 
 def default_filters() -> dict:
@@ -999,7 +1013,7 @@ def query_rows(q: dict) -> dict:
     rtype = str(q.get("type") or "").strip()
     status = str(q.get("status") or "").strip()
     method = str(q.get("method") or "").strip().upper()
-    include_hidden = bool(q.get("include_hidden"))
+    include_hidden = _truthy(q.get("include_hidden"))
     limit = min(max(int(q.get("limit") or 200), 1), 1000)
     offset = max(int(q.get("offset") or 0), 0)
 
@@ -1071,6 +1085,147 @@ def query_rows(q: dict) -> dict:
         "filters": filters,
     }
 
+
+def _iso_utc(ms) -> str:
+    """毫秒时间戳 → ISO 8601 UTC 字符串（带毫秒）。"""
+    from datetime import datetime, timezone
+    try:
+        dt = datetime.fromtimestamp(float(ms) / 1000.0, tz=timezone.utc)
+    except Exception:
+        dt = datetime.now(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + ("%03d" % (dt.microsecond // 1000)) + "Z"
+
+
+def _har_headers(hdrs) -> list:
+    if not isinstance(hdrs, dict):
+        return []
+    return [{"name": str(k), "value": str(v)} for k, v in hdrs.items()]
+
+
+def _har_query_string(url: str) -> list:
+    from urllib.parse import urlsplit, parse_qsl
+    try:
+        q = urlsplit(url).query
+        if not q:
+            return []
+        return [{"name": k, "value": v} for k, v in parse_qsl(q, keep_blank_values=True)]
+    except Exception:
+        return []
+
+
+def build_har(q: dict | None = None) -> dict:
+    """按标准 HAR 1.2 结构导出当前筛选命中的记录（只读）。
+
+    * 筛选条件与 query_rows 一致（sid/tid/type/status/method/q/include_hidden），
+      同样遵循「过滤规则隐藏但计数」：默认不导出隐藏项，include_hidden=1 时导出。
+    * 头值遵循敏感头脱敏开关（默认开启）；HAR 输出中 Authorization/Cookie 为 ***。
+    * 响应体不内联（content 仅给 size/mimeType），避免大响应撑爆导出文件。
+    * 条目上限 HAR_MAX_ENTRIES，超出截断并在 log._truncated 标记数量。
+    """
+    q = q or {}
+    filters = _load_filters()
+    regex = _compile_regex(filters.get("hide_regex", ""))
+    sid = str(q.get("sid") or "").strip()
+    tid = str(q.get("tid") or "").strip()
+    kw = str(q.get("q") or "").strip().lower()
+    rtype = str(q.get("type") or "").strip()
+    status = str(q.get("status") or "").strip()
+    method = str(q.get("method") or "").strip().upper()
+    include_hidden = _truthy(q.get("include_hidden"))
+
+    with _RECORD_LOCK:
+        snapshot = list(_RECORDS)
+
+    matched = []
+    for rec in snapshot:
+        if sid and rec.get("sid") != sid:
+            continue
+        if tid and rec.get("tid") != tid:
+            continue
+        if rtype and rec.get("type") != rtype:
+            continue
+        if method and str(rec.get("method", "")).upper() != method:
+            continue
+        if status:
+            st_num = int(rec.get("status") or 0)
+            if not _status_hidden(st_num, [status]) and str(st_num) != status:
+                continue
+        if kw:
+            hay = (rec.get("url", "") + " " + rec.get("tab_title", "")).lower()
+            if kw not in hay:
+                continue
+        if _is_hidden(rec, filters, regex):
+            if not include_hidden:
+                continue
+        if not _passes_only(rec, filters):
+            continue
+        matched.append(rec)
+
+    redact = bool(filters.get("redact_headers", True))
+    truncated = max(0, len(matched) - HAR_MAX_ENTRIES)
+    pages = {}
+    entries = []
+    for rec in matched[:HAR_MAX_ENTRIES]:
+        pub = _public(rec, redact=redact)
+        page_id = str(rec.get("sid") or "") + ":" + str(rec.get("tid") or "")
+        started = _iso_utc(rec.get("ts") or 0)
+        dur = max(0, int(rec.get("duration_ms") or 0))
+        pg = pages.get(page_id)
+        if pg is None:
+            pages[page_id] = {
+                "startedDateTime": started,
+                "id": page_id,
+                "title": rec.get("tab_title") or rec.get("tab_url") or page_id,
+                "pageTimings": {"onContentLoad": -1, "onLoad": -1},
+            }
+        elif started < pg["startedDateTime"]:
+            pg["startedDateTime"] = started
+        size = int(rec.get("size") or 0)
+        entries.append({
+            "startedDateTime": started,
+            "time": dur,
+            "request": {
+                "method": rec.get("method") or "GET",
+                "url": rec.get("url") or "",
+                "httpVersion": "HTTP/1.1",
+                "cookies": [],
+                "headers": _har_headers(pub.get("req_headers")),
+                "queryString": _har_query_string(rec.get("url") or ""),
+                "headersSize": -1,
+                "bodySize": -1,
+            },
+            "response": {
+                "status": int(rec.get("status") or 0),
+                "statusText": rec.get("status_text") or "",
+                "httpVersion": "HTTP/1.1",
+                "cookies": [],
+                "headers": _har_headers(pub.get("resp_headers")),
+                "content": {"size": size, "mimeType": rec.get("mime") or "x-unknown"},
+                "redirectURL": "",
+                "headersSize": -1,
+                "bodySize": size,
+            },
+            "cache": {},
+            "timings": {"send": 0, "wait": dur, "receive": 0},
+            "pageref": page_id,
+            "_resourceType": rec.get("type") or "other",
+            "_inst": pub.get("inst") or "",
+            "_sid": rec.get("sid") or "",
+            "_tid": rec.get("tid") or "",
+            "_failed": rec.get("failed") or "",
+            "_fromCache": bool(rec.get("from_cache")),
+        })
+
+    return {
+        "log": {
+            "version": "1.2",
+            "creator": dict(HAR_CREATOR),
+            "pages": list(pages.values()),
+            "entries": entries,
+            "_total": len(matched),
+            "_truncated": truncated,
+        }
+    }
 
 def clear_records() -> int:
     global _SEQ
@@ -1317,6 +1472,15 @@ def register(app):
         _broadcast("filters", {"filters": saved})
         return {"filters": saved}
 
+    @app.get("/api/sniff/har")
+    async def api_sniff_har(request: Request):
+        q = dict(request.query_params)
+        har = await _m().run_in_threadpool(build_har, q)
+        from fastapi.responses import JSONResponse
+        return JSONResponse(
+            content=har,
+            headers={"Content-Disposition": 'attachment; filename="sniff-%d.har"' % int(time.time())},
+        )
     @app.get("/api/sniff/body/{seq}")
     async def api_sniff_body(seq: int):
         return await _m().run_in_threadpool(get_body, seq)
