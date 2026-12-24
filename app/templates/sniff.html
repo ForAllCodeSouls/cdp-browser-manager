@@ -34,6 +34,8 @@
     header button.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }
     header button.danger { background: var(--danger-bg); color: var(--danger); border-color: var(--danger); font-weight: 600; }
     header .spacer { flex: 1 1 auto; }
+    header label.chk { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); white-space: nowrap; cursor: pointer; }
+    header label.chk input { padding: 0; margin: 0; width: 14px; height: 14px; }
     .state {
         font-size: 11px; padding: 3px 10px; border-radius: 999px;
         background: var(--on); color: var(--muted); white-space: nowrap;
@@ -155,6 +157,7 @@
     <button id="btnClear" type="button" data-i18n="清空">清空</button>
     <button id="btnExport" type="button" data-i18n="导出 CSV">导出 CSV</button>
     <button id="btnExportHar" type="button" data-i18n="导出 HAR" title="导出 HAR 1.2（可在 Chrome DevTools / Playwright Trace Viewer 打开）">导出 HAR</button>
+    <label class="chk" title="导出 HAR 时内联响应体与请求体（文件会变大，受条数/大小上限约束）" data-i18n-title="导出 HAR 时内联响应体与请求体（文件会变大，受条数/大小上限约束）"><input type="checkbox" id="harBodies"> <span data-i18n="含响应体">含响应体</span></label>
     <button id="btnFilter" type="button" data-i18n="过滤规则">过滤规则</button>
     <span class="spacer"></span>
     <button id="btnBack" type="button" data-i18n="返回面板">返回面板</button>

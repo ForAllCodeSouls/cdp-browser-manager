@@ -398,8 +398,11 @@
         const p = clientParams();
         const qs = new URLSearchParams();
         Object.keys(p).forEach(function (k) { if (p[k] !== "" && p[k] != null) qs.set(k, p[k]); });
+        // P1-4 第二阶段：勾选「含响应体」时请求内联请求体/响应体（服务端受限流与预算约束）
+        const withBodies = !!($("harBodies") && $("harBodies").checked);
+        if (withBodies) qs.set("bodies", "1");
         try {
-            const har = await api("/api/sniff/har?" + qs.toString(), {}, 30000);
+            const har = await api("/api/sniff/har?" + qs.toString(), {}, withBodies ? 60000 : 30000);
             downloadText("sniff-" + Date.now() + ".har", JSON.stringify(har, null, 2), "application/json");
         } catch (e) { alert(tr("导出 HAR 失败: ") + e.message); }
     }

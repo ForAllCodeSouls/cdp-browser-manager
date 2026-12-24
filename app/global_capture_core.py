@@ -97,6 +97,13 @@ MAX_HEADERS_BYTES = 8 * 1024   # 单条记录请求头/响应头合计上限，�
 # HAR 1.2 导出：单次最多导出的条目数（环形缓冲默认上限 1000，可调高 RING_MAX）
 HAR_MAX_ENTRIES = _env_int("SNIFF_HAR_MAX_ENTRIES", 2000, 50, 20000)
 HAR_CREATOR = {"name": "CDP Browser Manager", "version": "1.0"}
+# HAR 第二阶段：按需内联请求体/响应体（GET /api/sniff/har?bodies=1）。
+# 四重上限：单条字符数、总字符预算、最多内联条数、总耗时，避免导出文件与内存失控。
+HAR_BODY_MAX_CHARS = _env_int("SNIFF_HAR_BODY_MAX_CHARS", 256 * 1024, 1024, 4 * 1024 * 1024)
+HAR_BODY_BUDGET = _env_int("SNIFF_HAR_BODY_BYTES", 16 * 1024 * 1024, 256 * 1024, 128 * 1024 * 1024)
+HAR_BODY_MAX_ENTRIES = _env_int("SNIFF_HAR_BODY_MAX_ENTRIES", 300, 1, 5000)
+HAR_BODY_TIME = _env_float("SNIFF_HAR_BODY_TIME", 10.0, 1.0, 120.0)
+HAR_SKIP_BODY_TYPES = frozenset(("image", "font", "media", "websocket"))
 
 # 敏感头（不区分大小写）：默认在对外输出（API / WS / 导出）时掩码为 ***。
 SENSITIVE_HEADERS = (
@@ -1113,13 +1120,228 @@ def _har_query_string(url: str) -> list:
         return []
 
 
+def _header_value(hdrs, name: str) -> str:
+    """大小写不敏感地取请求/响应头里的某个值，取不到返回空串。"""
+    if not isinstance(hdrs, dict):
+        return ""
+    want = str(name).lower()
+    for k, v in hdrs.items():
+        if str(k).lower() == want:
+            return str(v)
+    return ""
+
+
+def _har_skip_body(rec) -> str:
+    """判断是否跳过内联响应体：失败请求或明显二进制资源，返回原因（空串=可内联）。"""
+    if rec.get("failed"):
+        return "failed"
+    if str(rec.get("type") or "").lower() in HAR_SKIP_BODY_TYPES:
+        return "binary"
+    mime = str(rec.get("mime") or "").lower()
+    if "/" in mime and mime.split("/", 1)[0] in ("image", "audio", "video", "font"):
+        return "binary"
+    return ""
+
+
+def _har_mime_text(mime: str) -> bool:
+    """按 MIME 粗判是否文本类（base64Encoded 的响应体据此决定是否解码内联）。"""
+    m = str(mime or "").lower()
+    if not m:
+        return False
+    if m.startswith(("text/", "application/json", "application/javascript",
+                     "application/xml", "application/xhtml",
+                     "application/x-www-form-urlencoded")):
+        return True
+    if m.endswith(("+json", "+xml")):
+        return True
+    return "javascript" in m or "ecmascript" in m
+
+
+def _decode_har_body(res, mime) -> tuple:
+    """规整 CDP getResponseBody / getRequestPostData 返回为 (text, usable)。
+
+    base64Encoded 为真时：能严格按 UTF-8 解码为文本的才内联（或 MIME 明确文本时容错解码）；
+    其余二进制（图片/字体/压缩包等）返回 ("", False)，由调用方标记 skipped-binary。
+    """
+    if not isinstance(res, dict):
+        return "", False
+    inner = res.get("result") if isinstance(res.get("result"), dict) else res
+    text = inner.get("body")
+    if text is None:
+        text = inner.get("postData")
+    if text is None:
+        return "", True
+    text = str(text)
+    if not inner.get("base64Encoded"):
+        return text, True
+    import base64
+    try:
+        raw = base64.b64decode(text)
+    except Exception:
+        return "", False
+    try:
+        return raw.decode("utf-8"), True
+    except UnicodeDecodeError:
+        if _har_mime_text(mime):
+            return raw.decode("utf-8", "replace"), True
+        return "", False
+
+
+def _clip_har_text(text: str, max_chars: int) -> tuple:
+    """按字符上限截断，返回 (text, 是否被截断)。"""
+    if max_chars <= 0:
+        return "", bool(text)
+    if len(text) > max_chars:
+        return text[:max_chars], True
+    return text, False
+
+
+_BODY_TRUNC_MARK = "\n…[已截断，原始 "
+
+
+def _har_fetch_body(rec, timeout=5.0) -> tuple:
+    """经原 CDP 会话取响应体，返回 (text, note)。
+
+    note: "" 成功；"unavailable" 取不到；"binary" 二进制跳过；
+    "cached_truncated" 复用详情缓存且缓存中已被截断。
+    优先复用 /api/sniff/body 写入的 _BODY_CACHE，避免同一请求重复发 CDP 命令。
+    """
+    seq = rec.get("seq")
+    cached = None
+    with _BODY_CACHE_LOCK:
+        if seq is not None and seq in _BODY_CACHE:
+            cached = _BODY_CACHE[seq]
+            _BODY_CACHE.move_to_end(seq)
+    if cached is not None:
+        txt = str(cached.get("response") or "")
+        if txt.startswith("<binary"):
+            return "", "binary"
+        if _BODY_TRUNC_MARK in txt:
+            return txt.split(_BODY_TRUNC_MARK, 1)[0], "cached_truncated"
+        if txt:
+            return txt, ""
+    try:
+        res = _send_command(rec["sid"], rec["tid"], "Network.getResponseBody",
+                            {"requestId": rec["rid"]}, timeout=timeout)
+    except Exception:
+        return "", "unavailable"
+    text, usable = _decode_har_body(res, rec.get("mime"))
+    if not usable:
+        return "", "binary"
+    return text, ""
+
+
+def _har_fetch_post(rec, timeout=5.0) -> str:
+    """取请求体（POST/PUT/PATCH 等）；优先复用详情缓存，失败静默返回空串。"""
+    seq = rec.get("seq")
+    with _BODY_CACHE_LOCK:
+        cached = _BODY_CACHE.get(seq)
+        if cached is not None and cached.get("request"):
+            _BODY_CACHE.move_to_end(seq)
+            return str(cached.get("request") or "")
+    try:
+        res = _send_command(rec["sid"], rec["tid"], "Network.getRequestPostData",
+                            {"requestId": rec["rid"]}, timeout=timeout)
+    except Exception:
+        return ""
+    text, usable = _decode_har_body(res, "")
+    return text if usable else ""
+
+
+def _inline_har_bodies(pairs, body_max: int) -> dict:
+    """为 HAR 条目按需内联响应体/请求体，受条数、单条字符数、总字符预算与总耗时四重约束。
+
+    每条目的状态写入 entry._body：
+      inlined / truncated / skipped-binary / skipped-failed /
+      unavailable / budget / limit / timeout
+    返回汇总写入 log._bodies。
+    """
+    summary = {
+        "requested": len(pairs), "max_chars": body_max,
+        "max_entries": HAR_BODY_MAX_ENTRIES, "budget_chars": HAR_BODY_BUDGET,
+    }
+    counts = {"inlined": 0, "truncated": 0, "skipped": 0, "unavailable": 0,
+              "budget": 0, "limit": 0, "timeout": 0, "chars": 0}
+    budget_left = HAR_BODY_BUDGET
+    deadline = time.time() + HAR_BODY_TIME
+    calls = 0
+    for entry, rec in pairs:
+        reason = _har_skip_body(rec)
+        if reason:
+            entry["_body"] = "skipped-" + reason
+            counts["skipped"] += 1
+            continue
+        if budget_left <= 0:
+            entry["_body"] = "budget"
+            counts["budget"] += 1
+            continue
+        if calls >= HAR_BODY_MAX_ENTRIES:
+            entry["_body"] = "limit"
+            counts["limit"] += 1
+            continue
+        remain = deadline - time.time()
+        if remain <= 0:
+            entry["_body"] = "timeout"
+            counts["timeout"] += 1
+            continue
+        calls += 1
+        timeout = max(0.5, min(5.0, remain))
+        text, note = _har_fetch_body(rec, timeout=timeout)
+        if note == "binary":
+            entry["_body"] = "skipped-binary"
+            counts["skipped"] += 1
+            continue
+        if note == "unavailable":
+            entry["_body"] = "unavailable"
+            counts["unavailable"] += 1
+            continue
+        allowed = min(body_max, budget_left)
+        clipped, cut = _clip_har_text(text, allowed)
+        truncated = cut or note == "cached_truncated"
+        content = entry["response"]["content"]
+        if clipped:
+            content["text"] = clipped
+            if int(content.get("size") or 0) <= 0:
+                content["size"] = len(text)
+            counts["chars"] += len(clipped)
+            budget_left -= len(clipped)
+        if truncated:
+            content["_truncated"] = True
+            entry["_body"] = "truncated"
+            counts["truncated"] += 1
+        else:
+            entry["_body"] = "inlined"
+            counts["inlined"] += 1
+        # 请求体：仅对可能带 body 的方法抓取，与响应体共享预算
+        method = str(rec.get("method") or "").upper()
+        if method in ("POST", "PUT", "PATCH", "DELETE") and budget_left > 0:
+            post = _har_fetch_post(rec, timeout=timeout)
+            if post:
+                pclip, pcut = _clip_har_text(post, min(body_max, budget_left))
+                if pclip:
+                    pd = {
+                        "mimeType": _header_value(rec.get("req_headers"), "content-type"),
+                        "text": pclip,
+                    }
+                    if pcut:
+                        pd["_truncated"] = True
+                    entry["request"]["postData"] = pd
+                    counts["chars"] += len(pclip)
+                    budget_left -= len(pclip)
+    summary.update(counts)
+    return summary
+
+
 def build_har(q: dict | None = None) -> dict:
     """按标准 HAR 1.2 结构导出当前筛选命中的记录（只读）。
 
     * 筛选条件与 query_rows 一致（sid/tid/type/status/method/q/include_hidden），
       同样遵循「过滤规则隐藏但计数」：默认不导出隐藏项，include_hidden=1 时导出。
     * 头值遵循敏感头脱敏开关（默认开启）；HAR 输出中 Authorization/Cookie 为 ***。
-    * 响应体不内联（content 仅给 size/mimeType），避免大响应撑爆导出文件。
+    * 默认不内联响应体（content 仅给 size/mimeType）；传 bodies=1 时按需经
+      Network.getResponseBody 拉取并内联 content.text（受条数/单条/总预算/耗时四重上限，
+      二进制资源跳过），POST/PUT/PATCH 等同时内联 request.postData；
+      每条目状态见 entry._body，汇总见 log._bodies。
     * 条目上限 HAR_MAX_ENTRIES，超出截断并在 log._truncated 标记数量。
     """
     q = q or {}
@@ -1132,6 +1354,14 @@ def build_har(q: dict | None = None) -> dict:
     status = str(q.get("status") or "").strip()
     method = str(q.get("method") or "").strip().upper()
     include_hidden = _truthy(q.get("include_hidden"))
+    inline_bodies = _truthy(q.get("bodies"))
+    try:
+        body_max = int(str(q.get("body_max") or "").strip() or 0)
+    except Exception:
+        body_max = 0
+    if body_max <= 0:
+        body_max = HAR_BODY_MAX_CHARS
+    body_max = max(1, min(body_max, HAR_BODY_MAX_CHARS))
 
     with _RECORD_LOCK:
         snapshot = list(_RECORDS)
@@ -1165,6 +1395,7 @@ def build_har(q: dict | None = None) -> dict:
     truncated = max(0, len(matched) - HAR_MAX_ENTRIES)
     pages = {}
     entries = []
+    pairs = []
     for rec in matched[:HAR_MAX_ENTRIES]:
         pub = _public(rec, redact=redact)
         page_id = str(rec.get("sid") or "") + ":" + str(rec.get("tid") or "")
@@ -1181,7 +1412,7 @@ def build_har(q: dict | None = None) -> dict:
         elif started < pg["startedDateTime"]:
             pg["startedDateTime"] = started
         size = int(rec.get("size") or 0)
-        entries.append({
+        entry = {
             "startedDateTime": started,
             "time": dur,
             "request": {
@@ -1214,8 +1445,11 @@ def build_har(q: dict | None = None) -> dict:
             "_tid": rec.get("tid") or "",
             "_failed": rec.get("failed") or "",
             "_fromCache": bool(rec.get("from_cache")),
-        })
+        }
+        entries.append(entry)
+        pairs.append((entry, rec))
 
+    body_summary = _inline_har_bodies(pairs, body_max) if inline_bodies else None
     return {
         "log": {
             "version": "1.2",
@@ -1224,6 +1458,7 @@ def build_har(q: dict | None = None) -> dict:
             "entries": entries,
             "_total": len(matched),
             "_truncated": truncated,
+            "_bodies": body_summary,
         }
     }
 
@@ -1334,6 +1569,8 @@ def _extract_body(result) -> str:
     if not isinstance(body, dict):
         return ""
     text = body.get("body")
+    if text is None:
+        text = body.get("postData")
     if text is None:
         return ""
     if body.get("base64Encoded"):

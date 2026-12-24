@@ -13,7 +13,7 @@
 | 功能手册 | [功能说明.md](功能说明.md) | 全部已上线功能、入口、开关、自检命令 |
 | 排错手册 | 本文件「故障排查」与「分层自查」 | 50+ 症状—原因—处理条目，按层定位 CDP 连不上等问题 |
 | 开发文档 | [统一CDP调试工具-开发需求规格.md](统一CDP调试工具-开发需求规格.md)、本文件「本地构建」「修改后自检」 | 模块契约、core 注册规范、CI 与测试套件 |
-| 更新日志 | `CHANGELOG-*.md`（主题与深色图标 / 全局抓包 / 抓包增强三则 / 安全复查 / 工具与CDP端点复查 / 持续迭代 / 体积与内存极简 / 第二轮枚举退避与隐私加固 / 第三轮HAR导出与帧合批） | 逐轮变更、风险与验证结果 |
+| 更新日志 | `CHANGELOG-*.md`（主题与深色图标 / 全局抓包 / 抓包增强三则 / 安全复查 / 工具与CDP端点复查 / 持续迭代 / 体积与内存极简 / 第二轮枚举退避与隐私加固 / 第三轮HAR导出与帧合批 / 第四轮HAR内联响应体） | 逐轮变更、风险与验证结果 |
 | 迭代路线图 | [ITERATION-第一轮复盘与路线图.md](ITERATION-第一轮复盘与路线图.md) | 隐藏问题复盘、界面方案、竞品调研、安全审计、P0/P1/P2 roadmap |
 
 ## 架构
@@ -160,6 +160,10 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
 | `SNIFF_ENUM_TIMEOUT` | `2.0` | 枚举专用 CDP HTTP 超时（秒，0.5–10），失联实例不再占用默认 5 秒，缩短整轮协调耗时 |
 | `SNIFF_ENUM_BACKOFF_FAILS` / `SNIFF_ENUM_BACKOFF_BASE` / `SNIFF_ENUM_BACKOFF_MAX` | `3` / `2` / `30` | 同一实例连续枚举失败达阈值后进入指数退避（2s → 4s → … 上限 30s，期间保留其现有订阅）；成功一次即清零 |
 | `SNIFF_HAR_MAX_ENTRIES` | `2000` | `GET /api/sniff/har` 单次最多导出的条目数（超出截断并在 `log._truncated` 标注）；默认大于环形缓冲 1000 条 |
+| `SNIFF_HAR_BODY_MAX_CHARS` | `262144`（256K 字符） | `GET /api/sniff/har?bodies=1` 单条响应体/请求体内联上限（1KB–4MB），超出截断并在 `content._truncated` 标注 |
+| `SNIFF_HAR_BODY_BYTES` | `16777216`（16MB） | 单次 HAR 导出内联请求体+响应体的**总字符预算**（256KB–128MB），耗尽后剩余条目记 `_body: "budget"` |
+| `SNIFF_HAR_BODY_MAX_ENTRIES` | `300` | 单次导出最多向 CDP 请求响应体的条目数（1–5000），超出记 `_body: "limit"` |
+| `SNIFF_HAR_BODY_TIME` | `10.0` | 内联响应体的总耗时预算（秒，1–120），超时后剩余条目记 `_body: "timeout"`，避免导出请求长时间挂起 |
 | `AUTO_PULL_IMAGES` | `1` | 开启定时自动更新；设 `0` 关闭（local 模式自动跳过镜像拉取） |
 | `AUTO_UPDATE_INTERVAL_HOURS` | `6` | 定时自动更新的检查间隔（小时，最小 1）：默认每 6 小时检查一次，仅当无运行实例时拉取 |
 | `PUBLIC_HOST` | 空 | 反向代理时填对外地址，如 `https://cdp.example.com`；留空按请求 Host 生成链接 |
@@ -280,8 +284,9 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
   - **隐私与误操作防护**：敏感头脱敏默认开启（`Authorization` / `Proxy-Authorization` / `Cookie` / `Set-Cookie` / `X-Api-Key` / `X-Auth-Token` / `X-Csrf-Token` 在 API、WS 推送与导出中一律显示为 `***`，原始值仅留在进程内），可在左侧「过滤规则」中关闭以排障，开关随规则存 `sniff_filters.json`；「清空」按钮改为二次确认（首次点击变红提示「再点一次确认清空」，3 秒内再点才执行，超时自动恢复），避免误触清丢抓包。
   - **摘要 + 展开详情**：列表显示时间/浏览器/页面/方法/URL/状态/类型/大小/耗时；点行展开详情，含概览、请求头、响应头、内容四个 tab。响应体通过**该标签的抓包会话**按需调用 `Network.getResponseBody` 拉取（新开 CDP 会话取不到已释放的响应，故复用订阅会话），带 LRU 缓存。内容 tab 对可解析的 JSON 自动缩进展示；详情标题栏提供「复制」「下载」按钮（导出当前 tab 文本）。
   - **WS 突发帧合批**：`row` / `row_update` 先更新内存状态，DOM 重建按 16ms 合并（突发数百条请求时不再每帧重建整表），轮询与过滤计数语义不变。
-  - **HAR 1.2 导出**：顶栏「导出 HAR」按当前筛选条件调用 `GET /api/sniff/har`（只读，同样遵循过滤规则、脱敏开关与 `SNIFF_HAR_MAX_ENTRIES` 上限），输出标准 HAR 1.2（`log.pages` / `log.entries` / 请求响应头 / queryString / timings，附 `_resourceType` / `_inst` 等扩展字段），可直接在 Chrome DevTools、Playwright Trace Viewer 或 mitmweb 打开；响应体不内联（`content` 仅含 `size` / `mimeType`），避免大响应撑爆文件。
-  - 端点：`GET /api/sniff/rows`（多维查询+统计）、`/api/sniff/status`、`/api/sniff/tabs`、`/api/sniff/stats`、`/api/sniff/filters`（GET/POST）、`/api/sniff/body/{seq}`、`/api/sniff/har`、`POST /api/sniff/clear`、`/api/sniff/enable`，以及 WS `/ws/sniff`。均需鉴权（页面壳免鉴权）。自检：`python -m unittest test_global_capture`（37 项）、`test_sniff_shared_link`（8 项）、`test_sniff_reconcile`（10 项）、`node test_sniff_ui.js`（80 项）。
+  - **HAR 1.2 导出**：顶栏「导出 HAR」按当前筛选条件调用 `GET /api/sniff/har`（只读，同样遵循过滤规则、脱敏开关与 `SNIFF_HAR_MAX_ENTRIES` 上限），输出标准 HAR 1.2（`log.pages` / `log.entries` / 请求响应头 / queryString / timings，附 `_resourceType` / `_inst` 等扩展字段），可直接在 Chrome DevTools、Playwright Trace Viewer 或 mitmweb 打开。
+  - **HAR 内联响应体（第二阶段）**：勾选顶栏「含响应体」或传 `?bodies=1` 时，按需经**原标签抓包会话**调用 `Network.getResponseBody` 把响应体写入 `response.content.text`（`POST`/`PUT`/`PATCH`/`DELETE` 同时内联 `request.postData`，含 `mimeType`）。四重上限防止导出文件与内存失控：单条 `SNIFF_HAR_BODY_MAX_CHARS`（默认 256K 字符，可用 `body_max` 再压小）、总预算 `SNIFF_HAR_BODY_BYTES`（16MB 字符）、最多 `SNIFF_HAR_BODY_MAX_ENTRIES`（300 条）、总耗时 `SNIFF_HAR_BODY_TIME`（10 秒）。图片/字体/媒体/失败请求不发 CDP 命令直接跳过；base64 响应体仅在能按 UTF-8 解为文本时内联，否则跳过。每条状态写在 `entry._body`（`inlined` / `truncated` / `skipped-binary` / `skipped-failed` / `unavailable` / `budget` / `limit` / `timeout`），汇总写在 `log._bodies`。提示：内联体与原请求头一样可能含敏感数据，分享 HAR 前请先确认脱敏开关与内容。
+  - 端点：`GET /api/sniff/rows`（多维查询+统计）、`/api/sniff/status`、`/api/sniff/tabs`、`/api/sniff/stats`、`/api/sniff/filters`（GET/POST）、`/api/sniff/body/{seq}`、`/api/sniff/har`、`POST /api/sniff/clear`、`/api/sniff/enable`，以及 WS `/ws/sniff`。均需鉴权（页面壳免鉴权）。自检：`python -m unittest test_global_capture`（53 项）、`test_sniff_shared_link`（8 项）、`test_sniff_reconcile`（10 项）、`node test_sniff_ui.js`（84 项）。
 - **多语言（中 / 英 / 日，即时切换）**：顶栏工具栏「语言」下拉可切换界面语言，当前页**即时生效、无需刷新或重开窗口**，选择持久化到 localStorage（`cdpLang`）。采用 DOM 文本节点翻译 + MutationObserver 覆盖动态内容，切换后所有可见文案即时更新，不 reload 页面、不打断抓包或调试。字典已全量补齐（中文原文当 key 策略，**63 → 约 644 条**，en/ja）；运行时数据（实例名、日志、标签标题等）由 `data-i18n-raw` 标记保护，不会被误翻译。新增翻译：在 `app/static/js/01b-i18n-extra.js` 的 `Object.assign(I18N, { "中文原文": {en:"…", ja:"…"} })` 里加一条即可；动态插入且不该被翻译的内容，给容器加 `data-i18n-raw`。DevTools 侧 zh→zh-Hans 映射未变，老用户偏好不丢。
 - **主题与快捷键**：顶栏工具菜单「切换主题」打开主题中心，可选深色 / 浅色与 4 个原创二次元角色立绘主题（详述见「界面信息架构 → 主题中心」）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
 - **面板偏好跨主机同步（2026-12-01 新增）**：主题、语言、主机筛选、分组折叠四类 UI 偏好不再只存本地——任一面板切换后推送到本机 + 所有已连远端，另一端即时应用（`applyingRemotePrefs` 防 A→B→A 回环）。服务端 `/api/prefs` 用独立 rev 做 last-write-wins，字段白名单校验；与监控勾选共用 `/ws/state` 广播和 5 秒 pull 兜底，断线重连后状态收敛。
@@ -958,6 +963,8 @@ curl -fsS http://127.0.0.1:8000/api/health        # 启动后探针
 | 失联实例拖慢全局抓包协调 / 长跑后失联实例反复空等 | 枚举沿用 5 秒默认超时，失联实例每次重试都耗时且无退避 | 枚举改用独立短超时（`SNIFF_ENUM_TIMEOUT`，默认 2 秒），连续失败 3 次进入指数退避并在 `/api/sniff/status` 暴露 `enum_backoff`/`enum_failing`；重建 manager 生效 |
 | 抓包页误点「清空」直接丢数据 / 抓包详情暴露凭据 | 一键即清；请求/响应头原样展示 Authorization、Cookie | 清空改为 3 秒内二次确认；敏感头脱敏默认开启（可在过滤规则关闭），API/WS/CSV 导出统一掩码；强刷 `/sniff` 生效 |
 | 抓包突发高并发时页面卡顿 / 导出只能在表格里复制 | 每条 WS 帧都全量重建表格；仅能导出 CSV | 改为 16ms 合并渲染；新增「导出 HAR」与详情「复制 / 下载」，JSON 响应自动缩进；强刷 `/sniff` 生效 |
+| HAR 只有请求元数据、没有响应体 / 怕内联后文件与内存失控 | 第一阶段 HAR 不内联响应体 | 勾选顶栏「含响应体」或 `?bodies=1`，经原 CDP 会话按需内联 `content.text`（POST 等含 `postData`）；单条/总预算/条数/耗时四重上限，二进制跳过，每条结果见 `_body`；强刷 `/sniff` 生效 |
+| 抓包详情「请求体」始终为空 | `getRequestPostData` 返回的字段是 `postData`，旧提取逻辑只读 `body` | `_extract_body` 兼容 `postData`，详情页请求体与 HAR `postData` 均能正常显示 |
 
 ### 「面板能开，但实例/CDP 连不上」的分层自查
 

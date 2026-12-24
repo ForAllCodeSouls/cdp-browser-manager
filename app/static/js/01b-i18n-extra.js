@@ -616,4 +616,6 @@ Object.assign(I18N, {
     // 全局抓包：HAR 导出（「复制 / 下载 / 已复制 / 复制失败」已有词条）
     "导出 HAR": {en:"Export HAR", ja:"HAR エクスポート"},
     "导出 HAR 失败: ": {en:"Export HAR failed: ", ja:"HAR エクスポート失敗: "},
+    "含响应体": {en:"Include bodies", ja:"ボディを含める"},
+    "导出 HAR 时内联响应体与请求体（文件会变大，受条数/大小上限约束）": {en:"Inline response and request bodies when exporting HAR (larger file; subject to count/size limits)", ja:"HAR エクスポート時にレスポンスとリクエストのボディをインライン化する（ファイルは大きくなり、件数・サイズ上限あり）"},
 });

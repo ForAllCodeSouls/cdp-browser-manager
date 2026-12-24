@@ -292,6 +292,22 @@ function pushSnapshot(w) {
     w.close();
   }
 
+  console.log("[HAR] 内联响应体开关");
+  {
+    const w = makeDom();
+    pushSnapshot(w);
+    const cb = w.document.getElementById("harBodies");
+    ok(!!cb, "存在 #harBodies 勾选框");
+    eq(cb.checked, false, "默认不内联响应体");
+    cb.checked = true;
+    w.document.getElementById("btnExportHar").click();
+    await sleep(30);
+    const call = w.__fetchCalls.filter(c => c.url.indexOf("/api/sniff/har") >= 0).pop();
+    ok(!!call && call.url.indexOf("bodies=1") >= 0, "勾选后导出携带 bodies=1");
+    eq(w.__errs.length, 0, "内联导出无异常");
+    w.close();
+  }
+
   console.log("[详情] JSON 美化 / 复制 / 下载");
   {
     const w = makeDom();

@@ -547,5 +547,230 @@ class HarExportTests(unittest.TestCase):
         self.assertEqual(g.query_rows({"include_hidden": 0})["returned"], 1)
         self.assertEqual(g.query_rows({"include_hidden": True})["returned"], 2)
 
+
+class HarBodyTests(unittest.TestCase):
+    """HAR 第二阶段：按需内联响应体/请求体（bodies=1）。"""
+
+    def setUp(self):
+        with g._RECORD_LOCK:
+            g._RECORDS.clear()
+            g._PENDING.clear()
+        with g._BODY_CACHE_LOCK:
+            g._BODY_CACHE.clear()
+        g._SEQ[0] = 0
+        g._save_filters(g.default_filters())
+
+    def tearDown(self):
+        self.setUp()
+
+    def _add(self, url, **kw):
+        with g._RECORD_LOCK:
+            g._SEQ[0] += 1
+            rec = _make_rec(g._SEQ[0], url, **kw)
+            g._RECORDS.append(rec)
+            return rec
+
+    def test_bodies_off_by_default_no_cdp_call(self):
+        self._add("https://a.com/api", typ="xhr")
+        with mock.patch.object(g, "_send_command", side_effect=AssertionError("不应调用 CDP")):
+            har = g.build_har({})
+        log = har["log"]
+        self.assertIsNone(log["_bodies"])
+        e = log["entries"][0]
+        self.assertNotIn("_body", e)
+        self.assertNotIn("text", e["response"]["content"])
+
+    def test_inline_response_body_text(self):
+        rec = self._add("https://a.com/api.js", typ="script")
+        rec["mime"] = "application/javascript"
+        fake = {"result": {"body": "console.log(1)", "base64Encoded": False}}
+        with mock.patch.object(g, "_send_command", return_value=fake) as cmd:
+            har = g.build_har({"bodies": "1"})
+        log = har["log"]
+        e = log["entries"][0]
+        self.assertEqual(e["_body"], "inlined")
+        self.assertEqual(e["response"]["content"]["text"], "console.log(1)")
+        self.assertNotIn("_truncated", e["response"]["content"])
+        b = log["_bodies"]
+        self.assertEqual(b["requested"], 1)
+        self.assertEqual(b["inlined"], 1)
+        self.assertEqual(b["chars"], len("console.log(1)"))
+        self.assertEqual(cmd.call_args[0][2], "Network.getResponseBody")
+
+    def test_body_max_truncates_and_marks(self):
+        self._add("https://a.com/big", typ="xhr")
+        fake = {"result": {"body": "x" * 100, "base64Encoded": False}}
+        with mock.patch.object(g, "_send_command", return_value=fake):
+            har = g.build_har({"bodies": "1", "body_max": "10"})
+        e = har["log"]["entries"][0]
+        self.assertEqual(e["_body"], "truncated")
+        self.assertEqual(len(e["response"]["content"]["text"]), 10)
+        self.assertTrue(e["response"]["content"]["_truncated"])
+        self.assertEqual(har["log"]["_bodies"]["truncated"], 1)
+
+    def test_body_max_clamped_by_constant(self):
+        self._add("https://a.com/big", typ="xhr")
+        fake = {"result": {"body": "y" * 50, "base64Encoded": False}}
+        with mock.patch.object(g, "_send_command", return_value=fake), \
+             mock.patch.object(g, "HAR_BODY_MAX_CHARS", 8):
+            har = g.build_har({"bodies": "1", "body_max": "99999"})
+        e = har["log"]["entries"][0]
+        self.assertEqual(len(e["response"]["content"]["text"]), 8)
+        self.assertEqual(e["_body"], "truncated")
+        self.assertEqual(har["log"]["_bodies"]["max_chars"], 8)
+
+    def test_binary_resources_skipped_without_cdp(self):
+        self._add("https://a.com/logo.png", typ="image")
+        self._add("https://a.com/f.woff2", typ="font")
+        rec3 = self._add("https://a.com/x.bin", typ="xhr")
+        rec3["mime"] = "application/octet-stream"
+        fake = {"result": {"body": "iVBORw0KGgo=", "base64Encoded": True}}  # 非 UTF-8 字节
+        with mock.patch.object(g, "_send_command", return_value=fake) as cmd:
+            har = g.build_har({"bodies": "1"})
+        log = har["log"]
+        self.assertEqual([e["_body"] for e in log["entries"]],
+                         ["skipped-binary", "skipped-binary", "skipped-binary"])
+        self.assertEqual(log["_bodies"]["skipped"], 3)
+        # 图片/字体按类型直接跳过；xhr 调用了 getResponseBody 但按二进制丢弃
+        self.assertEqual(cmd.call_count, 1)
+        self.assertNotIn("text", log["entries"][2]["response"]["content"])
+
+    def test_base64_text_is_decoded(self):
+        rec = self._add("https://a.com/msg", typ="xhr")
+        rec["mime"] = "application/json"
+        import base64
+        raw = "{\"msg\":\"你好\"}".encode("utf-8")
+        fake = {"result": {"body": base64.b64encode(raw).decode("ascii"), "base64Encoded": True}}
+        with mock.patch.object(g, "_send_command", return_value=fake):
+            har = g.build_har({"bodies": "1"})
+        e = har["log"]["entries"][0]
+        self.assertEqual(e["_body"], "inlined")
+        self.assertEqual(e["response"]["content"]["text"], "{\"msg\":\"你好\"}")
+
+    def test_failed_request_skipped(self):
+        rec = self._add("https://a.com/dead", typ="xhr")
+        rec["failed"] = "net::ERR_FAILED"
+        with mock.patch.object(g, "_send_command", side_effect=AssertionError("不应调用 CDP")):
+            har = g.build_har({"bodies": "1"})
+        self.assertEqual(har["log"]["entries"][0]["_body"], "skipped-failed")
+
+    def test_unavailable_marks_and_continues(self):
+        self._add("https://a.com/1", typ="xhr")
+        self._add("https://a.com/2", typ="xhr")
+        good = {"result": {"body": "ok-2", "base64Encoded": False}}
+        with mock.patch.object(g, "_send_command", side_effect=[RuntimeError("no session"), good]):
+            har = g.build_har({"bodies": "1"})
+        es = har["log"]["entries"]
+        self.assertEqual(es[0]["_body"], "unavailable")
+        self.assertNotIn("text", es[0]["response"]["content"])
+        self.assertEqual(es[1]["_body"], "inlined")
+        self.assertEqual(es[1]["response"]["content"]["text"], "ok-2")
+        self.assertEqual(har["log"]["_bodies"]["unavailable"], 1)
+
+    def test_budget_exhausted_marks_budget(self):
+        for i in range(3):
+            self._add("https://a.com/%d" % i, typ="xhr")
+        fake = {"result": {"body": "abcdefgh", "base64Encoded": False}}
+        with mock.patch.object(g, "_send_command", return_value=fake), \
+             mock.patch.object(g, "HAR_BODY_BUDGET", 10):
+            har = g.build_har({"bodies": "1"})
+        es = har["log"]["entries"]
+        self.assertEqual(es[0]["_body"], "inlined")
+        self.assertEqual(es[0]["response"]["content"]["text"], "abcdefgh")
+        self.assertEqual(es[1]["_body"], "truncated")
+        self.assertEqual(es[1]["response"]["content"]["text"], "ab")
+        self.assertEqual(es[2]["_body"], "budget")
+        self.assertNotIn("text", es[2]["response"]["content"])
+        b = har["log"]["_bodies"]
+        self.assertEqual(b["budget"], 1)
+        self.assertEqual(b["chars"], 10)
+        self.assertEqual(b["budget_chars"], 10)
+
+    def test_entry_count_limit(self):
+        for i in range(2):
+            self._add("https://a.com/%d" % i, typ="xhr")
+        fake = {"result": {"body": "ok", "base64Encoded": False}}
+        with mock.patch.object(g, "_send_command", return_value=fake) as cmd, \
+             mock.patch.object(g, "HAR_BODY_MAX_ENTRIES", 1):
+            har = g.build_har({"bodies": "1"})
+        es = har["log"]["entries"]
+        self.assertEqual(es[0]["_body"], "inlined")
+        self.assertEqual(es[1]["_body"], "limit")
+        self.assertEqual(cmd.call_count, 1)
+        self.assertEqual(har["log"]["_bodies"]["limit"], 1)
+
+    def test_time_budget_stops_fetching(self):
+        self._add("https://a.com/slow", typ="xhr")
+        with mock.patch.object(g, "_send_command", side_effect=AssertionError("不应调用 CDP")), \
+             mock.patch.object(g, "HAR_BODY_TIME", 0.0):
+            har = g.build_har({"bodies": "1"})
+        self.assertEqual(har["log"]["entries"][0]["_body"], "timeout")
+        self.assertEqual(har["log"]["_bodies"]["timeout"], 1)
+
+    def test_cached_detail_body_reused_and_marker_handled(self):
+        rec = self._add("https://a.com/cached", typ="xhr")
+        with g._BODY_CACHE_LOCK:
+            g._BODY_CACHE[rec["seq"]] = {"seq": rec["seq"], "request": "",
+                                         "response": "cached-text", "error": ""}
+        with mock.patch.object(g, "_send_command", side_effect=AssertionError("应复用缓存")):
+            har = g.build_har({"bodies": "1"})
+        self.assertEqual(har["log"]["entries"][0]["_body"], "inlined")
+        self.assertEqual(har["log"]["entries"][0]["response"]["content"]["text"], "cached-text")
+        # 缓存里是详情页已截断的文本：按截断标记切掉尾巴并标 truncated
+        with g._BODY_CACHE_LOCK:
+            g._BODY_CACHE[rec["seq"]]["response"] = "head" + g._BODY_TRUNC_MARK + "999 字符]"
+        with mock.patch.object(g, "_send_command", side_effect=AssertionError("应复用缓存")):
+            har = g.build_har({"bodies": "1"})
+        e = har["log"]["entries"][0]
+        self.assertEqual(e["_body"], "truncated")
+        self.assertEqual(e["response"]["content"]["text"], "head")
+        self.assertTrue(e["response"]["content"]["_truncated"])
+
+    def test_post_data_inlined_and_shared_budget(self):
+        rec = self._add("https://a.com/submit", typ="xhr", method="POST")
+        rec["req_headers"] = {"Host": "a.com", "Content-Type": "application/x-www-form-urlencoded"}
+
+        def fake(sid, tid, method, params, timeout=5):
+            if method == "Network.getRequestPostData":
+                return {"result": {"postData": "a=1&b=2"}}
+            return {"result": {"body": "ok", "base64Encoded": False}}
+
+        with mock.patch.object(g, "_send_command", side_effect=fake) as cmd:
+            har = g.build_har({"bodies": "1"})
+        e = har["log"]["entries"][0]
+        self.assertEqual(e["request"]["postData"]["text"], "a=1&b=2")
+        self.assertEqual(e["request"]["postData"]["mimeType"],
+                         "application/x-www-form-urlencoded")
+        self.assertEqual(har["log"]["_bodies"]["chars"], len("ok") + len("a=1&b=2"))
+        methods = [c[0][2] for c in cmd.call_args_list]
+        self.assertIn("Network.getResponseBody", methods)
+        self.assertIn("Network.getRequestPostData", methods)
+
+    def test_get_request_skips_post_data_call(self):
+        self._add("https://a.com/get", typ="xhr", method="GET")
+        fake = {"result": {"body": "ok", "base64Encoded": False}}
+        with mock.patch.object(g, "_send_command", return_value=fake) as cmd:
+            g.build_har({"bodies": "1"})
+        methods = [c[0][2] for c in cmd.call_args_list]
+        self.assertEqual(methods, ["Network.getResponseBody"])
+
+    def test_extract_body_supports_post_data(self):
+        self.assertEqual(g._extract_body({"postData": "a=1"}), "a=1")
+        self.assertEqual(g._extract_body({"result": {"postData": "b=2"}}), "b=2")
+        self.assertEqual(g._extract_body({"body": "x"}), "x")
+
+    def test_route_accepts_bodies_param(self):
+        from fastapi.testclient import TestClient
+        import app.main as m
+        self._add("https://a.com/route", typ="xhr")
+        fake = {"result": {"body": "route-body", "base64Encoded": False}}
+        with mock.patch.object(g, "_send_command", return_value=fake):
+            client = TestClient(m.app)
+            r = client.get("/api/sniff/har", params={"bodies": "1"})
+        self.assertEqual(r.status_code, 200)
+        d = r.json()
+        self.assertEqual(d["log"]["entries"][0]["response"]["content"]["text"], "route-body")
+        self.assertEqual(d["log"]["_bodies"]["inlined"], 1)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
