@@ -40,6 +40,8 @@ window.CDMP_CONST = Object.freeze({
         launcherStealth: "cdpManagerLauncherStealth",
         // 新建弹窗里上次选择的时区（IANA 名，空串 = 跟随容器默认）。
         createTimezone: "cdpManagerCreateTimezone",
+        // 全局抓包页列表密度（"compact" / "comfort"）
+        sniffDensity: "cdpManagerSniffDensity",
     }),
 });
 
@@ -194,10 +196,56 @@ window.CDMP_SHARED = (function () {
         }
     }
 
+    // P1-1：统一定时器登记与可见性感知轮询。
+    // 同一 id 重复注册先清除旧句柄与旧监听，避免页面局部重载残留定时器叠加。
+    // registerTimer / clearTimers 不依赖 DOM；onVisibleInterval 仅在调用时访问 document。
+    const _TIMERS = Object.create(null);
+    function registerTimer(id, handle) {
+        const key = String(id);
+        const prev = _TIMERS[key];
+        if (prev && prev.handle) clearInterval(prev.handle);
+        if (prev && prev.visHandler && typeof document !== "undefined") {
+            document.removeEventListener("visibilitychange", prev.visHandler);
+        }
+        _TIMERS[key] = { handle: handle, visHandler: null };
+        return handle;
+    }
+    function clearTimers(id) {
+        if (id == null) {
+            Object.keys(_TIMERS).forEach(function (k) { clearTimers(k); });
+            return;
+        }
+        const key = String(id);
+        const rec = _TIMERS[key];
+        if (!rec) return;
+        if (rec.handle) clearInterval(rec.handle);
+        if (rec.visHandler && typeof document !== "undefined") {
+            document.removeEventListener("visibilitychange", rec.visHandler);
+        }
+        delete _TIMERS[key];
+    }
+    function onVisibleInterval(id, fn, ms) {
+        const key = String(id);
+        clearTimers(key);
+        const rec = { handle: null, visHandler: null };
+        rec.handle = setInterval(function () {
+            if (document.visibilityState === "hidden") return;
+            fn();
+        }, ms);
+        rec.visHandler = function () {
+            if (document.visibilityState !== "hidden") fn();
+        };
+        document.addEventListener("visibilitychange", rec.visHandler);
+        _TIMERS[key] = rec;
+        return rec.handle;
+    }
+
     return {
         esc: esc, jsArg: jsArg, authHeaders: authHeaders, errText: errText,
         ticketValid: ticketValid, keyQuery: keyQuery,
         refreshTicket: refreshTicket, scheduleRenewal: scheduleRenewal,
         requestJson: requestJson,
+        registerTimer: registerTimer, clearTimers: clearTimers,
+        onVisibleInterval: onVisibleInterval,
     };
 })();

@@ -511,7 +511,9 @@
         await refreshTabs();
         if (tid) switchTo(tid);
         else setState("无可用标签", "err");
-        setInterval(refreshTabs, 3000);
+        // P1-1：统一登记，后台跳过标签轮询、恢复可见立即补刷
+        if (window.CDMP_SHARED && CDMP_SHARED.onVisibleInterval) CDMP_SHARED.onVisibleInterval("devtoolsTabs", refreshTabs, 3000);
+        else setInterval(refreshTabs, 3000);
     }
     init();
 })();

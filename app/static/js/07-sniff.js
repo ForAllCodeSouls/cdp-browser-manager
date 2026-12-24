@@ -182,6 +182,73 @@
         renderScheduled = true;
         setTimeout(function () { renderScheduled = false; render(); }, 16);
     }
+    // P1-2：状态色块附文字标签（色盲友好，深浅主题一致）
+    function statusLabel(st, failed) {
+        if (!st) return failed ? tr("失败") : "";
+        const n = Number(st);
+        if (n >= 500) return tr("服务错");
+        if (n >= 400) return tr("请求错");
+        if (n >= 300) return tr("跳转");
+        if (n >= 200) return tr("成功");
+        return "";
+    }
+
+    // P1-2：当前生效的筛选条件 chip 条 + 一键重置
+    function activeFilterChips() {
+        const p = clientParams();
+        const out = [];
+        function add(key, label, val, clearable) {
+            out.push({ key: key, label: label, val: val, clearable: clearable !== false });
+        }
+        if (p.inst) add("inst", tr("浏览器"), p.inst);
+        if (p.tid) {
+            const opt = $("fTab").selectedOptions && $("fTab").selectedOptions[0];
+            add("tid", tr("页面"), opt ? opt.textContent : p.tid);
+        }
+        if (p.type) add("type", tr("类型"), p.type);
+        if (p.status) add("status", tr("状态"), p.status);
+        if (p.method) add("method", tr("方法"), p.method);
+        if (p.q) add("q", tr("关键字"), p.q);
+        if (p.include_hidden) add("include_hidden", tr("显示已隐藏"), "");
+        const fr = (filters.hide_types || []).length + (filters.hide_status || []).length +
+                   (filters.hide_keywords || []).length + (filters.only_keywords || []).length +
+                   (filters.hide_regex ? 1 : 0);
+        if (fr) add("filters", tr("过滤规则"), String(fr), false);
+        if (filters.redact_headers === false) add("redact", tr("未脱敏"), "", false);
+        return out;
+    }
+    function renderActiveFilters() {
+        const box = $("activeFilters");
+        if (!box) return;
+        const chips = activeFilterChips();
+        if (!chips.length) { box.innerHTML = ""; return; }
+        box.innerHTML = '<span class="af-title">' + esc(tr("筛选条件")) + '</span>' +
+            chips.map(function (c) {
+                const txt = esc(c.label) + (c.val ? ": " + esc(c.val) : "");
+                const btn = c.clearable
+                    ? '<button type="button" data-cf="' + esc(c.key) + '" aria-label="' + esc(tr("移除")) + '">×</button>'
+                    : "";
+                return '<span class="fchip' + (c.clearable ? "" : " ro") + '"' +
+                       (c.key === "filters" || c.key === "redact" ? ' data-open-filters="1"' : "") + '>' +
+                       txt + btn + "</span>";
+            }).join("") +
+            '<button class="reset" id="btnClearFilters" type="button">' + esc(tr("一键重置")) + "</button>";
+    }
+
+    // P1-2：列表密度（紧凑 / 舒适），偏好持久化到 localStorage
+    function applyDensity() {
+        let mode = "comfort";
+        try { mode = localStorage.getItem(window.CDMP_CONST.STORAGE.sniffDensity) || "comfort"; } catch (e) {}
+        if (mode !== "compact") mode = "comfort";
+        document.body.classList.toggle("density-compact", mode === "compact");
+        document.body.classList.toggle("density-comfort", mode === "comfort");
+        const b = $("btnDensity");
+        if (b) {
+            b.textContent = tr(mode === "compact" ? "紧凑" : "舒适");
+            b.setAttribute("aria-pressed", mode === "compact" ? "true" : "false");
+        }
+    }
+
     function render() {
         const p = clientParams();
         const shown = allRows.filter(function (r) { return filterLocal(r, p); });
@@ -197,7 +264,8 @@
                 '<td class="tabx" title="' + esc(r.tab_title || r.tab_url) + '">' + esc(r.tab_title || (r.tab_url || "").slice(0, 30)) + "</td>" +
                 '<td class="m">' + esc(r.method) + "</td>" +
                 '<td title="' + esc(r.url) + '">' + esc(r.url) + "</td>" +
-                '<td class="s ' + sc + '">' + esc(st) + "</td>" +
+                '<td class="s ' + sc + '" title="' + esc(st + " " + statusLabel(st, r.failed)) + '">' +
+                esc(st) + (statusLabel(st, r.failed) ? '<span class="st-label">' + esc(statusLabel(st, r.failed)) + "</span>" : "") + "</td>" +
                 '<td class="ty ' + (r.type === "image" ? "ty-img" : "") + '">' + esc(r.type) + "</td>" +
                 '<td class="sz">' + esc(sz) + "</td>" +
                 '<td class="dur">' + esc(dur) + "</td>" +
@@ -206,6 +274,7 @@
         $("empty").style.display = shown.length ? "none" : "block";
         $("rowInfo").textContent = shown.length + " / " + allRows.length;
         renderStats();
+        renderActiveFilters();
     }
 
     function renderStats() {
@@ -486,6 +555,32 @@
             render(); refreshFromServer();
         };
         $("fKw").addEventListener("keydown", function (e) { if (e.key === "Enter") { render(); refreshFromServer(); } });
+        if ($("btnDensity")) $("btnDensity").onclick = function () {
+            const compact = !document.body.classList.contains("density-compact");
+            try { localStorage.setItem(window.CDMP_CONST.STORAGE.sniffDensity, compact ? "compact" : "comfort"); } catch (e) {}
+            applyDensity();
+        };
+        const af = $("activeFilters");
+        if (af) af.addEventListener("click", function (e) {
+            const rm = e.target.closest("button[data-cf]");
+            if (rm) {
+                const k = rm.getAttribute("data-cf");
+                if (k === "inst") $("fInst").value = "";
+                else if (k === "tid") $("fTab").value = "";
+                else if (k === "type") $("fType").value = "";
+                else if (k === "status") $("fStatus").value = "";
+                else if (k === "method") $("fMethod").value = "";
+                else if (k === "q") $("fKw").value = "";
+                else if (k === "include_hidden") $("fHidden").checked = false;
+                render(); refreshFromServer();
+                return;
+            }
+            if (e.target.closest("[data-open-filters]")) {
+                $("filterBox").style.display = "block"; fillFilterInputs();
+                return;
+            }
+            if (e.target.id === "btnClearFilters") $("btnReset").click();
+        });
         $("btnFilter").onclick = function () {
             const box = $("filterBox");
             const show = box.style.display === "none";
@@ -519,8 +614,14 @@
 
     // ---------- 启动 ----------
     bind();
+    applyDensity();
     refreshStatus();
     connect();
-    setInterval(refreshStatus, 10000);
-    document.addEventListener("visibilitychange", function () { if (document.visibilityState !== "hidden") refreshStatus(); });
+    // P1-1：统一登记到共享层，后台跳过轮询、恢复可见立即补刷，重复初始化不叠加
+    if (SHARED && SHARED.onVisibleInterval) {
+        SHARED.onVisibleInterval("sniffStatus", refreshStatus, 10000);
+    } else {
+        setInterval(refreshStatus, 10000);
+        document.addEventListener("visibilitychange", function () { if (document.visibilityState !== "hidden") refreshStatus(); });
+    }
 })();

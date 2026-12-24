@@ -6,6 +6,7 @@
             for (const t of bgPollTimers) clearInterval(t);
             bgPollTimers = [];
             if (monitorPullTimer) { clearInterval(monitorPullTimer); monitorPullTimer = null; }
+            if (window.CDMP_SHARED && CDMP_SHARED.clearTimers) CDMP_SHARED.clearTimers("toolsCheckImage");
         }
         function startBgPollTimers() {
             stopBgPollTimers();
@@ -19,7 +20,8 @@
             bgPollTimers.push(monitorPullTimer);
             bgPollTimers.push(setInterval(() => { if (!document.hidden && !bgEcoMode) loadRemoteProfiles(); }, 60000));
             bgPollTimers.push(setInterval(() => { if (!document.hidden && !bgEcoMode) pollCastTargets(); }, 2500));
-            bgPollTimers.push(setInterval(() => { if (!document.hidden) checkImageStatus(); }, 300000));
+            if (window.CDMP_SHARED && CDMP_SHARED.onVisibleInterval) CDMP_SHARED.onVisibleInterval("toolsCheckImage", checkImageStatus, 300000);
+            else bgPollTimers.push(setInterval(() => { if (!document.hidden) checkImageStatus(); }, 300000));
         }
         // 标签页切走/窗口失焦时断开所有画面通道（含 iframe 内的 VNC），回前台
         // 立即重挂，不等待 10 秒轮询，既省流量又不牺牲切回来的第一响应。

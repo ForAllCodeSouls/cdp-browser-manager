@@ -354,6 +354,69 @@ function pushSnapshot(w) {
     w.close();
   }
 
+  console.log("[P1-2] 状态色块文字标签 / 筛选 chip 条 / 密度切换");
+  {
+    const w = makeDom();
+    pushSnapshot(w);
+    ok(!!w.document.getElementById("activeFilters"), "存在 #activeFilters 筛选条件条");
+    ok(!!w.document.getElementById("btnDensity"), "存在 #btnDensity 密度切换按钮");
+    const cells = Array.from(w.document.querySelectorAll("#reqBody td.s"));
+    eq(cells.length, 3, "状态列渲染 3 行");
+    ok(cells[0].textContent.indexOf("成功") >= 0, "2xx 显示「成功」文字标签");
+    ok(cells[2].textContent.indexOf("请求错") >= 0, "4xx 显示「请求错」文字标签");
+
+    // 组合筛选 → chip 与实际条件一致
+    w.document.getElementById("fInst").value = "浏览器B";
+    w.document.getElementById("fType").value = "xhr";
+    w.document.getElementById("fKw").value = "login";
+    w.document.getElementById("fHidden").checked = true;
+    w.document.getElementById("btnApply").click();
+    const af = w.document.getElementById("activeFilters");
+    ok(af.textContent.indexOf("浏览器B") >= 0, "chip 显示实例条件");
+    ok(af.textContent.indexOf("xhr") >= 0, "chip 显示类型条件");
+    ok(af.textContent.indexOf("login") >= 0, "chip 显示关键字条件");
+    ok(af.textContent.indexOf("显示已隐藏") >= 0, "chip 显示已隐藏条件");
+    ok(!!w.document.getElementById("btnClearFilters"), "存在一键重置按钮");
+    const shown = w.document.querySelectorAll("#reqBody tr").length;
+    eq(shown, 1, "组合筛选命中 1 条请求");
+
+    // 点击单个 chip 的 × 移除该条件
+    af.querySelector('button[data-cf="type"]').click();
+    eq(w.document.getElementById("fType").value, "", "移除类型 chip 后类型条件清空");
+    ok(w.document.getElementById("activeFilters").textContent.indexOf("xhr") < 0, "chip 条同步移除类型项");
+
+    // 一键重置
+    w.document.getElementById("btnClearFilters").click();
+    eq(w.document.getElementById("fInst").value, "", "一键重置清空实例");
+    eq(w.document.getElementById("fKw").value, "", "一键重置清空关键字");
+    eq(w.document.getElementById("fHidden").checked, false, "一键重置取消显示已隐藏");
+    eq(w.document.getElementById("activeFilters").textContent, "", "一键重置后 chip 条为空");
+
+    // 密度切换与持久化
+    ok(w.document.body.classList.contains("density-comfort"), "默认舒适密度");
+    eq(w.document.getElementById("btnDensity").textContent, "舒适", "按钮显示当前密度");
+    w.document.getElementById("btnDensity").click();
+    ok(w.document.body.classList.contains("density-compact"), "点击切换为紧凑密度");
+    eq(w.localStorage.getItem("cdpManagerSniffDensity"), "compact", "密度偏好写入 localStorage");
+    eq(w.document.getElementById("btnDensity").textContent, "紧凑", "按钮显示紧凑");
+    w.document.getElementById("btnDensity").click();
+    ok(w.document.body.classList.contains("density-comfort"), "再点恢复舒适密度");
+    eq(w.localStorage.getItem("cdpManagerSniffDensity"), "comfort", "偏好同步更新");
+
+    // 只读提示 chip（过滤规则数量 / 未脱敏）可打开过滤规则面板
+    w.__wsInstances[0].emit({
+      type: "filters",
+      data: { filters: { hide_types: ["image"], hide_status: [], hide_keywords: [], hide_regex: "", only_keywords: [], redact_headers: false } }
+    });
+    await sleep(20);
+    const ro = w.document.querySelectorAll(".fchip.ro[data-open-filters]");
+    ok(ro.length >= 2, "过滤规则与未脱敏显示为只读提示 chip");
+    ro[0].click();
+    eq(w.document.getElementById("filterBox").style.display, "block", "点击提示 chip 打开过滤规则面板");
+    eq(w.__errs.length, 0, "P1-2 交互无异常");
+    w.close();
+  }
+
   console.log(`\n全局抓包页测试：${passed} 通过 / ${failed} 失败`);
   process.exit(failed ? 1 : 0);
 })();

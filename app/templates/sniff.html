@@ -52,6 +52,26 @@
     }
     .chip b { color: var(--text); font-weight: 600; margin-left: 4px; }
     .chip.hidden-chip { color: var(--warn); border-color: var(--warn); cursor: pointer; }
+    .active-filters {
+        display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
+        padding: 0 10px 7px; border-bottom: 1px solid var(--border);
+    }
+    .active-filters:empty { display: none; }
+    .active-filters .af-title { color: var(--muted); font-size: 11px; }
+    .fchip {
+        display: inline-flex; align-items: center; gap: 4px; font-size: 11px;
+        padding: 2px 5px 2px 8px; border-radius: 999px; background: var(--accent-soft);
+        border: 1px solid var(--accent); color: var(--text);
+    }
+    .fchip.ro { padding-right: 8px; cursor: pointer; border-color: var(--warn); color: var(--warn); background: var(--warn-bg); }
+    .fchip button {
+        background: none; border: 0; color: var(--accent); cursor: pointer;
+        font-size: 13px; line-height: 1; padding: 0 2px;
+    }
+    .active-filters .reset {
+        margin-left: auto; background: var(--on); color: var(--text); border: 1px solid var(--border);
+        border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer;
+    }
     .split { display: flex; flex: 1 1 auto; min-height: 0; }
     .sidebar {
         flex: 0 0 250px; width: 250px; border-right: 1px solid var(--border);
@@ -89,7 +109,7 @@
     }
     th { color: var(--muted); font-weight: 400; position: sticky; top: 0; background: var(--bg); z-index: 1; }
     td.t { width: 74px; } td.ins { width: 120px; } td.tabx { width: 130px; }
-    td.m { width: 60px; } td.s { width: 52px; } td.ty { width: 74px; }
+    td.m { width: 60px; } td.s { width: 92px; } td.ty { width: 74px; }
     td.sz { width: 62px; text-align: right; } td.dur { width: 62px; text-align: right; }
     tbody tr { cursor: pointer; }
     tbody tr:hover { background: var(--on); }
@@ -97,6 +117,9 @@
     tbody tr.filtered-out { opacity: .45; }
     .st-2 { color: var(--ok); } .st-3 { color: var(--accent); }
     .st-4 { color: var(--warn); } .st-5 { color: var(--danger); }
+    .st-label { font-size: 10px; margin-left: 4px; opacity: .9; }
+    body.density-compact th, body.density-compact td { padding: 2px 6px; font-size: 11px; }
+    body.density-comfort th, body.density-comfort td { padding: 6px 8px; font-size: 12px; }
     .ty-img { color: var(--muted); }
     .empty { padding: 24px 12px; color: var(--muted); text-align: center; }
     .toolbar-mini { display: flex; gap: 6px; padding: 5px 8px; border-top: 1px solid var(--border); align-items: center; flex-wrap: wrap; }
@@ -145,6 +168,7 @@
         .chip { flex: 0 0 auto; }
         .sidebar { max-height: 34vh; }
         td.t, td.m, td.sz, td.dur { display: none; }
+        td.s { width: 80px; }
         .detail-panel { max-height: 48%; }
     }
 </style>
@@ -159,11 +183,14 @@
     <button id="btnExportHar" type="button" data-i18n="导出 HAR" title="导出 HAR 1.2（可在 Chrome DevTools / Playwright Trace Viewer 打开）">导出 HAR</button>
     <label class="chk" title="导出 HAR 时内联响应体与请求体（文件会变大，受条数/大小上限约束）" data-i18n-title="导出 HAR 时内联响应体与请求体（文件会变大，受条数/大小上限约束）"><input type="checkbox" id="harBodies"> <span data-i18n="含响应体">含响应体</span></label>
     <button id="btnFilter" type="button" data-i18n="过滤规则">过滤规则</button>
+    <button id="btnDensity" type="button" data-i18n="舒适" title="切换列表密度（紧凑 / 舒适）" data-i18n-title="切换列表密度（紧凑 / 舒适）">舒适</button>
     <span class="spacer"></span>
     <button id="btnBack" type="button" data-i18n="返回面板">返回面板</button>
 </header>
 
 <div class="stats" id="stats"></div>
+
+<div class="active-filters" id="activeFilters"></div>
 
 <div class="split">
     <aside class="sidebar">
