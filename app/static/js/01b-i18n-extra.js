@@ -633,4 +633,14 @@ Object.assign(I18N, {
     "关键字": {en:"Keyword", ja:"キーワード"},
     "显示已隐藏": {en:"Show hidden", ja:"非表示も表示"},
     "导出 HAR 时内联响应体与请求体（文件会变大，受条数/大小上限约束）": {en:"Inline response and request bodies when exporting HAR (larger file; subject to count/size limits)", ja:"HAR エクスポート時にレスポンスとリクエストのボディをインライン化する（ファイルは大きくなり、件数・サイズ上限あり）"},
+    // P1-3 会话取证包
+    "取证包": {en:"Forensics", ja:"フォレンジック"},
+    "采集当前筛选": {en:"Capture current view", ja:"現在の絞り込みを取得"},
+    "暂无取证包": {en:"No forensic packs yet", ja:"フォレンジックパックはありません"},
+    "失败全量": {en:"Incident", ja:"失敗全量"},
+    "成功采样": {en:"Sample", ja:"成功サンプル"},
+    "加载失败: ": {en:"Load failed: ", ja:"読み込み失敗: "},
+    "采集失败: ": {en:"Capture failed: ", ja:"取得失敗: "},
+    "删除失败: ": {en:"Delete failed: ", ja:"削除失敗: "},
+    "失败自动全量保留（默认 60 秒窗口），成功按采样率保留；所有内容强制脱敏，受包数/总字节/保留天数上限约束。": {en:"Failures are captured automatically (default 60s window); successes follow the sample rate. All content is redacted and bounded by pack count, total bytes and retention days.", ja:"失敗時は自動で全量保存（既定 60 秒ウィンドウ）、成功時はサンプリング率に従います。内容は常にマスクされ、パック数・総容量・保持日数の上限が適用されます。"},
 });

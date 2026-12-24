@@ -67,6 +67,13 @@ function makeDom(statusObj) {
         else if (u.indexOf("/api/sniff/clear") >= 0) data = { cleared: 3 };
         else if (u.indexOf("/api/sniff/enable") >= 0) data = { enabled: true };
         else if (u.indexOf("/api/sniff/har") >= 0) data = { log: { version: "1.2", pages: [], entries: [] } };
+        else if (u.indexOf("/api/forensics/collect") >= 0) data = { ok: true, pack: { id: "f1234567890abcdef1234" } };
+        else if (u.indexOf("/api/forensics/") >= 0) data = { id: "f1234567890abcdef1234", counts: { requests: 1 }, requests: [] };
+        else if (u.indexOf("/api/forensics") >= 0) data = { enabled: true, packs: [
+          { id: "f1234567890abcdef1234", created_iso: "2026-12-25T00:00:00.000Z", level: "incident",
+            reason: "schedule.fail", title: "定时任务失败", error: "boom", bytes: 512,
+            counts: { requests: 3 } }
+        ] };
         return { ok: true, status: 200, json: async () => data };
       };
       w.setInterval = () => 0;
@@ -414,6 +421,41 @@ function pushSnapshot(w) {
     ro[0].click();
     eq(w.document.getElementById("filterBox").style.display, "block", "点击提示 chip 打开过滤规则面板");
     eq(w.__errs.length, 0, "P1-2 交互无异常");
+    w.close();
+  }
+
+  console.log("[P1-3] 会话取证包弹窗");
+  {
+    const w = makeDom();
+    pushSnapshot(w);
+    ["btnForensics", "forensicsBox", "forensicsList", "btnForensicsCollect", "btnCloseForensics"].forEach(id =>
+      ok(!!w.document.getElementById(id), "存在 #" + id));
+    eq(w.document.getElementById("forensicsBox").style.display, "none", "弹窗默认隐藏");
+    w.document.getElementById("btnForensics").click();
+    await sleep(30);
+    eq(w.document.getElementById("forensicsBox").style.display, "block", "点击后打开弹窗");
+    ok(w.__fetchCalls.some(c => c.url === "/api/forensics"), "打开时加载取证包列表");
+    const list = w.document.getElementById("forensicsList");
+    ok(list.textContent.indexOf("定时任务失败") >= 0, "列表显示包标题");
+    ok(list.textContent.indexOf("失败全量") >= 0, "显示失败分级标签");
+    ok(list.textContent.indexOf("3 请求") >= 0, "显示请求数统计");
+    const dl = list.querySelector("[data-f-download]");
+    ok(!!dl, "存在下载按钮");
+    dl.click();
+    await sleep(30);
+    ok(w.__fetchCalls.some(c => c.url.indexOf("/api/forensics/f1234567890abcdef1234") >= 0 && !c.options.method), "下载先取包详情");
+    ok(w.__anchorClicks.some(x => String(x.download).endsWith(".json")), "触发 .json 下载");
+    const del = list.querySelector("[data-f-delete]");
+    del.click();
+    await sleep(30);
+    ok(w.__fetchCalls.some(c => c.url.indexOf("/api/forensics/f1234567890abcdef1234") >= 0 && c.options.method === "DELETE"), "删除调用 DELETE");
+    w.document.getElementById("btnForensicsCollect").click();
+    await sleep(30);
+    const post = w.__fetchCalls.filter(c => c.url.indexOf("/api/forensics/collect") >= 0).pop();
+    ok(!!post && String(post.options.body).indexOf('"reason":"manual"') >= 0, "采集当前筛选发送 manual 请求");
+    w.document.getElementById("btnCloseForensics").click();
+    eq(w.document.getElementById("forensicsBox").style.display, "none", "关闭按钮隐藏弹窗");
+    eq(w.__errs.length, 0, "取证包弹窗无 JS 异常");
     w.close();
   }
 

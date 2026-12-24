@@ -494,6 +494,82 @@
         setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
     }
 
+    // ---------- P1-3 会话取证包 ----------
+    function openForensics() {
+        const box = $("forensicsBox");
+        if (!box) return;
+        const show = box.style.display === "none";
+        box.style.display = show ? "block" : "none";
+        if (show) renderForensics();
+    }
+    async function renderForensics() {
+        const list = $("forensicsList");
+        if (!list) return;
+        list.textContent = "…";
+        try {
+            const d = await api("/api/forensics", {}, 8000);
+            const packs = d.packs || [];
+            if (!packs.length) {
+                list.innerHTML = '<div class="fm-empty">' + esc(tr("暂无取证包")) + "</div>";
+                return;
+            }
+            list.innerHTML = packs.map(function (pk) {
+                const c = pk.counts || {};
+                const badge = pk.level === "sample" ? tr("成功采样") : tr("失败全量");
+                const meta = esc(String(pk.created_iso || "").replace("T", " ").slice(0, 19)) +
+                    " · " + (c.requests || 0) + " " + esc(tr("请求")) +
+                    " · " + (pk.bytes || 0) + " B";
+                const sub = [pk.reason, pk.title, pk.error].filter(Boolean).map(esc).join(" · ");
+                return '<div class="fm-item"><div class="fm-line">' +
+                    '<span class="fm-badge ' + (pk.level === "sample" ? "sample" : "incident") + '">' + esc(badge) + "</span>" +
+                    "<b>" + esc(pk.title || pk.reason || pk.id) + "</b>" +
+                    '<span class="fm-meta">' + meta + "</span></div>" +
+                    (sub ? '<div class="fm-sub" title="' + sub + '">' + sub + "</div>" : "") +
+                    '<div class="fm-ops"><button type="button" data-f-download="' + esc(pk.id) + '">' + esc(tr("下载")) + "</button>" +
+                    '<button type="button" class="danger" data-f-delete="' + esc(pk.id) + '">' + esc(tr("删除")) + "</button></div></div>";
+            }).join("");
+        } catch (e) {
+            list.innerHTML = '<div class="fm-empty">' + esc(tr("加载失败: ")) + esc(e.message || e) + "</div>";
+        }
+    }
+    async function collectForensics() {
+        try {
+            const p = clientParams();
+            const shown = allRows.filter(function (r) { return filterLocal(r, p); });
+            const sids = Array.from(new Set(shown.map(function (r) { return r.sid; }).filter(Boolean)));
+            const tids = p.tid ? [p.tid] : Array.from(new Set(shown.map(function (r) { return r.tid; }).filter(Boolean)));
+            await api("/api/forensics/collect", {
+                method: "POST",
+                headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+                body: JSON.stringify({
+                    level: "incident", reason: "manual",
+                    title: "手动取证（" + (sids.length || "全部") + " 实例 / " + shown.length + " 请求）",
+                    sids: sids, tids: tids,
+                }),
+            }, 30000);
+            await renderForensics();
+        } catch (e) { alert(tr("采集失败: ") + (e.message || e)); }
+    }
+    async function forensicsAction(el) {
+        const dl = el.getAttribute("data-f-download");
+        if (dl) {
+            try {
+                const pack = await api("/api/forensics/" + encodeURIComponent(dl), {}, 15000);
+                downloadText(dl + ".json", JSON.stringify(pack, null, 2), "application/json");
+            } catch (e) { alert(tr("加载失败: ") + (e.message || e)); }
+            return;
+        }
+        const del = el.getAttribute("data-f-delete");
+        if (del) {
+            try {
+                await api("/api/forensics/" + encodeURIComponent(del), {
+                    method: "DELETE", headers: authHeaders(),
+                }, 10000);
+                await renderForensics();
+            } catch (e) { alert(tr("删除失败: ") + (e.message || e)); }
+        }
+    }
+
     // ---------- 事件绑定 ----------
     async function refreshStatus() {
         // 后台标签页不轮询，恢复可见时由 visibilitychange 立即补一次
@@ -607,6 +683,15 @@
             window.open(url, "_blank", "noopener");
         };
         $("btnBack").onclick = function () { location.href = keyQuery("/"); };
+        if ($("btnForensics")) {
+            $("btnForensics").onclick = openForensics;
+            $("btnCloseForensics").onclick = function () { $("forensicsBox").style.display = "none"; };
+            $("btnForensicsCollect").onclick = collectForensics;
+            $("forensicsList").addEventListener("click", function (e) {
+                const el = e.target.closest("[data-f-download],[data-f-delete]");
+                if (el) forensicsAction(el);
+            });
+        }
     }
 
     // 暴露给内联 onclick

@@ -140,11 +140,53 @@ def schedule_run(job: dict) -> None:
         _m().log.warning("定时任务 %s(%s) 执行失败: %s", name, jid, error)
         _m().audit("schedule.fail", sid=str(job.get("sid") or ""),
                    detail=f"{name}: {error}"[:300])
+        # P1-3：失败分级保留——自动打包失败窗口内的抓包/审计/CDP 调用序列。
+        # 取证失败绝不影响原定时任务的状态回写。
+        try:
+            fc = _forensics()
+            if fc is not None:
+                targets = [t for t in (job.get("targets") or []) if isinstance(t, dict)]
+                fc.capture_incident(
+                    reason="schedule.fail",
+                    title="定时任务失败: %s" % str(name or jid or "未命名任务")[:80],
+                    job_id=str(jid or ""),
+                    error=error,
+                    sid=str(job.get("sid") or ""),
+                    sids=[str(t.get("sid")) for t in targets if t.get("sid")],
+                    tids=[str(t.get("tid") or t.get("target_id")) for t in targets
+                          if t.get("tid") or t.get("target_id")],
+                )
+        except Exception as fe:
+            _m().log.debug("定时任务失败取证包生成失败: %s", fe)
     if error:
         _set_job_status(jid, "error", error)
     else:
         _m().audit("schedule.run", detail=name)
         _set_job_status(jid, "ok")
+        # 成功仅按采样率保留轻量样本（默认 0，不增加磁盘占用）
+        try:
+            fc = _forensics()
+            if fc is not None and fc.SAMPLE_RATE > 0:
+                fc.capture_sample(
+                    reason="schedule.ok",
+                    title="定时任务成功: %s" % str(name or jid or "未命名任务")[:80],
+                    job_id=str(jid or ""),
+                    sid=str(job.get("sid") or ""),
+                )
+        except Exception as fe:
+            _m().log.debug("定时任务成功采样取证包生成失败: %s", fe)
+
+
+def _forensics():
+    """惰性取会话取证模块；不可用时返回 None。"""
+    try:
+        if __package__:
+            from . import forensics_core
+        else:
+            import forensics_core
+        return forensics_core
+    except Exception:
+        return None
 
 
 def _schedule_run_tracked(job: dict) -> None:

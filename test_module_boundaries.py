@@ -16,7 +16,7 @@ from unittest import TestCase
 ROOT = Path(__file__).resolve().parent
 APP_DIR = ROOT / "app"
 CORE_NAMES = ("hosts_core", "share_core", "store_core", "schedules_core",
-              "scripts_core", "devtools_core", "monitor_core")
+              "scripts_core", "devtools_core", "monitor_core", "forensics_core")
 
 
 def _run(code):

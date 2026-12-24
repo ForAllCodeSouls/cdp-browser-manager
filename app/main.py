@@ -3427,10 +3427,27 @@ def cdp_http(sid: str, path: str, method: str = "GET", timeout: float = None) ->
         raise RuntimeError(f"CDP 请求失败: {e}")
 
 
+def _record_cdp_call(sid: str, tid: str, method: str, ok: bool,
+                     error: str, started: float) -> None:
+    """向会话取证模块登记一次 CDP 调用元信息（仅成功/失败、耗时，不含参数）。"""
+    try:
+        if __package__:
+            from . import forensics_core as _fc
+        else:
+            import forensics_core as _fc
+        _fc.record_cdp_call(sid, tid, method, ok, error, started,
+                            (time.time() - started) * 1000.0)
+    except Exception:
+        pass
+
+
 def cdp_command(sid: str, target_id: str, method: str, params: dict) -> dict:
     """通过 CDP WebSocket 向指定标签下发命令，等待对应 id 的响应。"""
     import websocket
 
+    started = time.time()
+    ok = False
+    err = ""
     # 防御性校验：定时任务等内部调用方可能把持久化文件里的 tid 直接传进来，
     # 若含 / ? # 等字符会拼出非预期的 ws://.../devtools/page/... 路径。
     if not valid_target_id(target_id):
@@ -3460,9 +3477,14 @@ def cdp_command(sid: str, target_id: str, method: str, params: dict) -> dict:
             if msg.get("id") == call_id:
                 if "error" in msg:
                     raise RuntimeError(str(msg["error"]))
+                ok = True
                 return msg.get("result", {})
         raise RuntimeError("CDP 命令响应超时")
+    except Exception as e:
+        err = str(e)[:200]
+        raise
     finally:
+        _record_cdp_call(sid, target_id, method, ok, err, started)
         if ws is not None:
             try:
                 ws.close()
@@ -6066,3 +6088,15 @@ else:
     from scripts_core import register as _register_scripts_core
 bind_core_deps("scripts_core", sys.modules[__name__])
 _register_scripts_core(app)
+
+
+# ===========================================================================
+# 会话取证包与失败分级保留（P1-3 / I-3）
+# 已拆到 app/forensics_core.py；依赖经 bind_core_deps 显式注入，
+# 路由由 register 注册；cdp_command 通过惰性 helper 登记调用元信息。
+if __package__:
+    from .forensics_core import register as _register_forensics_core
+else:
+    from forensics_core import register as _register_forensics_core
+bind_core_deps("forensics_core", sys.modules[__name__])
+_register_forensics_core(app)

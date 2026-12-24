@@ -34,6 +34,26 @@
     header button.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }
     header button.danger { background: var(--danger-bg); color: var(--danger); border-color: var(--danger); font-weight: 600; }
     header .spacer { flex: 1 1 auto; }
+    .forensics-modal { position: fixed; inset: 0; z-index: 30; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; padding: 16px; }
+    .forensics-modal .fm-card { width: min(720px, 100%); max-height: 82vh; display: flex; flex-direction: column; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px rgba(0,0,0,.35); }
+    .forensics-modal .fm-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+    .forensics-modal .fm-head .spacer { flex: 1 1 auto; }
+    .forensics-modal .fm-head button { background: var(--on); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; font-size: 11px; cursor: pointer; }
+    .forensics-modal .fm-head button.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }
+    .forensics-modal .fm-hint { padding: 7px 12px; color: var(--muted); font-size: 11px; line-height: 1.5; border-bottom: 1px solid var(--border); }
+    .forensics-modal .fm-list { flex: 1 1 auto; overflow: auto; padding: 8px 12px 12px; }
+    .forensics-modal .fm-item { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; background: var(--surface-2); }
+    .forensics-modal .fm-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+    .forensics-modal .fm-badge { font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); }
+    .forensics-modal .fm-badge.incident { color: var(--danger); border-color: var(--danger); }
+    .forensics-modal .fm-badge.sample { color: var(--ok); border-color: var(--ok); }
+    .forensics-modal .fm-meta { color: var(--muted); font-size: 10px; }
+    .forensics-modal .fm-sub { color: var(--muted); font-size: 11px; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .forensics-modal .fm-ops { margin-top: 6px; display: flex; gap: 6px; }
+    .forensics-modal .fm-ops button { background: var(--on); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 3px 9px; font-size: 11px; cursor: pointer; }
+    .forensics-modal .fm-ops button.danger { color: var(--danger); border-color: var(--danger); }
+    .forensics-modal .fm-empty { padding: 24px 8px; text-align: center; color: var(--muted); font-size: 12px; }
+    @media (max-width: 560px) { .forensics-modal .fm-head button { min-height: 34px; } .forensics-modal .fm-ops button { min-height: 32px; } }
     header label.chk { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); white-space: nowrap; cursor: pointer; }
     header label.chk input { padding: 0; margin: 0; width: 14px; height: 14px; }
     .state {
@@ -183,6 +203,7 @@
     <button id="btnExportHar" type="button" data-i18n="导出 HAR" title="导出 HAR 1.2（可在 Chrome DevTools / Playwright Trace Viewer 打开）">导出 HAR</button>
     <label class="chk" title="导出 HAR 时内联响应体与请求体（文件会变大，受条数/大小上限约束）" data-i18n-title="导出 HAR 时内联响应体与请求体（文件会变大，受条数/大小上限约束）"><input type="checkbox" id="harBodies"> <span data-i18n="含响应体">含响应体</span></label>
     <button id="btnFilter" type="button" data-i18n="过滤规则">过滤规则</button>
+    <button id="btnForensics" type="button" data-i18n="取证包">取证包</button>
     <button id="btnDensity" type="button" data-i18n="舒适" title="切换列表密度（紧凑 / 舒适）" data-i18n-title="切换列表密度（紧凑 / 舒适）">舒适</button>
     <span class="spacer"></span>
     <button id="btnBack" type="button" data-i18n="返回面板">返回面板</button>
@@ -294,5 +315,17 @@
 <script src="/static/js/theme-init.js"></script>
 <script src="/static/js/00-shared.js"></script>
 <script src="/static/js/07-sniff.js"></script>
+<div class="forensics-modal" id="forensicsBox" style="display:none" role="dialog" aria-modal="true">
+    <div class="fm-card">
+        <div class="fm-head">
+            <strong data-i18n="取证包">取证包</strong>
+            <span class="spacer"></span>
+            <button id="btnForensicsCollect" type="button" class="primary" data-i18n="采集当前筛选">采集当前筛选</button>
+            <button id="btnCloseForensics" type="button" data-i18n="关闭">关闭</button>
+        </div>
+        <div class="fm-hint" data-i18n="失败自动全量保留（默认 60 秒窗口），成功按采样率保留；所有内容强制脱敏，受包数/总字节/保留天数上限约束。">失败自动全量保留（默认 60 秒窗口），成功按采样率保留；所有内容强制脱敏，受包数/总字节/保留天数上限约束。</div>
+        <div class="fm-list" id="forensicsList"></div>
+    </div>
+</div>
 </body>
 </html>
