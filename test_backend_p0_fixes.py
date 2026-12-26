@@ -77,6 +77,14 @@ class _PatchedMainTest(unittest.TestCase):
         if TestClient is not None:
             self.client = TestClient(APPMain.app)
 
+    def _approval_headers(self, action, target=""):
+        """高危操作二次审批：申请一次性审批码并作为请求头携带。"""
+        r = self.client.post("/api/approval/request", json={"action": action, "target": target})
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertTrue(body.get("required"), body)
+        return {"X-Approval-Id": body["id"], "X-Approval-Code": body["code"]}
+
 
 class _SyncThread:
     """把后台执行改成同步，令「到期执行」可确定性断言。"""
@@ -413,7 +421,8 @@ class HumanizedFailureTests(_PatchedMainTest):
             self.patch(APPMain, "stop_inject_watcher", lambda *a, **kw: None)
             self.patch(APPMain.client.containers, "get",
                        mock.MagicMock(side_effect=docker.errors.APIError("boom")))
-            r = self.client.post("/api/instance/stop-all")
+            r = self.client.post("/api/instance/stop-all",
+                                 headers=self._approval_headers("instances.stop_all", "本机全部实例"))
             self.assertEqual(r.status_code, 200, r.text)
             body = r.json()
             self.assertIs(body["ok"], False)

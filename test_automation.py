@@ -46,6 +46,14 @@ class _Base(unittest.TestCase):
             p.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def _approval_headers(self, client, action, target=""):
+        """高危操作二次审批：申请一次性审批码并作为请求头携带。"""
+        r = client.post("/api/approval/request", json={"action": action, "target": target})
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertTrue(body.get("required"), body)
+        return {"X-Approval-Id": body["id"], "X-Approval-Code": body["code"]}
+
 
 class CronTests(unittest.TestCase):
     def test_01_validate(self):
@@ -440,7 +448,12 @@ class AutomationApiTests(_Base):
         self.assertEqual(rows[0]["ok"], 1)
         self.assertEqual(rows[0]["fail"], 0)
         self.assertIn("Runtime.evaluate", rows[0]["detail"])
-        self.assertEqual(self.client.delete("/api/exec-history").json()["removed"], 1)
+        # 清空执行历史属于默认高危审批操作：先确认不带审批码会被 428 拦截
+        blocked = self.client.delete("/api/exec-history")
+        self.assertEqual(blocked.status_code, 428, blocked.text)
+        self.assertTrue(blocked.json().get("approval_required"))
+        hdr = self._approval_headers(self.client, "exec_history.clear", "执行历史")
+        self.assertEqual(self.client.delete("/api/exec-history", headers=hdr).json()["removed"], 1)
         self.assertEqual(self.client.get("/api/exec-history").json()["total"], 0)
 
 

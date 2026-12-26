@@ -211,6 +211,12 @@
         // 实例列表搜索关键字：纯本地临时筛选，不进跨主机偏好同步。
         const INSTANCE_SEARCH_KEY = CDMP_CONST.STORAGE.instanceSearch;
         let instanceSearch = "";
+        // 主机侧分组折叠（第 11 轮清单 25）：{组名: true=收起}，随 UI 偏好跨主机同步。
+        let hostGroupsCollapsed = {};
+        // 按主机差异化默认（清单 30）：{host_id: {engine, launcher, stealth, timezone}}。
+        let hostPrefs = {};
+        // 当前凭据角色（清单 28）：/api/auth/whoami 返回 {role, kind, is_admin, can_write}。
+        let authInfo = { role: "admin", kind: "open", auth_required: false, is_admin: true, can_write: true };
         // 监控主面板：{sid: {ws, canvas, gen, tid, host}}，勾选列表与面板开关都持久化
         const MONITOR_KEY = CDMP_CONST.STORAGE.monitorSids;
         const MONITOR_VIEW_KEY = CDMP_CONST.STORAGE.monitorView;

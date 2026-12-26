@@ -911,6 +911,17 @@ class ProfileNameValidationTests(unittest.TestCase):
         self.assertTrue(r.json()["ok"])
 
 
+def _approval_headers(client, action, target=""):
+    """为默认高危审批动作申请一次性审批码（X-Approval-Id / X-Approval-Code）。"""
+    r = client.post("/api/approval/request", json={"action": action, "target": target})
+    if r.status_code != 200:
+        raise AssertionError("申请审批码失败: %s %s" % (r.status_code, r.text))
+    body = r.json()
+    if not body.get("required"):
+        raise AssertionError("该动作应要求审批: %s" % body)
+    return {"X-Approval-Id": body["id"], "X-Approval-Code": body["code"]}
+
+
 @unittest.skipUnless(HAS_TESTCLIENT, "需要 fastapi + httpx，CI 环境自动运行")
 class IntegrationTests(unittest.TestCase):
     @classmethod
@@ -1023,7 +1034,7 @@ class IntegrationTests(unittest.TestCase):
     def test_remote_create(self):
         client = TestClient(main.app)
         r = client.post("/instance/new", json={"host": "B", "browser_mode": "headless"})
-        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["sid"], "new-sid")
         self.assertIn("/remote/B/", r.json()["cdp_http_proxy"])
 
@@ -1033,7 +1044,9 @@ class IntegrationTests(unittest.TestCase):
         calls = []
         with patch.object(main, "stop_instance", side_effect=lambda sid: calls.append(sid)):
             for path in ("/instance/abc/stop", "/api/instance/abc/stop", "/instance/stop-all"):
-                r = client.post(path)
+                hdr = (_approval_headers(client, "instances.stop_all", "本机全部实例")
+                       if path.endswith("stop-all") else None)
+                r = client.post(path, headers=hdr)
                 self.assertEqual(r.status_code, 200, "%s -> %s" % (path, r.text))
         self.assertIn("abc", calls)
 
@@ -1214,7 +1227,7 @@ class PanelUiStateTests(unittest.TestCase):
     def test_401_reveals_key_entry(self):
         i = self.src.index("async function api(")
         # R2-05 + M-62：401 判定已收敛到共享 requestJson，页面只保留 on401 语义。
-        seg = self.src[i:i + 1600]
+        seg = self.src[i:i + 3200]
         self.assertIn("on401: async function", seg)
         self.assertIn("res.status === 401 && ctx.on401", self.src)
         self.assertIn("authRequired = true", seg)
@@ -1333,7 +1346,7 @@ class PanelEcoAndShareTests(unittest.TestCase):
                       "!document.hidden && !bgEcoMode", "state.connect = connect;"):
             self.assertIn(token, self.src)
         i = self.src.index("function enterBgEco()")
-        seg = self.src[i:i + 1600]
+        seg = self.src[i:i + 3200]
         self.assertIn("castWs.close()", seg)
         self.assertIn("frameHost", seg)  # iframe 也要移除，VNC 才能真正断流
         j = self.src.index("function leaveBgEco()")
@@ -1870,7 +1883,7 @@ class PanelEcoAndShareTests(unittest.TestCase):
         self.assertIn('host === CDMP_CONST.HOST_LOCAL', seg)
         self.assertIn("pool = profiles.filter(p => !p.used_by)", seg)
         self.assertIn("remoteProfiles.filter(p => p.host === host && !p.used_by)", seg)
-        self.assertIn('onchange="refreshReuseOptions()"', s)
+        self.assertIn('onchange="onCreateHostChange()"', s)
         # 后端通用远端代理必须放行 DELETE，否则远端删除会 405。
         self.assertIn('methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]', self.main_src)
 
@@ -2043,7 +2056,8 @@ class ProfileSafetyAndMigrationTests(unittest.TestCase):
         self.assertIn("remoteProfiles.filter(p => p.host === host && !p.used_by)", seg)
         self.assertIn("await loadRemoteProfiles()", seg)  # 首次切主机主动拉取
         self.assertIn('id="reuseHint"', s)
-        self.assertIn("onchange=\"refreshReuseOptions()\"", s)
+        self.assertIn("onchange=\"onCreateHostChange()\"", s)
+        self.assertIn("refreshReuseOptions()", s[s.index("function onCreateHostChange()"):s.index("function onCreateHostChange()") + 500])
         # 后端创建时 host 来自 createHost，确认远端目录由远端 manager 自己挂载。
         self.assertIn("host: createHost,", s)
 
@@ -3170,24 +3184,31 @@ class NewFeaturesTests(unittest.TestCase):
         self.assertEqual(backup["data"]["snippets"][0]["id"], "s1")
         (self.tmp / "snippets.json").write_text("[]", encoding="utf-8")
         r = self.client.post("/api/config/import", json=backup)
+        self.assertEqual(r.status_code, 428, r.text)
+        self.assertEqual(r.json().get("action"), "config.restore")
+        r = self.client.post("/api/config/import", json=backup,
+                             headers=_approval_headers(self.client, "config.restore", "配置备份"))
         self.assertEqual(r.status_code, 200)
         self.assertIn("snippets", r.json()["restored"])
         self.assertEqual(json.loads((self.tmp / "snippets.json").read_text())[0]["id"], "s1")
 
     def test_config_import_reject_bad_format(self):
-        r = self.client.post("/api/config/import", json={"format": "wrong"})
+        r = self.client.post("/api/config/import", json={"format": "wrong"},
+                             headers=_approval_headers(self.client, "config.restore", "配置备份"))
         self.assertEqual(r.status_code, 400)
 
     def test_config_import_skips_dirty_values(self):
         payload = {"format": "cdp-manager-backup", "version": 1,
                    "data": {"snippets": "not-a-list", "tags": 42}}
-        r = self.client.post("/api/config/import", json=payload)
+        r = self.client.post("/api/config/import", json=payload,
+                             headers=_approval_headers(self.client, "config.restore", "配置备份"))
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["restored"], [])
 
     def test_config_import_reject_future_version(self):
         payload = {"format": "cdp-manager-backup", "version": 999, "data": {}}
-        r = self.client.post("/api/config/import", json=payload)
+        r = self.client.post("/api/config/import", json=payload,
+                             headers=_approval_headers(self.client, "config.restore", "配置备份"))
         self.assertEqual(r.status_code, 400)
 
     # ---- 批量打开网址（batch/exec 扩展 Page.navigate） ----

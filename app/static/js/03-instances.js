@@ -188,6 +188,90 @@
             if (sel) writeTimezonePref(sel.value);
         }
 
+        // ---- 按主机差异化默认（清单 30）----
+        // hostPrefs[host] = {engine, launcher, stealth, timezone}：打开新建弹窗或切换
+        // 目标主机时自动套用；未设置时沿用全局上次选择，不改变既有行为。
+        function applyHostPrefsToCreate(host) {
+            const hid = host || CDMP_CONST.HOST_LOCAL;
+            const p = (hostPrefs && hostPrefs[hid]) || null;
+            if (p) {
+                if (p.engine && $("createBrowser")) {
+                    const has = Array.prototype.some.call($("createBrowser").options || [],
+                        o => o.value === p.engine);
+                    if (has) $("createBrowser").value = p.engine;
+                }
+                if (p.launcher && $("createLauncher")) {
+                    const has = Array.prototype.some.call($("createLauncher").options || [],
+                        o => o.value === p.launcher);
+                    if (has) $("createLauncher").value = p.launcher;
+                }
+                if (typeof p.stealth === "boolean" && $("createStealth")) {
+                    $("createStealth").checked = p.stealth;
+                }
+                if (typeof p.timezone === "string" && $("createTimezone") && tzValid(p.timezone)) {
+                    const has = Array.prototype.some.call($("createTimezone").options || [],
+                        o => o.value === p.timezone);
+                    $("createTimezone").value = has ? p.timezone : "";
+                }
+            }
+            updateHostPrefHint(hid);
+        }
+        function updateHostPrefHint(host) {
+            const el = $("hostPrefHint");
+            if (!el) return;
+            const hid = host || ($("createHost") ? $("createHost").value : CDMP_CONST.HOST_LOCAL);
+            const p = hostPrefs && hostPrefs[hid];
+            if (p) {
+                const parts = [];
+                if (p.engine) parts.push("内核 " + p.engine);
+                if (p.launcher) parts.push("启动器 " + p.launcher);
+                if (typeof p.stealth === "boolean") parts.push("伪装 " + (p.stealth ? "开" : "关"));
+                if (p.timezone) parts.push("时区 " + p.timezone);
+                el.textContent = "该主机已设置默认：" + (parts.join(" · ") || "（空）") + "。切换主机时自动套用。";
+            } else {
+                el.textContent = "该主机未设置差异化默认，沿用全局上次选择。可把当前选项记为该主机默认。";
+            }
+        }
+        function onCreateHostChange() {
+            applyHostPrefsToCreate($("createHost") ? $("createHost").value : CDMP_CONST.HOST_LOCAL);
+            refreshReuseOptions();
+        }
+        function saveHostPrefFromCreate() {
+            const hid = $("createHost") ? $("createHost").value : CDMP_CONST.HOST_LOCAL;
+            const tzRaw = $("createTimezone") ? $("createTimezone").value : "";
+            const item = {
+                engine: $("createBrowser") ? $("createBrowser").value : "full",
+                launcher: $("createLauncher") ? $("createLauncher").value : "chrome",
+                stealth: !!($("createStealth") && $("createStealth").checked),
+                timezone: tzValid(tzRaw) ? tzRaw : "",
+            };
+            hostPrefs = Object.assign({}, hostPrefs || {});
+            hostPrefs[hid] = item;
+            if (typeof saveHostPrefs === "function") saveHostPrefs();
+            pushPrefs();
+            updateHostPrefHint(hid);
+            toast("已记住「" + (hid === CDMP_CONST.HOST_LOCAL ? "本机" : hid) + "」的新建默认选项", "ok");
+        }
+        function clearHostPrefForCreate() {
+            const hid = $("createHost") ? $("createHost").value : CDMP_CONST.HOST_LOCAL;
+            if (!hostPrefs || !hostPrefs[hid]) { toast("该主机没有差异化默认"); return; }
+            hostPrefs = Object.assign({}, hostPrefs || {});
+            delete hostPrefs[hid];
+            if (typeof saveHostPrefs === "function") saveHostPrefs();
+            pushPrefs();
+            // 清除后回到全局上次选择，而不是保留刚被覆盖的表单值。
+            const stealthBox = $("createStealth");
+            if (stealthBox) stealthBox.checked = readStealthPref();
+            const tzSel = $("createTimezone");
+            if (tzSel) {
+                const want = readTimezonePref();
+                const has = Array.prototype.some.call(tzSel.options || [], o => o.value === want);
+                tzSel.value = has ? want : "";
+            }
+            updateHostPrefHint(hid);
+            toast("已清除该主机的差异化默认", "ok");
+        }
+
         // ---- 新建实例弹窗 ----
         // 从哪个分组点 +，就只能建哪类实例：temp=临时目录；persist=持久目录（新建或复用）。
         function openCreate(group) {
@@ -222,6 +306,8 @@
                 const has = Array.prototype.some.call(tzSel.options || [], o => o.value === wantTz);
                 tzSel.value = has ? wantTz : "";
             }
+            // 目标主机若配置了差异化默认，覆盖上面的全局上次选择。
+            applyHostPrefsToCreate($("createHost") ? $("createHost").value : CDMP_CONST.HOST_LOCAL);
             $("createMask").classList.add("open");
         }
         function closeCreate() { $("createMask").classList.remove("open"); }
@@ -567,33 +653,66 @@
 
         // M-62：fetch / 鉴权头 / 超时 / 错误归一化由 CDMP_SHARED.requestJson 统一实现，
         // 这里只保留面板特有的 401 语义（显示密钥入口 + 换票后提示刷新）。
-        async function api(url, options = {}, timeoutMs = 15000) {
-            return CDMP_SHARED.requestJson(url, options, timeoutMs, {
-                apiKey: apiKey,
-                scopeUrl: scopeUrl,
-                formatDetail: function (detail, statusText) { return detail || statusText; },
-                on401: async function () {
-                    // 401 说明服务端确实需要密钥（即使 /api/hosts 探测失败过），
-                    // 这里兜底显示入口，并阻止后续轮询再次触发弹窗风暴。
-                    authRequired = true;
-                    updateKeyLabel();
-                    // /api/ticket 自身用长期 key 走 header，跳过检查避免递归。
-                    if (apiKey && String(url).indexOf("/api/ticket") === -1) {
-                        await refreshTicket();
-                        // R3-05：换到有效票就返回 true，由共享层重试原请求；
-                        // 此时不再弹密钥框，也不再误报「密钥无效」。
-                        if (ticketValid()) return true;
-                        notifyTicketExpired();
-                        showKeyMask("凭证已过期，请刷新页面（也可重新输入 API 密钥）。");
+        // 第 11 轮：再统一挂两件事——
+        //   1) 观察员（只读角色）写操作在发请求前拦截，给出明确原因；
+        //   2) 高危接口返回 428 approval_required 时弹出二次确认，确认后申请一次性
+        //      审批码（POST /api/approval/request）并携带 X-Approval-Id/Code 自动重试一次。
+        async function api(url, options = {}, timeoutMs = 15000, _approvalRetried = false) {
+            const method = String((options && options.method) || "GET").toUpperCase();
+            const isWrite = method === "POST" || method === "PUT" || method === "DELETE" || method === "PATCH";
+            if (isWrite && !_approvalRetried && typeof roleWriteDenied === "function") {
+                const why = roleWriteDenied(url);
+                if (why) {
+                    const err = new Error(why);
+                    err.status = 403;
+                    err.code = "role_forbidden";
+                    throw err;
+                }
+            }
+            try {
+                return await CDMP_SHARED.requestJson(url, options, timeoutMs, {
+                    apiKey: apiKey,
+                    scopeUrl: scopeUrl,
+                    formatDetail: function (detail, statusText) { return detail || statusText; },
+                    on401: async function () {
+                        // 401 说明服务端确实需要密钥（即使 /api/hosts 探测失败过），
+                        // 这里兜底显示入口，并阻止后续轮询再次触发弹窗风暴。
+                        authRequired = true;
+                        updateKeyLabel();
+                        // /api/ticket 自身用长期 key 走 header，跳过检查避免递归。
+                        if (apiKey && String(url).indexOf("/api/ticket") === -1) {
+                            await refreshTicket();
+                            // R3-05：换到有效票就返回 true，由共享层重试原请求；
+                            // 此时不再弹密钥框，也不再误报「密钥无效」。
+                            if (ticketValid()) return true;
+                            notifyTicketExpired();
+                            showKeyMask("凭证已过期，请刷新页面（也可重新输入 API 密钥）。");
+                            return false;
+                        }
+                        // 没有可换票的长期 key，或换票接口本身返回 401：确实是密钥问题。
+                        showKeyMask(apiKey
+                            ? "API 密钥无效或缺失，请重新输入。密钥只保存在当前浏览器。"
+                            : "服务端启用了 API_KEY，请输入后再操作。密钥只保存在当前浏览器。");
                         return false;
                     }
-                    // 没有可换票的长期 key，或换票接口本身返回 401：确实是密钥问题。
-                    showKeyMask(apiKey
-                        ? "API 密钥无效或缺失，请重新输入。密钥只保存在当前浏览器。"
-                        : "服务端启用了 API_KEY，请输入后再操作。密钥只保存在当前浏览器。");
-                    return false;
+                });
+            } catch (e) {
+                if (e && e.status === 428 && e.approval && !_approvalRetried &&
+                    typeof confirmHighRisk === "function" && typeof requestApprovalCode === "function") {
+                    const proceeded = await confirmHighRisk(e.approval);
+                    if (!proceeded) {
+                        const err = new Error("已取消高危操作，未产生任何变更");
+                        err.cancelled = true;
+                        throw err;
+                    }
+                    const proof = await requestApprovalCode(e.approval);
+                    const headers = Object.assign({}, (options && options.headers) || {}, {
+                        "X-Approval-Id": proof.id, "X-Approval-Code": proof.code,
+                    });
+                    return api(url, Object.assign({}, options, { headers }), timeoutMs, true);
                 }
-            });
+                throw e;
+            }
         }
 
         // 拉取各远端主机的持久目录：通过本机 /remote/<host>/api/profiles 代理，

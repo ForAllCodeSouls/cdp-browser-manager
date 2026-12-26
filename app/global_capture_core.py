@@ -41,7 +41,7 @@ else:
 REQUIRED_DEPS = (
     "log", "INSTANCES", "LOCK", "DATA_DIR", "container_ip_for_sid",
     "cdp_http", "_load_json", "_save_json", "STORE_FILES",
-    "query_key_ok", "run_in_threadpool",
+    "query_key_ok", "run_in_threadpool", "require_approval",
 )
 
 
@@ -2030,7 +2030,9 @@ def register(app):
         return query_rows({"limit": 1})
 
     @app.post("/api/sniff/clear")
-    async def api_sniff_clear():
+    async def api_sniff_clear(request: Request):
+        # 清单 29：清空抓包缓冲默认纳入高危二次审批。
+        _m().require_approval(request, "sniff.clear", "抓包缓冲")
         n = clear_records()
         return {"cleared": n}
 

@@ -40,6 +40,28 @@ def _m():
     return fallback_main(__name__)
 
 
+def _access():
+    """惰性取多主机与权限模块（主机分组/标签）；不可用返回 None。"""
+    try:
+        if __package__:
+            from . import access_core as mod
+        else:
+            import access_core as mod
+        return mod
+    except Exception:
+        return None
+
+
+def _host_with_meta(host: dict) -> dict:
+    """主机条目附加分组/标签（清单 25），未设置时给空值保持字段稳定。"""
+    ac = _access()
+    meta = ac.host_meta(host.get("id", "")) if ac is not None else {"group": "", "tags": []}
+    out = dict(host)
+    out["group"] = meta["group"]
+    out["tags"] = meta["tags"]
+    return out
+
+
 async def api_hosts(request: Request):
     """主机列表（免鉴权，供面板在输入密钥前判断是否需要鉴权）。
 
@@ -56,10 +78,10 @@ async def api_hosts(request: Request):
         "auth_required": bool(_m().API_KEY),
         "needs_key": needs_key,
         "hosts": [] if needs_key else [
-            {"id": "local", "name": "本机", "base": "", "removable": False}
+            _host_with_meta({"id": "local", "name": "本机", "base": "", "removable": False})
         ] + [
-            {"id": h["id"], "name": h["name"], "base": h["base"],
-             "removable": h["id"] in ui_ids}
+            _host_with_meta({"id": h["id"], "name": h["name"], "base": h["base"],
+                             "removable": h["id"] in ui_ids})
             for h in _m().REMOTE_HOSTS
         ],
     }
@@ -142,6 +164,10 @@ async def api_hosts_add(request: Request):
 
 async def api_hosts_delete(host_id: str, request: Request):
     """删除面板添加的远程主机（只移除接入关系，远端实例不受影响）。"""
+    ac = _access()
+    if ac is not None:
+        # 清单 29：删除主机可被管理员纳入高危二次审批（默认不要求）。
+        ac.require_approval(request, "hosts.delete", host_id)
     with _m()._STORE_LOCK:
         before = len(_m().UI_REMOTE_HOSTS)
         _m().UI_REMOTE_HOSTS[:] = [h for h in _m().UI_REMOTE_HOSTS if h["id"] != host_id]
@@ -152,6 +178,11 @@ async def api_hosts_delete(host_id: str, request: Request):
             )
         _m().save_ui_hosts()
         _m().reload_hosts()
+    if ac is not None:
+        try:
+            ac.drop_host_meta(host_id)
+        except Exception:
+            pass
     _m().log.info("面板删除远程主机 %s", host_id)
     return {"ok": True}
 
@@ -176,28 +207,54 @@ async def api_link_tokens(request: Request):
     if not _m().long_lived_key_ok(_m().request_credential(request)):
         raise HTTPException(status_code=401, detail="API 密钥无效或缺失")
     with _m()._STORE_LOCK:
-        tokens = [
-            {"masked": _m()._mask_secret(t), "created": _token_created(m), "token": t}
-            for t, m in _m().LINK_TOKENS.items()
-        ]
-    return {"auth_required": bool(_m().API_KEY), "tokens": tokens}
+        tokens = []
+        for t, m in _m().LINK_TOKENS.items():
+            meta = m if isinstance(m, dict) else {}
+            role = meta.get("role") if meta.get("role") in ("admin", "operator", "viewer") else "admin"
+            tokens.append({
+                "masked": _m()._mask_secret(t), "created": _token_created(m), "token": t,
+                # 清单 28：令牌带角色（旧令牌无 role 字段按管理员兼容）。
+                "role": role, "name": str(meta.get("name") or "")[:40],
+            })
+    return {"auth_required": bool(_m().API_KEY), "tokens": tokens,
+            "roles": ["admin", "operator", "viewer"]}
 
 
 async def api_link_token_create(request: Request):
-    """生成本机接入令牌：给其他主机的面板粘贴连接串（本机地址|令牌）用。"""
+    """生成本机接入令牌：给其他主机的面板粘贴连接串（本机地址|令牌）用。
+
+    可选 JSON 体 {"role": "admin|operator|viewer", "name": "用途备注"}；
+    不带体或旧客户端默认管理员，行为与升级前一致。
+    """
     if not _m().long_lived_key_ok(_m().request_credential(request)):
         raise HTTPException(status_code=401, detail="API 密钥无效或缺失")
+    role, name = "admin", ""
+    try:
+        raw = await request.body()
+        if raw:
+            body = json.loads(raw.decode("utf-8", "replace"))
+            if isinstance(body, dict):
+                want_role = str(body.get("role") or "").strip() or "admin"
+                if want_role not in ("admin", "operator", "viewer"):
+                    raise HTTPException(status_code=400, detail="角色只能是 admin / operator / viewer")
+                role = want_role
+                name = str(body.get("name") or "").strip()[:40]
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
     token = secrets.token_hex(24)
     with _m()._STORE_LOCK:
-        _m().LINK_TOKENS[token] = {"created": int(time.time())}
+        _m().LINK_TOKENS[token] = {"created": int(time.time()), "role": role, "name": name}
         saved = _m().save_link_tokens()
     if not saved:
         raise HTTPException(
             status_code=500,
             detail="令牌保存失败（数据目录不可写），请检查 DATA_DIR 挂载",
         )
-    _m().log.info("生成新的本机接入令牌（当前共 %d 个）", len(_m().LINK_TOKENS))
-    return {"ok": True, "token": token, "created": int(time.time())}
+    _m().log.info("生成新的本机接入令牌（角色 %s，当前共 %d 个）", role, len(_m().LINK_TOKENS))
+    return {"ok": True, "token": token, "created": int(time.time()),
+            "role": role, "name": name}
 
 
 async def api_link_token_revoke(request: Request, token: str = ""):

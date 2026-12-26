@@ -146,6 +146,7 @@
                 <input type="checkbox" id="logToggle" onchange="toggleLogs(this.checked)">
                 <span class="switch"></span>
             </label>
+            <span id="roleBadge" class="badge role-badge" style="display:none" title="当前凭据角色"></span>
             <button id="btnKey" onclick="openKey()" class="btn-icon" style="display:none" title="设置本机 API 密钥（服务端启用 API_KEY 时才需要）"><svg class="ico"><use href="#i-key"/></svg><span id="keyLabel">密钥</span></button>
             <button id="btnRemote" onclick="openRemote()" class="btn-icon" title="远程接入：添加远端主机，或生成本机接入令牌给其他主机远控"><svg class="ico"><use href="#i-link"/></svg><span>远程</span></button>
             <button id="btnShare" onclick="openShare()" class="btn-icon" title="只读分享：拖入浏览器生成观看链接，观看端不能操控"><svg class="ico"><use href="#i-share"/></svg><span>分享</span></button>
@@ -187,6 +188,12 @@
                         <button onclick="openVault()"><svg class="ico"><use href="#i-lock"/></svg>保险库</button>
                         <button onclick="openSniff()"><svg class="ico"><use href="#i-wave"/></svg>全局抓包</button>
                         <button onclick="openResilience()"><svg class="ico"><use href="#i-shield"/></svg>系统健康</button>
+                    </div>
+                    <div class="tool-group">
+                        <div class="tool-group-title">多主机与权限</div>
+                        <button onclick="openGlobalSearch()"><svg class="ico"><use href="#i-search"/></svg>跨主机搜索</button>
+                        <button onclick="openTopo()"><svg class="ico"><use href="#i-chart"/></svg>主机延迟与拓扑</button>
+                        <button onclick="openRiskPolicy()"><svg class="ico"><use href="#i-shield"/></svg>高危审批策略</button>
                     </div>
                     <div class="tool-group">
                         <div class="tool-group-title">录制与界面</div>
@@ -340,7 +347,7 @@
             <h3 id="createTitle">新建浏览器实例</h3>
             <div class="row" id="hostRow" style="display:none">
                 <label for="createHost">目标主机</label>
-                <select id="createHost" onchange="refreshReuseOptions()" data-i18n-raw></select>
+                <select id="createHost" onchange="onCreateHostChange()" data-i18n-raw></select>
                 <div class="hint">远端主机由本机面板代理创建，远端密钥不用填写。</div>
             </div>
             <div class="row">
@@ -393,6 +400,14 @@
                     <option value="UTC">UTC</option>
                 </select>
                 <div class="hint">浏览器内的 JS Date、Cookie 过期时间与日志时间按该时区计算（启动层注入 TZ 环境变量，创建后不可更改）。留空跟随容器默认（UTC）。</div>
+            </div>
+            <div class="row" id="hostPrefRow">
+                <label>按主机差异化默认</label>
+                <div class="hint" id="hostPrefHint" style="margin-top:0">该主机未设置差异化默认，沿用全局上次选择。</div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+                    <button type="button" class="btn-mini" onclick="saveHostPrefFromCreate()">把当前选项记为该主机默认</button>
+                    <button type="button" class="btn-mini" onclick="clearHostPrefForCreate()">清除该主机覆盖</button>
+                </div>
             </div>
             <div class="row" id="modeRow">
                 <label for="createMode">持久目录来源</label>
@@ -903,6 +918,14 @@
             </div>
             <div class="row">
                 <label>本机接入令牌（把本机提供给其他主机远控）</label>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+                    <select id="linkTokenRole" aria-label="新令牌角色" style="flex:1;min-width:130px">
+                        <option value="admin">管理员（完整权限）</option>
+                        <option value="operator">操作员（不可改主机 / 令牌 / 分享 / 恢复配置）</option>
+                        <option value="viewer">观察员（只读，不能写操作）</option>
+                    </select>
+                    <input id="linkTokenName" placeholder="备注名（可选）" maxlength="40" autocomplete="off" style="flex:1;min-width:100px">
+                </div>
                 <button id="btnGenToken" onclick="genLinkToken()" style="width:100%">生成接入令牌</button>
                 <div id="linkTokenBox" style="display:none;margin-top:8px">
                     <input id="linkSelfBase" placeholder="本机对外地址，如 https://a.example.com（默认按当前访问地址）" style="margin-bottom:8px">
@@ -911,7 +934,7 @@
                 </div>
                 <div class="hint" id="linkTokenList" data-i18n-raw></div>
             </div>
-            <div class="foot">连接串 = 地址|令牌。令牌等同本机完整管理权限，只发给自己的其他主机；保存在服务端数据目录，重启不丢；吊销后旧连接串立即失效。若本机已设置 API_KEY，令牌与它等效。弹窗打开期间主机与令牌列表每 3 秒自动刷新，无需手动刷新。</div>
+            <div class="foot">连接串 = 地址|令牌。令牌按所选角色受限（旧令牌默认管理员）；只发给自己的其他主机；保存在服务端数据目录，重启不丢；吊销后旧连接串立即失效。若本机已设置 API_KEY，令牌与它等效。弹窗打开期间主机与令牌列表每 3 秒自动刷新，无需手动刷新。</div>
             <div class="actions">
                 <button onclick="closeRemote()">关闭</button>
             </div>
@@ -1106,6 +1129,72 @@
         </div>
     </div>
 
+    <!-- 跨主机统一搜索弹窗 -->
+    <div class="mask" role="dialog" aria-modal="true" id="searchMask" onclick="if(event.target===this) closeGlobalSearch()">
+        <div class="panel wide-panel">
+            <h3>跨主机搜索</h3>
+            <div class="dev-toolbar">
+                <input id="searchInput" type="text" autocomplete="off" spellcheck="false" placeholder="搜索主机 / 实例 / 标签 / 抓包 / 审计 / 片段（空格分隔多关键字）" style="flex:1;min-width:180px" maxlength="80" oninput="onGlobalSearchInput()" onkeydown="onGlobalSearchKey(event)">
+                <select id="searchType" aria-label="搜索范围" onchange="runGlobalSearch()">
+                    <option value="">全部类别</option>
+                    <option value="hosts">仅主机</option>
+                    <option value="instances">仅实例</option>
+                    <option value="capture">仅抓包</option>
+                    <option value="audit">仅审计</option>
+                    <option value="snippets">仅片段</option>
+                </select>
+                <button type="button" class="btn-mini" onclick="runGlobalSearch()">搜索</button>
+            </div>
+            <div class="hint" id="searchMeta"></div>
+            <div class="search-results" id="searchResults" data-i18n-raw><div class="dev-empty">输入关键字开始搜索。</div></div>
+            <div class="actions"><button onclick="closeGlobalSearch()">关闭</button></div>
+        </div>
+    </div>
+
+    <!-- 主机延迟与拓扑弹窗 -->
+    <div class="mask" role="dialog" aria-modal="true" id="topoMask" onclick="if(event.target===this) closeTopo()">
+        <div class="panel wide-panel">
+            <h3>主机延迟与拓扑</h3>
+            <div class="hint">并发探测各远端主机的 /api/health 与实例数量：展示在线状态、往返延迟、最近 20 次采样在线率与运行/总实例数；弹窗打开期间每 8 秒自动刷新。</div>
+            <div class="dev-toolbar"><span class="hint" id="topoHint"></span><span class="spacer"></span><button type="button" class="btn-mini" onclick="loadTopo(true)">立即刷新</button></div>
+            <div id="topoBody" data-i18n-raw><div class="dev-empty">加载中…</div></div>
+            <div class="actions"><button onclick="closeTopo()">关闭</button></div>
+        </div>
+    </div>
+
+    <!-- 高危操作二次审批策略弹窗 -->
+    <div class="mask" role="dialog" aria-modal="true" id="riskMask" onclick="if(event.target===this) closeRiskPolicy()">
+        <div class="panel wide-panel">
+            <h3>高危操作二次审批策略</h3>
+            <div id="riskPolicyBody" data-i18n-raw><div class="dev-empty">加载中…</div></div>
+            <div class="actions">
+                <button onclick="closeRiskPolicy()">关闭</button>
+                <button class="btn-primary" id="btnSaveRiskPolicy" onclick="saveRiskPolicy()">保存策略</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 主机分组与标签编辑弹窗 -->
+    <div class="mask" role="dialog" aria-modal="true" id="hostMetaMask" onclick="if(event.target===this) closeHostMetaEdit()">
+        <div class="panel">
+            <h3 id="hostMetaTitle">主机分组与标签</h3>
+            <div class="row">
+                <label for="hostMetaGroup">主机分组（可选，最多 30 字）</label>
+                <input id="hostMetaGroup" maxlength="30" placeholder="例如：机房A / 电商组 / 海外节点" autocomplete="off">
+                <div class="hint">同一分组的主机会在实例列表顶部的主机筛选器里折叠成一组，点组名可收起/展开。</div>
+            </div>
+            <div class="row">
+                <label for="hostMetaTags">主机标签（可选，逗号分隔，最多 8 个）</label>
+                <input id="hostMetaTags" maxlength="160" placeholder="例如：香港, 高速, 生产" autocomplete="off">
+                <div class="hint">标签展示在远程主机列表与搜索结果中，也参与跨主机统一搜索。</div>
+            </div>
+            <div class="actions">
+                <button onclick="closeHostMetaEdit()">取消</button>
+                <button class="btn-primary" onclick="saveHostMetaEdit()">保存</button>
+            </div>
+        </div>
+    </div>
+
     <!-- 角色主题立绘装饰层：仅角色主题显示（CSS 控制），纯装饰不接收指针事件 -->
     <div class="theme-art" id="themeArt" aria-hidden="true"></div>
 
@@ -1119,5 +1208,6 @@
     <script src="/static/js/06-boot.js"></script>
     <script src="/static/js/08-resilience.js"></script>
     <script src="/static/js/09-automation.js"></script>
+    <script src="/static/js/10-access.js"></script>
 </body>
 </html>

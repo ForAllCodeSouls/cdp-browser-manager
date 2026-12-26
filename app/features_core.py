@@ -25,7 +25,7 @@ else:
 REQUIRED_DEPS = (
     "log", "parse_json_body", "get_instance", "audit", "run_in_threadpool",
     "STORE_FILES", "DATA_DIR", "_load_json",
-    "_save_json", "_STORE_LOCK", "INSTANCES", "LOCK",
+    "_save_json", "_STORE_LOCK", "INSTANCES", "LOCK", "require_approval",
 )
 
 
@@ -215,6 +215,8 @@ async def api_config_export():
 
 
 async def api_config_import(request: Request):
+    # 清单 29：恢复配置备份会覆盖多份数据文件，默认纳入高危二次审批。
+    _m().require_approval(request, "config.restore", "配置备份")
     body = await _m().parse_json_body(request)
     if body.get("format") != "cdp-manager-backup":
         raise HTTPException(status_code=400, detail="不是有效的配置备份文件")

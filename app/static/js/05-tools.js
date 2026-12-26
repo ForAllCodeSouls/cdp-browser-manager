@@ -220,6 +220,66 @@
                 toast("已保存显示名/备注", "ok");
             }).catch(e => toast("保存失败: " + e.message, "error"));
         }
+        // 主机分组折叠（清单 25）：点分组芯片收起/展开该组的主机芯片，状态随 UI 偏好同步。
+        function toggleHostGroup(group) {
+            const key = String(group || "").trim();
+            if (!key) return;
+            hostGroupsCollapsed = Object.assign({}, hostGroupsCollapsed || {});
+            const collapsing = !hostGroupsCollapsed[key];
+            hostGroupsCollapsed[key] = collapsing;
+            if (typeof saveHostGroups === "function") saveHostGroups();
+            // 正在筛选的主机被收起后不可见：回落到「全部」，避免列表被隐藏条件锁住。
+            if (collapsing && (hosts || []).some(h =>
+                h.id === hostFilter && String(h.group || "").trim() === key)) {
+                hostFilter = "all";
+                saveHostFilter();
+            }
+            render();
+            pushPrefs();
+        }
+
+        // 主机分组/标签编辑（清单 25）：普通输入弹窗，保存走 PUT /api/hosts/{id}/meta。
+        let hostMetaEditId = "";
+        function openHostMetaEdit(id) {
+            const h = (hosts || []).find(x => x.id === id);
+            if (!h) { toast("主机不存在或已移除", "error"); return; }
+            hostMetaEditId = id;
+            if ($("hostMetaTitle")) $("hostMetaTitle").textContent = "主机分组与标签 · " + (h.name || h.id);
+            if ($("hostMetaGroup")) $("hostMetaGroup").value = h.group || "";
+            if ($("hostMetaTags")) $("hostMetaTags").value = (Array.isArray(h.tags) ? h.tags : []).join(", ");
+            const mask = $("hostMetaMask");
+            if (mask) mask.classList.add("open");
+            setTimeout(() => { try { $("hostMetaGroup").focus(); } catch (e) {} }, 0);
+        }
+        function closeHostMetaEdit() {
+            const mask = $("hostMetaMask");
+            if (mask) mask.classList.remove("open");
+            hostMetaEditId = "";
+        }
+        function saveHostMetaEdit() {
+            const id = hostMetaEditId;
+            if (!id) { closeHostMetaEdit(); return; }
+            const group = ($("hostMetaGroup") ? $("hostMetaGroup").value : "").trim();
+            const tags = ($("hostMetaTags") ? $("hostMetaTags").value : "").trim();
+            api("/api/hosts/" + encodeURIComponent(id) + "/meta", {
+                method: "PUT", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ group: group, tags: tags }),
+            }).then(r => {
+                const h = (hosts || []).find(x => x.id === id);
+                if (h) {
+                    h.group = (r && typeof r.group === "string") ? r.group : "";
+                    h.tags = (r && Array.isArray(r.tags)) ? r.tags : [];
+                }
+                closeHostMetaEdit();
+                render();
+                if ($("remoteMask") && $("remoteMask").classList.contains("open") &&
+                    typeof refreshRemotePanel === "function") {
+                    refreshRemotePanel();
+                }
+                toast("已保存主机分组/标签", "ok");
+            }).catch(e => toast("保存失败: " + e.message, "error"));
+        }
+
         function renderHostFilter(all) {
             // 统计各主机实例数（本机永远在第一个，远端按 hosts 顺序）。
             const counts = {};
@@ -230,22 +290,57 @@
             // R3-06：key 字段仅给静态项；远端主机名是用户数据，不参与翻译。
             const opts = [{ id: "all", name: "全部", n: all.length, key: "全部" }];
             opts.push({ id: CDMP_CONST.HOST_LOCAL, name: "本机", n: counts.local || 0, key: "本机" });
-            for (const h of hosts) {
-                if (h.id === CDMP_CONST.HOST_LOCAL) continue;
-                opts.push({ id: h.id, name: h.name || h.id, n: counts[h.id] || 0 });
-            }
+            const remotes = (hosts || []).filter(h => h.id !== CDMP_CONST.HOST_LOCAL).map(h => ({
+                id: h.id, name: h.name || h.id, n: counts[h.id] || 0,
+                group: String(h.group || "").trim(),
+                tags: Array.isArray(h.tags) ? h.tags : [],
+            }));
+            for (const r of remotes) opts.push(r);
             // 选中项已不存在（主机被删/实例清空）时回落到全部，避免空白列表。
             if (hostFilter !== "all" && !opts.some(o => o.id === hostFilter)) {
                 hostFilter = "all"; saveHostFilter();
             }
-            $("hostFilter").innerHTML = opts.map(o =>
-                '<button class="' + (hostFilter === o.id ? 'on' : '') + '"' +
+            const chip = o => {
+                let title = "只看" + o.name + "的实例";
+                if (!o.key) {
+                    const extra = [];
+                    if (o.group) extra.push("分组: " + o.group);
+                    if (o.tags && o.tags.length) extra.push("标签: " + o.tags.join(", "));
+                    if (extra.length) title += " · " + extra.join(" · ");
+                }
+                return '<button class="host-chip' + (hostFilter === o.id ? ' on' : '') + '"' +
                     (o.key ? ' data-i18n="' + esc(o.key) + '"'
                         + ' data-i18n-title="只看' + esc(o.key) + '的实例"' : '') +
-                    ' title="只看' + esc(o.name) + '的实例"' +
+                    ' title="' + esc(title) + '"' +
                     ' onclick="setHostFilter(' + jsArg(o.id) + ')">' +
-                    esc(o.name) + ' ' + o.n + '</button>'
-            ).join("");
+                    esc(o.name) + ' ' + o.n + '</button>';
+            };
+            // 有分组的远端主机按组折叠；未分组主机平铺在后（保持既有 全部/本机/远端 顺序）。
+            const groupOrder = [];
+            const byGroup = {};
+            for (const r of remotes) {
+                if (!r.group) continue;
+                if (!byGroup[r.group]) { byGroup[r.group] = []; groupOrder.push(r.group); }
+                byGroup[r.group].push(r);
+            }
+            const ungrouped = remotes.filter(r => !r.group);
+            const parts = [chip(opts[0]), chip(opts[1])];
+            for (const g of groupOrder) {
+                const collapsed = !!hostGroupsCollapsed[g];
+                const total = byGroup[g].reduce((n, r) => n + r.n, 0);
+                parts.push('<span class="host-group-wrap">' +
+                    '<button class="host-group-chip' + (collapsed ? ' collapsed' : '') + '"' +
+                        ' data-host-group="' + esc(g) + '"' +
+                        ' aria-expanded="' + (collapsed ? 'false' : 'true') + '"' +
+                        ' title="' + esc((collapsed ? "展开" : "收起") + "分组「" + g + "」") + '"' +
+                        ' onclick="toggleHostGroup(' + jsArg(g) + ')">' +
+                        '<span class="chev">' + (collapsed ? '▸' : '▾') + '</span>' +
+                        esc(g) + ' ' + total + '</button>' +
+                    (collapsed ? '' : byGroup[g].map(chip).join("")) +
+                '</span>');
+            }
+            parts.push(ungrouped.map(chip).join(""));
+            $("hostFilter").innerHTML = parts.join("");
         }
 
         // 临时 / 持久分组的折叠状态：刷新后保持用户上次的展开选择。

@@ -13,7 +13,7 @@
 | 功能手册 | [功能说明.md](功能说明.md) | 全部已上线功能、入口、开关、自检命令 |
 | 排错手册 | 本文件「故障排查」与「分层自查」 | 50+ 症状—原因—处理条目，按层定位 CDP 连不上等问题 |
 | 开发文档 | [统一CDP调试工具-开发需求规格.md](统一CDP调试工具-开发需求规格.md)、本文件「本地构建」「修改后自检」 | 模块契约、core 注册规范、CI 与测试套件 |
-| 更新日志 | `CHANGELOG-*.md`（主题与深色图标 / 全局抓包 / 抓包增强三则 / 安全复查 / 工具与CDP端点复查 / 持续迭代 / 体积与内存极简 / 第二轮枚举退避与隐私加固 / 第三轮HAR导出与帧合批 / 第四轮HAR内联响应体 / 第五轮后台轮询与筛选体验 / 第六轮会话取证包与失败分级保留 / 第七轮统一交互反馈与主题快捷切换 / 第八轮稳定性与资源治理 / 第九轮抓包与DevTools增强 / 第十轮自动化与脚本） | 逐轮变更、风险与验证结果 |
+| 更新日志 | `CHANGELOG-*.md`（主题与深色图标 / 全局抓包 / 抓包增强三则 / 安全复查 / 工具与CDP端点复查 / 持续迭代 / 体积与内存极简 / 第二轮枚举退避与隐私加固 / 第三轮HAR导出与帧合批 / 第四轮HAR内联响应体 / 第五轮后台轮询与筛选体验 / 第六轮会话取证包与失败分级保留 / 第七轮统一交互反馈与主题快捷切换 / 第八轮稳定性与资源治理 / 第九轮抓包与DevTools增强 / 第十轮自动化与脚本 / 第十一轮多主机与权限） | 逐轮变更、风险与验证结果 |
 | 迭代路线图 | [ITERATION-第一轮复盘与路线图.md](ITERATION-第一轮复盘与路线图.md) | 隐藏问题复盘、界面方案、竞品调研、安全审计、P0/P1/P2 roadmap |
 
 ## 架构
@@ -319,6 +319,15 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
     - **脚本文件载入与片段库导入导出**：批量执行弹窗可「上传 JS 文件」（≤200KB，只填框不自动执行）；片段库新增分组字段（`group` ≤30 字，保存携带、卡片徽标、载入回填），`GET /api/snippets/export` 导出 `cdp-snippets` JSON 并下载，`POST /api/snippets/import` 按 `name + group` 合并（单次 ≤200 条、总量 ≤500 条，空名/空代码跳过，超限整批不写入）。
     - 新增/变更接口：`GET/POST /api/triggers`、`DELETE /api/triggers/{tid}`、`POST /api/triggers/{tid}/test`、`GET/POST /api/action-templates`、`DELETE /api/action-templates/{tid}`、`POST /api/action-templates/run`、`GET/DELETE /api/exec-history`、`GET /api/snippets/export`、`POST /api/snippets/import`、`POST /api/schedules/{job_id}/run`。
     - 自检：`python -m unittest test_automation`（25 项：cron 校验与下次时刻、触发器匹配/冷却/关键字/上限、组合动作清洗与执行、历史过滤与清空、录制事件清洗、定时任务 cron 与立即执行、片段导入导出、路由注册）、`node test_automation_ui.js`（76 项：三入口接线、触发器渲染/编辑/校验/测试/删除确认、动作模板渲染/校验/目标收集/失败展示、历史渲染/筛选/防抖/清空确认、200KB 文件拒绝与正常载入、片段分组/导出/导入、录制编辑全流程、定时任务 cron 与立即执行）。
+  - **第十一轮多主机与权限（清单 25–30，`app/access_core.py` + 多模块接入 + 主面板工具菜单「多主机与权限」）**：
+    - **主机分组与标签**：每台主机可设置分组（≤30 字）与标签（≤8 个、每个 ≤20 字），存 `DATA_DIR/host_meta.json`（上限 500 台）；`GET /api/hosts` 附带 `group/tags`，`PUT /api/hosts/{host_id}/meta` 保存（空值即清除），删除主机同步清理。主机筛选按分组显示可折叠芯片（折叠状态持久化并随偏好同步），未分组主机平铺在后；远程主机列表展示分组/标签徽标与「分组/标签」编辑弹窗。
+    - **跨主机统一搜索**：`GET /api/search?q=&limit=&types=` 一次查询主机 / 本机实例 / 抓包 / 审计 / 片段五类（关键字 AND、`q` ≤80 字、`limit` 1–20 默认 8、单源异常隔离）；前端搜索弹窗（220ms 防抖 + Enter 立即搜）合并已聚合的远端实例，点击结果切换主机筛选 / 定位实例 / 打开抓包·审计·片段面板。
+    - **主机延迟与拓扑**：`GET /api/hosts/topology[?force=1]` 探活远端（`/api/health` 计往返延迟、`/api/instances/count` 取运行/总数，并发 4、超时 3 秒、缓存 5 秒），每主机保留最近 20 次采样统计在线率与平均 / 最大延迟，失败主机照常返回并附离线原因；弹窗卡片网格展示，打开时 8 秒可见轮询。
+    - **分级角色权限**：管理员 / 操作员 / 观察员三档；新增环境变量 `OPERATOR_KEYS`、`VIEWER_KEYS`（逗号分隔长期 key），接入令牌可指定角色与备注名（`POST /api/link/token` 可选 `{role,name}`，空体默认 admin 兼容旧客户端），短期票据继承角色。观察员仅允许 GET/HEAD/OPTIONS 与 `/api/ticket`（写操作 403 `code=role_forbidden`），操作员不能执行管理员专属写操作（令牌、主机增删改、分享、配置导入、审计 / 风险策略 / 保险库等）。`GET /api/auth/whoami` 返回当前角色；顶栏角色徽标 + 前端写请求前置拦截。
+    - **高危操作白名单与二次审批**：内置 6 个高危动作（`audit.clear` / `sniff.clear` / `exec_history.clear` / `instances.stop_all` / `config.restore` / `hosts.delete`），默认启用前 5 个，`GET/POST /api/risk-policy` 读写（仅管理员可改）。受保护接口无有效审批信息时返回 428 `{approval_required:true, action, label, target}`；`POST /api/approval/request` 签发一次性 `X-Approval-Id` + 6 位 `X-Approval-Code`（TTL 120 秒、错 5 次作废、动作 / 目标不符拒绝、只存 SHA-256），前端确认框确认后自动带审批头重试一次，取消不发审批码。远程代理仅额外透传这两个头。
+    - **按主机差异化偏好**：`hostPrefs` 按主机覆盖内核 / 启动器 / 伪装 / 时区（字段白名单、最多 200 台，全非法条目整条丢弃），新建实例切换主机时自动应用并提示，可「设为该主机默认 / 清除该主机默认」；`hostGroupsCollapsed` 与 `hostPrefs` 纳入 `/api/prefs` 白名单随偏好跨主机同步。
+    - 新增接口：`GET /api/auth/whoami`、`PUT /api/hosts/{host_id}/meta`、`GET /api/search`、`GET /api/hosts/topology`、`GET/POST /api/risk-policy`、`POST /api/approval/request`；变更：`POST /api/link/token` 角色 / 备注、`GET /api/link/tokens` 返回 `role/name/roles`、`GET /api/instances/count` 增加 `total`、`/instance/stop-all` 与 4 个清理 / 导入写路径默认要求二次审批。
+    - 自检：`python -m unittest test_access`（48 项：主机元数据、角色矩阵、审批签发与一次性消费、五类搜索、拓扑缓存与历史、偏好字段规范化）、`node test_access_ui.js`（88 项：分组折叠与弹窗、按主机默认、角色徽标与写拦截、428 取消 / 确认重试、风险策略、统一搜索合并与防抖、拓扑渲染与失败提示）。
 - **多语言（中 / 英 / 日，即时切换）**：顶栏工具栏「语言」下拉可切换界面语言，当前页**即时生效、无需刷新或重开窗口**，选择持久化到 localStorage（`cdpLang`）。采用 DOM 文本节点翻译 + MutationObserver 覆盖动态内容，切换后所有可见文案即时更新，不 reload 页面、不打断抓包或调试。字典已全量补齐（中文原文当 key 策略，**63 → 约 644 条**，en/ja）；运行时数据（实例名、日志、标签标题等）由 `data-i18n-raw` 标记保护，不会被误翻译。新增翻译：在 `app/static/js/01b-i18n-extra.js` 的 `Object.assign(I18N, { "中文原文": {en:"…", ja:"…"} })` 里加一条即可；动态插入且不该被翻译的内容，给容器加 `data-i18n-raw`。DevTools 侧 zh→zh-Hans 映射未变，老用户偏好不丢。
 - **主题与快捷键**：顶栏工具菜单「切换主题」打开主题中心，可选深色 / 浅色与 4 个原创二次元角色立绘主题（详述见「界面信息架构 → 主题中心」）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
 - **面板偏好跨主机同步（2026-12-01 新增）**：主题、语言、主机筛选、分组折叠四类 UI 偏好不再只存本地——任一面板切换后推送到本机 + 所有已连远端，另一端即时应用（`applyingRemotePrefs` 防 A→B→A 回环）。服务端 `/api/prefs` 用独立 rev 做 last-write-wins，字段白名单校验；与监控勾选共用 `/ws/state` 广播和 5 秒 pull 兜底，断线重连后状态收敛。

@@ -661,6 +661,9 @@
             resilienceMask: () => closeResilience(),
             trigMask: () => closeTrig(), actMask: () => closeAct(),
             histMask: () => closeHist(), recEditMask: () => closeRecEdit(),
+            // 第 11 轮（清单 25–29）：跨主机搜索 / 主机拓扑 / 高危审批策略 / 主机分组标签。
+            searchMask: () => closeGlobalSearch(), topoMask: () => closeTopo(),
+            riskMask: () => closeRiskPolicy(), hostMetaMask: () => closeHostMetaEdit(),
         };
         // R4-05 焦点管理：集中观察 .mask 的 open 切换，不逐个改 18 个 open 函数。
         // 打开时记住触发元素、聚焦弹窗内首个可交互项（若 open 函数已聚焦内部则不强抢）；

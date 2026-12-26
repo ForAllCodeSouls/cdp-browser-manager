@@ -79,7 +79,10 @@
             if (stateWsRetry) { clearTimeout(stateWsRetry); stateWsRetry = null; }
             stateWsRetryDelay = 1000;  // 新密钥重连从最短退避开始
             authExpiredNotified = false;
-            initHosts().then(() => { load(); loadRemoteProfiles(); refreshTicket(); connectStateWs(); });
+            initHosts().then(() => {
+                load(); loadRemoteProfiles(); refreshTicket(); connectStateWs();
+                if (typeof loadWhoami === "function") loadWhoami();
+            });
         }
         function showKeyMask(msg) {
             $("keyHint").textContent = msg || "服务端设置了 API_KEY 时，所有管理请求都需要它。密钥只保存在当前浏览器。";
@@ -157,10 +160,16 @@
                     ? '<a href="' + esc(url) + '" target="_blank" rel="noopener" title="在新标签页打开该主机面板">' +
                         esc(h.base) + '</a>'
                     : esc(h.base);
-                return '<div style="display:flex;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid var(--border)">' +
-                    '<span class="badge host">' + esc(h.id) + '</span>' +
+                // 分组与标签（清单 25）：徽标展示，编辑入口打开统一弹窗。
+                const metaBadges = (h.group
+                        ? '<span class="badge host-group-badge" title="主机分组">' + esc(h.group) + '</span>' : '') +
+                    (Array.isArray(h.tags) ? h.tags.map(t =>
+                        '<span class="badge host-tag-badge" title="主机标签">#' + esc(t) + '</span>').join("") : '');
+                return '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:4px 0;border-bottom:1px solid var(--border)">' +
+                    '<span class="badge host">' + esc(h.id) + '</span>' + metaBadges +
                     '<span style="flex:1;word-break:break-all">' + esc(h.name) + ' · ' + addr + '</span>' +
-                    (h.removable ? '<button onclick="delRemoteHost(\'' + esc(h.id) + '\')">删除</button>' : '') +
+                    '<button onclick="openHostMetaEdit(' + jsArg(h.id) + ')" title="设置该主机的分组与标签">分组/标签</button>' +
+                    (h.removable ? '<button onclick="delRemoteHost(' + jsArg(h.id) + ')">删除</button>' : '') +
                     '</div>';
             }).join("");
         }
@@ -171,13 +180,11 @@
             const btn = $("btnAddRemote");
             btn.disabled = true; btn.textContent = "正在连接…";
             try {
-                const res = await fetch("/api/hosts", {
+                const data = await api("/api/hosts", {
                     method: "POST",
-                    headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+                    headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ link: link })
                 });
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok) throw new Error(data.detail || ("HTTP " + res.status));
                 $("remoteLinkInput").value = "";
                 toast("已添加远程主机：" + ((data.host && (data.host.name || data.host.id)) || ""), "ok");
                 await initHosts();
@@ -194,20 +201,15 @@
         async function delRemoteHost(id) {
             if (!await ask("删除远程主机 " + id + "？只移除接入关系，远端实例不受影响。", { title: "删除远程主机", danger: true })) return;
             try {
-                const res = await fetch("/api/hosts/" + encodeURIComponent(id), {
-                    method: "DELETE", headers: authHeaders()
-                });
-                if (!res.ok) {
-                    const d = await res.json().catch(() => ({}));
-                    throw new Error(d.detail || ("HTTP " + res.status));
-                }
+                // 走统一 api()：默认高危策略下删除主机需二次审批（428 → 确认 → 自动带审批码重试）。
+                await api("/api/hosts/" + encodeURIComponent(id), { method: "DELETE" });
                 toast("已删除远程主机 " + id, "ok");
                 await initHosts();
                 await load();
                 await loadRemoteProfiles();
                 await refreshRemotePanel();
             } catch (e) {
-                toast("删除失败：" + e.message);
+                toast(e && e.cancelled ? "已取消删除" : ("删除失败：" + e.message), e && e.cancelled ? "" : "error");
             }
         }
 
@@ -215,22 +217,30 @@
             const btn = $("btnGenToken");
             btn.disabled = true;
             try {
-                const res = await fetch("/api/link/token", {
-                    method: "POST", headers: authHeaders()
+                const roleSel = $("linkTokenRole");
+                const nameEl = $("linkTokenName");
+                const role = roleSel ? String(roleSel.value || "admin") : "admin";
+                const name = nameEl ? String(nameEl.value || "").trim().slice(0, 40) : "";
+                const data = await api("/api/link/token", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ role: role, name: name }),
                 });
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok) throw new Error(data.detail || ("HTTP " + res.status));
-                latestLinkToken = data.token || "";
+                latestLinkToken = (data && data.token) || "";
+                if (nameEl) nameEl.value = "";
                 updateSelfConn();
                 // 立即刷新令牌列表，不用重新打开弹窗或点「刷新」才看到新令牌。
                 await refreshRemotePanel();
-                toast("接入令牌已生成，复制连接串发给要接入你的主机", "ok");
+                toast("接入令牌已生成（" + (ROLE_LABELS[role] || role) + "），复制连接串发给要接入你的主机", "ok");
             } catch (e) {
-                toast("生成失败：" + e.message);
+                toast("生成失败：" + e.message, "error");
             } finally {
                 btn.disabled = false;
             }
         }
+
+        // 角色显示名（与后端 ROLE_LABELS 同口径）；独立定义避免脚本加载顺序依赖。
+        const ROLE_LABELS = { admin: "管理员", operator: "操作员", viewer: "观察员" };
 
         function renderLinkTokens(tokens) {
             const box = $("linkTokenList");
@@ -240,11 +250,16 @@
                 box.textContent = "还没有令牌。生成后把「本机对外地址|令牌」连接串发给要接入你的那台主机。";
                 return;
             }
-            box.innerHTML = tokens.map(t =>
-                '<div style="display:flex;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid var(--border)">' +
-                '<span style="flex:1;font-family:monospace;word-break:break-all">' + esc(t.masked || t.token) + '</span>' +
-                '<button onclick="revokeLinkToken(\'' + esc(t.token) + '\')">吊销</button>' +
-                '</div>').join("");
+            box.innerHTML = tokens.map(t => {
+                const role = ROLE_LABELS[t.role] || ROLE_LABELS.admin;
+                return '<div style="display:flex;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid var(--border)">' +
+                    '<span class="badge role-' + esc(t.role || "admin") + '" title="令牌权限">' + esc(role) + '</span>' +
+                    (t.name ? '<span class="hint" style="max-width:96px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' +
+                        esc(t.name) + '">' + esc(t.name) + '</span>' : '') +
+                    '<span style="flex:1;font-family:monospace;word-break:break-all">' + esc(t.masked || t.token) + '</span>' +
+                    '<button onclick="revokeLinkToken(' + jsArg(t.token) + ')">吊销</button>' +
+                    '</div>';
+            }).join("");
             $("linkTokenBox").style.display = "block";
             if (!$("linkSelfBase").value) $("linkSelfBase").value = location.origin;
             if (!latestLinkToken) latestLinkToken = tokens[tokens.length - 1].token || "";
@@ -261,14 +276,10 @@
             if (!await ask("吊销该令牌？使用它的连接串会立即失效。", { title: "吊销令牌", danger: true })) return;
             try {
                 // M-50：令牌改走请求体，不再拼进 URL query（避免泄漏进访问日志/Referer）。
-                const res = await fetch("/api/link/token", {
-                    method: "DELETE", headers: { ...authHeaders(), "Content-Type": "application/json" },
+                await api("/api/link/token", {
+                    method: "DELETE", headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ token: token })
                 });
-                if (!res.ok) {
-                    const d = await res.json().catch(() => ({}));
-                    throw new Error(d.detail || ("HTTP " + res.status));
-                }
                 latestLinkToken = "";
                 toast("令牌已吊销", "ok");
                 await refreshRemotePanel();

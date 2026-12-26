@@ -29,7 +29,7 @@ else:
 
 REQUIRED_DEPS = (
     "DATA_DIR", "audit", "log", "parse_json_body", "cdp_command", "stop_instance",
-    "store_load", "store_save",
+    "store_load", "store_save", "require_approval",
 )
 
 
@@ -731,7 +731,9 @@ def register(app):
         return list_history(kind, limit, q)
 
     @app.delete("/api/exec-history")
-    async def api_exec_history_clear(kind: str = ""):
+    async def api_exec_history_clear(request: Request, kind: str = ""):
+        # 清单 29：清空执行历史默认纳入高危二次审批。
+        _m().require_approval(request, "exec_history.clear", "执行历史")
         return clear_history(kind)
 
     @app.get("/api/snippets/export")

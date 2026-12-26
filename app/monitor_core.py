@@ -311,17 +311,45 @@ async def api_ui_prefs_set(request: Request):
     if not isinstance(prefs, dict):
         raise HTTPException(status_code=400, detail="prefs 必须是对象")
     # 只保留白名单字段与可控大小，避免前端被诱导写入任意结构。
-    allowed = ("theme", "lang", "hostFilter", "groupsCollapsed")
+    # 清单 25/30：新增 hostGroupsCollapsed（主机分组折叠）与 hostPrefs（按主机差异化偏好）。
+    allowed = ("theme", "lang", "hostFilter", "groupsCollapsed",
+               "hostGroupsCollapsed", "hostPrefs")
     clean = {}
     for k in allowed:
-        if k in prefs:
-            v = prefs[k]
-            if k == "groupsCollapsed":
-                # 内层同样白名单，避免前端被诱导写入任意键。
-                clean[k] = {str(a): bool(b) for a, b in v.items()
-                            if a in ("temp", "persist", "profiles")} if isinstance(v, dict) else {}
-            else:
-                clean[k] = str(v)[:120]
+        if k not in prefs:
+            continue
+        v = prefs[k]
+        if k == "groupsCollapsed":
+            # 内层同样白名单，避免前端被诱导写入任意键。
+            clean[k] = {str(a): bool(b) for a, b in v.items()
+                        if a in ("temp", "persist", "profiles")} if isinstance(v, dict) else {}
+        elif k == "hostGroupsCollapsed":
+            # 主机分组折叠：键是用户自定的组名（≤40 字、最多 100 组）。
+            clean[k] = {str(a)[:40]: bool(b) for a, b in list(v.items())[:100]
+                        if isinstance(a, str) and a.strip()} if isinstance(v, dict) else {}
+        elif k == "hostPrefs":
+            # 按主机差异化偏好：只收白名单键（新建实例默认 内核/启动器/伪装/时区），
+            # 主机 id ≤32 位、最多 200 台；畸形条目直接丢弃而不是整份 400。
+            hp = {}
+            if isinstance(v, dict):
+                for hid, o in list(v.items())[:200]:
+                    if not isinstance(hid, str) or not hid or len(hid) > 32 or not isinstance(o, dict):
+                        continue
+                    item = {}
+                    if isinstance(o.get("engine"), str):
+                        item["engine"] = o["engine"][:30]
+                    if isinstance(o.get("launcher"), str):
+                        item["launcher"] = o["launcher"][:30]
+                    if isinstance(o.get("stealth"), bool):
+                        item["stealth"] = o["stealth"]
+                    if (isinstance(o.get("timezone"), str) and len(o["timezone"]) <= 48
+                            and ".." not in o["timezone"]):
+                        item["timezone"] = o["timezone"]
+                    if item:
+                        hp[hid] = item
+            clean[k] = hp
+        else:
+            clean[k] = str(v)[:120]
     try:
         incoming_rev = int(body.get("rev") or 0)
     except Exception:

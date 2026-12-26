@@ -148,6 +148,10 @@
         function collectPrefs() {
             let groups = {};
             try { groups = JSON.parse(localStorage.getItem(GROUP_STATE_KEY) || "{}") || {}; } catch (e) {}
+            let hGroups = {};
+            try { hGroups = JSON.parse(localStorage.getItem(CDMP_CONST.STORAGE.hostGroups) || "{}") || {}; } catch (e) {}
+            let hPrefs = {};
+            try { hPrefs = JSON.parse(localStorage.getItem(CDMP_CONST.STORAGE.hostPrefs) || "{}") || {}; } catch (e) {}
             return {
                 theme: (typeof uiTheme === "string" ? uiTheme : "dark"),
                 lang: (typeof currentLang === "string" ? currentLang : "zh"),
@@ -155,6 +159,11 @@
                 groupsCollapsed: {
                     temp: !!groups.temp, persist: !!groups.persist, profiles: !!groups.profiles,
                 },
+                // 主机分组折叠与按主机差异化偏好（清单 25/30）：与其它 UI 偏好同版同步。
+                hostGroupsCollapsed: typeof normalizeHostGroups === "function"
+                    ? normalizeHostGroups(hGroups) : hGroups,
+                hostPrefs: typeof normalizeHostPrefs === "function"
+                    ? normalizeHostPrefs(hPrefs) : hPrefs,
             };
         }
         function saveUiPrefsRev() {
@@ -189,6 +198,19 @@
                         const sec = $("group-" + k);
                         if (sec) sec.classList.toggle("collapsed", !!groupsCollapsed[k]);
                     }
+                }
+                if (prefs.hostGroupsCollapsed && typeof prefs.hostGroupsCollapsed === "object") {
+                    hostGroupsCollapsed = typeof normalizeHostGroups === "function"
+                        ? normalizeHostGroups(prefs.hostGroupsCollapsed)
+                        : prefs.hostGroupsCollapsed;
+                    if (typeof saveHostGroups === "function") saveHostGroups();
+                    render();
+                }
+                if (prefs.hostPrefs && typeof prefs.hostPrefs === "object") {
+                    hostPrefs = typeof normalizeHostPrefs === "function"
+                        ? normalizeHostPrefs(prefs.hostPrefs)
+                        : prefs.hostPrefs;
+                    if (typeof saveHostPrefs === "function") saveHostPrefs();
                 }
             } finally {
                 applyingRemotePrefs = false;

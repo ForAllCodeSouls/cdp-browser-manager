@@ -99,8 +99,20 @@ class AuditMiddlewareTests(unittest.TestCase):
         self.assertIn("/remote/hostB/api/whatever", row["detail"])
 
     def test_06_audit_clear_skipped(self):
-        """DELETE /api/audit 自身跳过（避免审计通道噪音）。"""
-        self.client.delete("/api/audit")
+        """DELETE /api/audit 自身跳过（避免审计通道噪音）；默认需二次审批。"""
+        r = self.client.delete("/api/audit")
+        self.assertEqual(r.status_code, 428, r.text)
+        self.assertEqual(self._actions(), [])
+        req = self.client.post("/api/approval/request",
+                               json={"action": "audit.clear", "target": "审计日志"})
+        self.assertEqual(req.status_code, 200, req.text)
+        code = req.json()
+        self.assertTrue(code.get("required"), code)
+        # 签发审批码本身要留审计；随后带审批码清空审计日志，自身仍不产生 http.delete 噪音。
+        self.assertIn("approval.issue", self._actions())
+        r = self.client.delete("/api/audit", headers={
+            "X-Approval-Id": code["id"], "X-Approval-Code": code["code"]})
+        self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(self._actions(), [])
 
     def test_07_failed_write_still_audited(self):

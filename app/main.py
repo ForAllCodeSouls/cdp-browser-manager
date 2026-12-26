@@ -148,6 +148,14 @@ logging.getLogger().addHandler(_buffer_handler)
 # 设置后：本机管理 API / CDP 代理 / WS 通道都必须带同一密钥。
 # 远端主机的密钥只写在服务端 REMOTE_HOSTS 里，前端拿不到。
 API_KEY = os.environ.get("API_KEY", "").strip()
+# 分级角色（清单 28）：API_KEY 视为管理员；这两组逗号分隔的静态密钥分别为
+# 操作员 / 观察员（只读）。未设置 API_KEY 时所有请求都是管理员，行为与旧版一致。
+OPERATOR_KEYS = tuple(
+    k.strip() for k in os.environ.get("OPERATOR_KEYS", "").split(",") if k.strip()
+)
+VIEWER_KEYS = tuple(
+    k.strip() for k in os.environ.get("VIEWER_KEYS", "").split(",") if k.strip()
+)
 
 
 def long_lived_key_ok(supplied: str) -> bool:
@@ -164,6 +172,10 @@ def long_lived_key_ok(supplied: str) -> bool:
         return False
     if hmac.compare_digest(supplied, API_KEY):
         return True
+    # 分级角色静态密钥（操作员 / 观察员）同样是长期凭据，可换票、可访问只读接口。
+    for rk in OPERATOR_KEYS + VIEWER_KEYS:
+        if rk and hmac.compare_digest(supplied, rk):
+            return True
     # 面板生成的接入令牌同样可用：远端主机的面板拿连接串里的令牌调用本机。
     with _STORE_LOCK:
         tokens = list(LINK_TOKENS)
@@ -189,19 +201,28 @@ def key_ok(supplied: str) -> bool:
 UI_TICKET_TTL = int(os.environ.get("UI_TICKET_TTL", "60"))  # 秒
 UI_TICKET_MAX = max(1, int(os.environ.get("UI_TICKET_MAX", "200")))  # 未过期票据上限（M-45 可覆盖）
 _TICKETS: "dict[str, float]" = {}  # ticket -> 过期时刻（time.monotonic）
+# 票据继承换票凭据的角色（清单 28）：换票用操作员/观察员密钥申请，票据就只能是
+# 对应角色，不能靠换一张票提权。票据本身仍在内存、重启即失效。
+_TICKET_ROLES: "dict[str, str]" = {}  # ticket -> admin / operator / viewer
 _TICKETS_LOCK = threading.Lock()
 
 
-def ticket_create() -> str:
-    """签发一张新票据，顺手清理过期与超量。"""
+def ticket_create(role: str = "admin") -> str:
+    """签发一张新票据（带角色），顺手清理过期与超量。"""
     tok = secrets.token_urlsafe(24)
+    if role not in ("admin", "operator", "viewer"):
+        role = "admin"
     now = time.monotonic()
     with _TICKETS_LOCK:
         for k in [k for k, exp in _TICKETS.items() if exp <= now]:
             _TICKETS.pop(k, None)
+            _TICKET_ROLES.pop(k, None)
         while len(_TICKETS) >= UI_TICKET_MAX:
-            _TICKETS.pop(next(iter(_TICKETS)))
+            old = next(iter(_TICKETS))
+            _TICKETS.pop(old, None)
+            _TICKET_ROLES.pop(old, None)
         _TICKETS[tok] = now + UI_TICKET_TTL
+        _TICKET_ROLES[tok] = role
     return tok
 
 
@@ -217,8 +238,22 @@ def ticket_ok(supplied: str) -> bool:
             return False
         if exp <= now:
             _TICKETS.pop(supplied, None)
+            _TICKET_ROLES.pop(supplied, None)
             return False
         return True
+
+
+def ticket_role(supplied: str) -> str:
+    """票据对应角色；无效票据返回空串。旧票据未登记角色时按管理员兼容。"""
+    supplied = str(supplied or "")
+    if not supplied:
+        return ""
+    now = time.monotonic()
+    with _TICKETS_LOCK:
+        exp = _TICKETS.get(supplied)
+        if exp is None or exp <= now:
+            return ""
+        return _TICKET_ROLES.get(supplied, "admin")
 
 
 def query_key_ok(query_params) -> bool:
@@ -1024,6 +1059,17 @@ class ApiKeyGuardMiddleware:
                                         content={"detail": "API 密钥无效或缺失"})
                     await resp(scope, receive, send)
                     return
+                # 清单 28：通过鉴权后再做角色越权判定（观察员只读 / 操作员禁管理员操作）。
+                # 未设置 API_KEY 时 role 为 "admin"，直接放行，旧部署行为零变化。
+                ac = _access()
+                role, _kind = ac.role_for(supplied) if ac is not None else ("admin", "open")
+                deny = ac.role_denies(role, scope.get("method", ""), path) if ac is not None else None
+                if deny:
+                    resp = JSONResponse(status_code=403,
+                                        content={"detail": deny, "role": role or "",
+                                                 "code": "role_forbidden"})
+                    await resp(scope, receive, send)
+                    return
         await self.app(scope, receive, send)
 
 
@@ -1039,7 +1085,8 @@ async def api_ticket_create(request: Request):
     """
     if not long_lived_key_ok(request_credential(request)):
         raise HTTPException(status_code=401, detail="API 密钥无效或缺失（票据不能换票据）")
-    return {"ticket": ticket_create(), "ttl": UI_TICKET_TTL}
+    role, _kind = _access().role_for(request_credential(request))
+    return {"ticket": ticket_create(role or "admin"), "ttl": UI_TICKET_TTL}
 
 
 # 写操作统一审计：所有 POST/PUT/DELETE 由中间件自动落一条（http.<method> +
@@ -4035,8 +4082,13 @@ async def api_images_update_auto():
 
 @app.get("/api/instances/count")
 async def api_instances_count():
-    """返回运行实例数，前端据此在更新前提醒用户关闭浏览器。"""
-    return {"running": running_instance_count()}
+    """返回运行实例数与实例总数（清单 27 主机拓扑用它统计远端实例分布）。
+
+    前端旧调用只看 running；total 为新增字段，向后兼容。
+    """
+    with LOCK:
+        total = len(INSTANCES)
+    return {"running": running_instance_count(), "total": total}
 
 
 @app.get("/api/images/auto-status")
@@ -4941,6 +4993,11 @@ async def remote_http_proxy(host_id: str, rest: str, request: Request):
             headers["X-API-Key"] = host["key"]
         if request.headers.get("content-type"):
             headers["Content-Type"] = request.headers["content-type"]
+        # 清单 29：高危操作的二次审批头随代理转发给远端（仅白名单这两个头），
+        # 远端 manager 自己校验审批码；不转发其它头，避免把本机凭据泄漏给远端。
+        for _ah in ("x-approval-id", "x-approval-code"):
+            if request.headers.get(_ah):
+                headers[_ah] = request.headers[_ah]
         try:
             # _remote_open：重定向手动跟随并逐跳过 SSRF 校验（M-10），
             # 响应体走 _read_bounded 强制大小上限（M-36，超限抛 ResponseBodyTooLarge）
@@ -5671,7 +5728,9 @@ async def stop_one(sid: str):
 
 @app.post("/instance/stop-all")
 @app.post("/api/instance/stop-all")
-async def stop_all():
+async def stop_all(request: Request):
+    # 清单 29：停止全部实例默认纳入高危二次审批（risk_policy.require 可关闭）。
+    _access().require_approval(request, "instances.stop_all", "本机全部实例")
     with LOCK:
         sids = list(INSTANCES.keys())
     failed = []
@@ -6192,3 +6251,30 @@ else:
     from automation_core import register as _register_automation_core
 bind_core_deps("automation_core", sys.modules[__name__])
 _register_automation_core(app)
+
+# ===========================================================================
+# 多主机与权限（清单 25–30）：主机分组标签 / 统一搜索 / 主机拓扑 /
+# 分级角色 / 高危操作二次审批 / 按主机差异化偏好校验。
+# 已拆到 app/access_core.py；符号重导出供中间件与其它 core 使用。
+if __package__:
+    from .access_core import *  # noqa: F401,F403
+    from .access_core import register as _register_access_core
+else:
+    from access_core import *  # noqa: F401,F403
+    from access_core import register as _register_access_core
+
+
+def _access():
+    """惰性取多主机与权限模块（角色 / 审批 / 搜索 / 拓扑）；不可用返回 None。"""
+    try:
+        if __package__:
+            from . import access_core as mod
+        else:
+            import access_core as mod
+        return mod
+    except Exception:
+        return None
+
+
+bind_core_deps("access_core", sys.modules[__name__])
+_register_access_core(app)

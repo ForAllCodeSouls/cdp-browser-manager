@@ -28,7 +28,7 @@ else:
 # M-46：显式依赖边界（详见 deps.py）。
 REQUIRED_DEPS = (
     "_STORE_LOCK", "_load_json", "_mask_secrets_text", "_save_json",
-    "app", "log", "parse_json_body",
+    "app", "log", "parse_json_body", "require_approval",
 )
 
 
@@ -185,7 +185,9 @@ async def api_audit_get(limit: int = 200):
     return {"rows": rows[-max(1, min(limit, 2000)):][::-1]}
 
 
-async def api_audit_clear():
+async def api_audit_clear(request: Request):
+    # 清单 29：清空审计默认属于高危操作，需要二次审批码（X-Approval-Id/Code）。
+    _m().require_approval(request, "audit.clear", "审计日志")
     _save_or_500("audit", [])
     return {"ok": True}
 

@@ -33,6 +33,10 @@ window.CDMP_CONST = Object.freeze({
         monitorRev: "cdpManagerMonitorRev",
         uiPrefsRev: "cdpManagerUiPrefsRev",
         groups: "cdpManagerGroups",
+        // 主机分组折叠（第 11 轮清单 25）：{组名: true/false}，随 UI 偏好跨主机同步。
+        hostGroups: "cdpManagerHostGroups",
+        // 按主机差异化偏好（第 11 轮清单 30）：{host_id: {engine,launcher,stealth,timezone}}。
+        hostPrefs: "cdpManagerHostPrefs",
         sidebarHidden: "cdpManagerSidebarHidden",
         lastView: "cdpManagerLastView",
         qualitySuggested: "cdpManagerQualitySuggested",
@@ -146,13 +150,30 @@ window.CDMP_SHARED = (function () {
         }
         async function failure(res) {
             let detail = "";
+            let body = null;
             try {
-                const body = await res.json();
+                body = await res.json();
                 detail = typeof body.detail === "string" ? body.detail
                     : (body.detail ? JSON.stringify(body.detail) : "");
             } catch (e) {}
             if (ctx.formatDetail) detail = ctx.formatDetail(detail, res.statusText);
-            return new Error(detail || ("HTTP " + res.status));
+            // 保留结构化错误字段：上层据此统一处理 403 角色越权（code=role_forbidden）
+            // 与 428 高危审批（approval_required + action/label/target）。message 保持原样，
+            // 既有只读 e.message 的调用点与测试不受影响。
+            const err = new Error(detail || ("HTTP " + res.status));
+            err.status = res.status;
+            if (body && typeof body === "object") {
+                if (body.code) err.code = String(body.code);
+                if (body.approval_required) {
+                    err.approval = {
+                        action: String(body.action || ""),
+                        label: String(body.label || ""),
+                        target: String(body.target || ""),
+                        detail: detail || "",
+                    };
+                }
+            }
+            return err;
         }
         try {
             let res = await doFetch();
