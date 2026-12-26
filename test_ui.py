@@ -20,9 +20,9 @@ JS = read_panel_js()
 
 class ToolMenuTests(unittest.TestCase):
     def test_grouped_menu(self):
-        for group in ("自动化", "运维治理", "多主机与权限", "录制与界面"):
+        for group in ("自动化", "运维治理", "多主机与权限", "安全与合规", "录制与界面"):
             self.assertIn('class="tool-group-title">' + group, INDEX)
-        self.assertEqual(INDEX.count('class="tool-group"'), 4)
+        self.assertEqual(INDEX.count('class="tool-group"'), 5)
 
     def test_menu_icons(self):
         for symbol in ("i-terminal", "i-code", "i-clock", "i-chart", "i-record", "i-theme", "i-stack", "i-shield"):

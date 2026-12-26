@@ -13,7 +13,7 @@
 | 功能手册 | [功能说明.md](功能说明.md) | 全部已上线功能、入口、开关、自检命令 |
 | 排错手册 | 本文件「故障排查」与「分层自查」 | 50+ 症状—原因—处理条目，按层定位 CDP 连不上等问题 |
 | 开发文档 | [统一CDP调试工具-开发需求规格.md](统一CDP调试工具-开发需求规格.md)、本文件「本地构建」「修改后自检」 | 模块契约、core 注册规范、CI 与测试套件 |
-| 更新日志 | `CHANGELOG-*.md`（主题与深色图标 / 全局抓包 / 抓包增强三则 / 安全复查 / 工具与CDP端点复查 / 持续迭代 / 体积与内存极简 / 第二轮枚举退避与隐私加固 / 第三轮HAR导出与帧合批 / 第四轮HAR内联响应体 / 第五轮后台轮询与筛选体验 / 第六轮会话取证包与失败分级保留 / 第七轮统一交互反馈与主题快捷切换 / 第八轮稳定性与资源治理 / 第九轮抓包与DevTools增强 / 第十轮自动化与脚本 / 第十一轮多主机与权限） | 逐轮变更、风险与验证结果 |
+| 更新日志 | `CHANGELOG-*.md`（主题与深色图标 / 全局抓包 / 抓包增强三则 / 安全复查 / 工具与CDP端点复查 / 持续迭代 / 体积与内存极简 / 第二轮枚举退避与隐私加固 / 第三轮HAR导出与帧合批 / 第四轮HAR内联响应体 / 第五轮后台轮询与筛选体验 / 第六轮会话取证包与失败分级保留 / 第七轮统一交互反馈与主题快捷切换 / 第八轮稳定性与资源治理 / 第九轮抓包与DevTools增强 / 第十轮自动化与脚本 / 第十一轮多主机与权限 / 第十二轮安全与合规） | 逐轮变更、风险与验证结果 |
 | 迭代路线图 | [ITERATION-第一轮复盘与路线图.md](ITERATION-第一轮复盘与路线图.md) | 隐藏问题复盘、界面方案、竞品调研、安全审计、P0/P1/P2 roadmap |
 
 ## 架构
@@ -328,6 +328,15 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
     - **按主机差异化偏好**：`hostPrefs` 按主机覆盖内核 / 启动器 / 伪装 / 时区（字段白名单、最多 200 台，全非法条目整条丢弃），新建实例切换主机时自动应用并提示，可「设为该主机默认 / 清除该主机默认」；`hostGroupsCollapsed` 与 `hostPrefs` 纳入 `/api/prefs` 白名单随偏好跨主机同步。
     - 新增接口：`GET /api/auth/whoami`、`PUT /api/hosts/{host_id}/meta`、`GET /api/search`、`GET /api/hosts/topology`、`GET/POST /api/risk-policy`、`POST /api/approval/request`；变更：`POST /api/link/token` 角色 / 备注、`GET /api/link/tokens` 返回 `role/name/roles`、`GET /api/instances/count` 增加 `total`、`/instance/stop-all` 与 4 个清理 / 导入写路径默认要求二次审批。
     - 自检：`python -m unittest test_access`（48 项：主机元数据、角色矩阵、审批签发与一次性消费、五类搜索、拓扑缓存与历史、偏好字段规范化）、`node test_access_ui.js`（88 项：分组折叠与弹窗、按主机默认、角色徽标与写拦截、428 取消 / 确认重试、风险策略、统一搜索合并与防抖、拓扑渲染与失败提示）。
+  - **第十二轮安全与合规（清单 31–36，`app/security_core.py` + 多模块接入 + 工具菜单「安全与合规」）**：
+    - **会话级统一拦截策略**：按 URL 通配 + 方法命中四类动作——`block`（CDP `Fetch.failRequest`）、`mock`（`Fetch.fulfillRequest` 返回自定义状态码 / 响应头 / 正文）、`header`（`Fetch.continueRequest` 改写或追加请求头）、`delay`（延迟 0–5000ms 后放行）；策略存 `DATA_DIR/intercept_policies.json`（≤50 条、每条 ≤50 规则），按实例 `sid` 挂载 / 卸载，后台会话对实例各 page 目标自动挂接 `Fetch` 域并统计命中与错误；`POST /api/intercept/test` 可对草稿规则干跑。
+    - **敏感信息泄漏扫描**：`GET /api/leak-scan` 扫描最近抓包记录与审计日志，识别私钥块、AWS / 阿里云 AccessKey、GitHub / OpenAI / Slack / Google 令牌、JWT、Bearer、URL 内嵌口令、`password=…` 键值凭据共 11 类，返回位置、类型、严重度与**脱敏预览**（不回传原始秘密）。
+    - **鉴权失败锁定**：按客户端 host 记录鉴权失败，`AUTH_LOCK_WINDOW`（默认 300 秒）内达到 `AUTH_LOCK_THRESHOLD`（默认 8 次）即锁定 `AUTH_LOCK_SECONDS`（默认 60 秒），锁定期内一律 429 + `Retry-After`（`code=auth_locked`，正确密钥同样被拒）；鉴权成功清零计数；管理员可在工具菜单「登录锁定」查看并解锁（`GET /api/auth/lockouts`、`DELETE /api/auth/lockouts/{host}`，仅管理员）；`AUTH_LOCK_ENABLED=0` 可关闭。
+    - **TLS 证书校验报告**：`POST /api/tls/inspect` 只用标准库 `ssl` 完成握手，返回校验是否通过、TLS 版本、加密套件、主体 / 颁发者、有效期与剩余天数、证书链各证书 SHA-256 指纹；给出未通过 / 已过期 / 30 天内临期 / 自签名 / 协议过旧等中文告警；连接失败返回 `ok=false` 与原因。
+    - **审计日志哈希链**：每条审计记录按 `SHA-256(prev + "|" + json([ts, action, sid, host, detail]))` 链式串联，写入时同步更新锚点文件 `audit_anchor.json`；`GET /api/audit/verify` 重算全链并比对锚点，可发现存储后的修改 / 截断 / 删除；`GET /api/audit/export` 导出带每行 `prev/hash` 的完整链 JSON。
+    - **自定义脱敏规则**：`GET/POST /api/redact/rules`、`DELETE /api/redact/rules/{rid}` 管理自定义正则（≤50 条，拒绝非法正则与可匹配空串的表达式、名称 / 长度校验、可启停，存 `DATA_DIR/redact_rules.json`）；`POST /api/redact/preview` 即时预览替换结果与逐条命中次数；规则同时作用于抓包对外输出、审计写入与审计读取展示。
+    - 新增接口：`GET/DELETE /api/auth/lockouts[/{host}]`、`GET /api/intercept`、`POST /api/intercept/policies`、`DELETE /api/intercept/policies/{pid}`、`PUT/DELETE /api/intercept/sessions/{sid}`、`POST /api/intercept/test`、`GET /api/leak-scan`、`POST /api/tls/inspect`、`GET /api/audit/verify`、`GET /api/audit/export`、`GET/POST /api/redact/rules`、`DELETE /api/redact/rules/{rid}`、`POST /api/redact/preview`；环境变量：`AUTH_LOCK_ENABLED`、`AUTH_LOCK_THRESHOLD`、`AUTH_LOCK_WINDOW`、`AUTH_LOCK_SECONDS`。
+    - 自检：`python -m unittest test_security`（35 项：鉴权锁定阈值 / 窗口 / 到期新窗口 / 429 序列与解锁、脱敏规则校验与预览及三处生效、泄漏扫描 11 类模式与截断去重、拦截策略四动作 CDP 命令 / 干跑 / 会话联动、TLS 报告与失败降级、哈希链确定性与篡改检出）、`node test_security_ui.js`（85 项：6 个弹窗渲染与交互、错误提示、危险确认、防抖与入口注册）。
 - **多语言（中 / 英 / 日，即时切换）**：顶栏工具栏「语言」下拉可切换界面语言，当前页**即时生效、无需刷新或重开窗口**，选择持久化到 localStorage（`cdpLang`）。采用 DOM 文本节点翻译 + MutationObserver 覆盖动态内容，切换后所有可见文案即时更新，不 reload 页面、不打断抓包或调试。字典已全量补齐（中文原文当 key 策略，**63 → 约 644 条**，en/ja）；运行时数据（实例名、日志、标签标题等）由 `data-i18n-raw` 标记保护，不会被误翻译。新增翻译：在 `app/static/js/01b-i18n-extra.js` 的 `Object.assign(I18N, { "中文原文": {en:"…", ja:"…"} })` 里加一条即可；动态插入且不该被翻译的内容，给容器加 `data-i18n-raw`。DevTools 侧 zh→zh-Hans 映射未变，老用户偏好不丢。
 - **主题与快捷键**：顶栏工具菜单「切换主题」打开主题中心，可选深色 / 浅色与 4 个原创二次元角色立绘主题（详述见「界面信息架构 → 主题中心」）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
 - **面板偏好跨主机同步（2026-12-01 新增）**：主题、语言、主机筛选、分组折叠四类 UI 偏好不再只存本地——任一面板切换后推送到本机 + 所有已连远端，另一端即时应用（`applyingRemotePrefs` 防 A→B→A 回环）。服务端 `/api/prefs` 用独立 rev 做 last-write-wins，字段白名单校验；与监控勾选共用 `/ws/state` 广播和 5 秒 pull 兜底，断线重连后状态收敛。

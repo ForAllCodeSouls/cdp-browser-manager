@@ -705,11 +705,42 @@ def _apply_event(sid, tid, inst_label, tab_title, tab_url, method, params, origi
     return result
 
 
+def _custom_redact_record(d: dict) -> dict:
+    """清单 36：在默认脱敏之后应用用户自定义脱敏规则（无规则时零成本返回）。"""
+    try:
+        if __package__:
+            from . import security_core as _sec
+        else:
+            import security_core as _sec
+        if not _sec.has_redact_rules():
+            return d
+        red = _sec.redact_text
+    except Exception:
+        return d
+
+    def walk(v, depth):
+        if isinstance(v, str):
+            return red(v)
+        if depth >= 2:
+            return v
+        if isinstance(v, dict):
+            return {k: walk(x, depth + 1) for k, x in v.items()}
+        if isinstance(v, list):
+            return [walk(x, depth + 1) for x in v[:64]]
+        return v
+
+    try:
+        return {k: walk(v, 0) for k, v in d.items()}
+    except Exception:
+        return d
+
+
 def _public(rec: dict, redact=None) -> dict:
     """对外记录（去掉内部字段）。
 
     `redact` 为 None 时按当前过滤规则里的 redact_headers（默认开启）；
-    开启时把 req_headers / resp_headers 中的敏感头值掩码为 ***（不改原记录）。
+    开启时把 req_headers / resp_headers 中的敏感头值掩码为 ***（不改原记录），
+    随后追加应用用户自定义脱敏规则（清单 36）。
     """
     d = {k: v for k, v in rec.items() if not k.startswith("_")}
     if redact is None:
@@ -722,7 +753,23 @@ def _public(rec: dict, redact=None) -> dict:
             d["req_headers"] = _mask_headers(d["req_headers"])
         if isinstance(d.get("resp_headers"), dict):
             d["resp_headers"] = _mask_headers(d["resp_headers"])
+        d = _custom_redact_record(d)
     return d
+
+
+def security_snapshot(limit: int = 800) -> list:
+    """清单 32：供泄漏扫描读取最近记录的原样浅拷贝（最新在前，不做脱敏）。"""
+    try:
+        n = max(1, min(2000, int(limit or 800)))
+    except (TypeError, ValueError):
+        n = 800
+    with _RECORD_LOCK:
+        sel = list(_RECORDS)[-n:]
+    out = []
+    for r in reversed(sel):
+        if isinstance(r, dict):
+            out.append({k: v for k, v in r.items() if not k.startswith("_")})
+    return out
 
 
 # ---------------------------------------------------------------------------

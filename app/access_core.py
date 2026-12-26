@@ -72,7 +72,8 @@ ROLE_LABELS = {"admin": "管理员", "operator": "操作员", "viewer": "观察�
 ADMIN_ONLY_WRITES = (
     ("POST", "/api/link/token"), ("DELETE", "/api/link/token"),
     ("POST", "/api/hosts"), ("PUT", "/api/hosts"), ("DELETE", "/api/hosts"),
-    ("POST", "/api/share"), ("POST", "/api/share/renew"),
+    ("POST", "/api/share"),
+    ("DELETE", "/api/auth/lockouts"), ("POST", "/api/share/renew"),
     ("POST", "/api/config/import"),
     ("DELETE", "/api/audit"),
     ("POST", "/api/risk-policy"),

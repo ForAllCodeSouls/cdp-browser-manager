@@ -132,6 +132,27 @@ def _save_or_500(kind: str, data) -> None:
 AUDIT_DONE = ContextVar("audit_done", default=False)
 
 
+def _security():
+    """惰性取安全与合规模块（清单 31–36）；缺失时返回 None（旧部署可降级）。"""
+    try:
+        if __package__:
+            from . import security_core as mod
+        else:
+            import security_core as mod
+        return mod
+    except Exception:
+        return None
+
+
+def _anchor_after_write(rows) -> None:
+    sec = _security()
+    if sec is not None:
+        try:
+            sec.audit_anchor_after_write(rows)
+        except Exception:
+            pass
+
+
 def _audit_append_locked(action: str, sid: str, host: str, detail: str) -> None:
     """审计写入主体（B-13）：load+append+save 合并进单次锁临界区。
 
@@ -155,7 +176,9 @@ def _audit_append_locked(action: str, sid: str, host: str, detail: str) -> None:
                 "host": mask(host),
                 "detail": mask(detail[:300]),
             })
-            _m()._save_json(STORE_FILES["audit"], rows[-2000:])
+            saved_rows = rows[-2000:]
+            _m()._save_json(STORE_FILES["audit"], saved_rows)
+        _anchor_after_write(saved_rows)
     except Exception as e:
         _m().log.warning("审计日志写入失败: %s", e)
 
@@ -182,13 +205,26 @@ async def audit_async(action: str, sid: str = "", host: str = "local", detail: s
 async def api_audit_get(limit: int = 200):
     # 审计文件被改成对象/标量时 _load_list 回落空列表，切片不再 TypeError。
     rows = _public_list(_load_list("audit"))
-    return {"rows": rows[-max(1, min(limit, 2000)):][::-1]}
+    rows = rows[-max(1, min(limit, 2000)):][::-1]
+    sec = _security()
+    if sec is not None:
+        try:
+            rows = sec.redact_rows(rows)
+        except Exception:
+            pass
+    return {"rows": rows}
 
 
 async def api_audit_clear(request: Request):
     # 清单 29：清空审计默认属于高危操作，需要二次审批码（X-Approval-Id/Code）。
     _m().require_approval(request, "audit.clear", "审计日志")
     _save_or_500("audit", [])
+    sec = _security()
+    if sec is not None:
+        try:
+            sec.audit_anchor_reset()
+        except Exception:
+            pass
     return {"ok": True}
 
 

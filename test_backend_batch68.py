@@ -27,6 +27,7 @@ DATA_TMP = tempfile.mkdtemp(prefix="cdp-batch68-test-")
 os.environ["DATA_DIR"] = DATA_TMP
 os.environ.pop("API_KEY", None)
 sys.path.insert(0, str(ROOT / "app"))
+import security_core  # noqa: E402  （与 main 共享同一模块对象：顶层导入）
 
 try:
     from fastapi.testclient import TestClient
@@ -215,7 +216,13 @@ class AuditFloodTests(unittest.TestCase):
         self.appmain.AUDIT_DONE.set(False)
 
     def test_401_flood_does_not_do_full_file_io_each_time(self):
-        """20 次 401：审计 load/save 次数远小于 20（默认阈值 50，应为 0）。"""
+        """20 次 401：审计 load/save 次数远小于 20（默认阈值 50，应为 0）。
+
+        本用例只验证「401 批量刷审计」的 IO 放大路径，故临时关闭鉴权失败锁定
+        （AUTH_LOCK_ENABLED=False，该锁定行为由 test_security.AuthLockTests 覆盖）；
+        否则第 9 次起会按设计返回 429，且会把共享 host=testclient 锁住 60 秒、
+        污染同进程内后续依赖正确密钥的用例。
+        """
         calls = {"load": 0, "save": 0}
         real_load, real_save = self.appmain._load_json, self.appmain._save_json
 
@@ -229,6 +236,7 @@ class AuditFloodTests(unittest.TestCase):
 
         with mock.patch.object(self.appmain, "AUTH_FAIL_FLUSH_EVERY", 50), \
                 mock.patch.object(self.appmain, "API_KEY", "secret"), \
+                mock.patch.object(security_core, "AUTH_LOCK_ENABLED", False), \
                 mock.patch.object(self.appmain, "_load_json", side_effect=counted_load), \
                 mock.patch.object(self.appmain, "_save_json", side_effect=counted_save):
             for _ in range(20):

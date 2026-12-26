@@ -196,6 +196,15 @@
                         <button onclick="openRiskPolicy()"><svg class="ico"><use href="#i-shield"/></svg>高危审批策略</button>
                     </div>
                     <div class="tool-group">
+                        <div class="tool-group-title">安全与合规</div>
+                        <button onclick="openIntercept()"><svg class="ico"><use href="#i-shield"/></svg>拦截策略</button>
+                        <button onclick="openLeakScan()"><svg class="ico"><use href="#i-search"/></svg>泄漏扫描</button>
+                        <button onclick="openLockouts()"><svg class="ico"><use href="#i-lock"/></svg>登录锁定</button>
+                        <button onclick="openTls()"><svg class="ico"><use href="#i-lock"/></svg>TLS 证书</button>
+                        <button onclick="openAuditChain()"><svg class="ico"><use href="#i-check"/></svg>审计校验</button>
+                        <button onclick="openRedactRules()"><svg class="ico"><use href="#i-settings"/></svg>脱敏规则</button>
+                    </div>
+                    <div class="tool-group">
                         <div class="tool-group-title">录制与界面</div>
                         <button onclick="openRec()"><svg class="ico"><use href="#i-record"/></svg>录制回放</button>
                         <button onclick="toggleTheme()"><svg class="ico"><use href="#i-theme"/></svg>切换主题</button>
@@ -1195,6 +1204,141 @@
         </div>
     </div>
 
+    <!-- 安全与合规：会话级统一拦截策略（清单 31） -->
+    <div class="mask" role="dialog" aria-modal="true" id="interceptMask" onclick="if(event.target===this) closeIntercept()">
+        <div class="panel wide-panel">
+            <h3>会话级统一拦截策略</h3>
+            <div class="hint" id="interceptHint">按 URL 通配与请求方法匹配流量：可拦截、返回模拟响应、改写请求头或延迟放行；仅对已挂载的实例会话生效。</div>
+            <div class="sec-grid">
+                <div class="sec-col">
+                    <div class="sec-sub">已有策略</div>
+                    <div id="interceptList" class="sec-list" data-i18n-raw></div>
+                    <div class="sec-sub">挂载到实例会话</div>
+                    <div class="sec-row">
+                        <select id="interceptSid" aria-label="实例"></select>
+                        <select id="interceptAttachPolicy" aria-label="策略"></select>
+                        <button class="btn-mini" onclick="attachInterceptSession()">挂载</button>
+                    </div>
+                    <div id="interceptSessions" class="sec-list" data-i18n-raw></div>
+                </div>
+                <div class="sec-col">
+                    <div class="sec-sub">编辑策略</div>
+                    <input id="interceptEditId" type="hidden">
+                    <input id="interceptName" type="text" maxlength="40" placeholder="策略名称（最多 40 字）" autocomplete="off">
+                    <div id="interceptRules" class="sec-rules"></div>
+                    <div class="sec-row">
+                        <button class="btn-mini" onclick="addInterceptRule()">新增规则</button>
+                        <button class="btn-mini" onclick="resetInterceptForm()">新建空白</button>
+                    </div>
+                    <div class="sec-row">
+                        <input id="interceptTestUrl" type="text" maxlength="2000" placeholder="试运行 URL：https://api.example.com/order" autocomplete="off">
+                        <select id="interceptTestMethod" aria-label="试运行方法">
+                            <option>GET</option><option>POST</option><option>PUT</option><option>DELETE</option><option>PATCH</option>
+                        </select>
+                        <button class="btn-mini" onclick="testInterceptDraft()">试运行</button>
+                    </div>
+                    <div id="interceptTestOut" class="hint" data-i18n-raw></div>
+                    <div class="sec-row">
+                        <button class="btn-primary" onclick="saveInterceptPolicy()">保存策略</button>
+                    </div>
+                </div>
+            </div>
+            <div class="actions"><button onclick="closeIntercept()">关闭</button></div>
+        </div>
+    </div>
+
+    <!-- 安全与合规：敏感信息泄漏扫描（清单 32） -->
+    <div class="mask" role="dialog" aria-modal="true" id="leakMask" onclick="if(event.target===this) closeLeakScan()">
+        <div class="panel wide-panel">
+            <h3>敏感信息泄漏扫描</h3>
+            <div class="dev-toolbar">
+                <span class="hint">扫描最近抓包与操作审计，识别令牌、私钥、内嵌口令等疑似泄漏（仅展示脱敏预览）。</span>
+                <span class="spacer"></span>
+                <button class="btn-mini" onclick="loadLeakScan()">重新扫描</button>
+            </div>
+            <div id="leakSummary" class="sec-summary" data-i18n-raw></div>
+            <div id="leakBody" class="sec-list" data-i18n-raw><div class="dev-empty">正在扫描…</div></div>
+            <div class="actions"><button onclick="closeLeakScan()">关闭</button></div>
+        </div>
+    </div>
+
+    <!-- 安全与合规：鉴权失败锁定（清单 33） -->
+    <div class="mask" role="dialog" aria-modal="true" id="lockoutMask" onclick="if(event.target===this) closeLockouts()">
+        <div class="panel wide-panel">
+            <h3>鉴权失败与登录锁定</h3>
+            <div class="dev-toolbar">
+                <span class="hint">同一客户端在统计窗口内连续鉴权失败达到阈值后会临时锁定，锁定期内即使密钥正确也会被拒绝。</span>
+                <span class="spacer"></span>
+                <button class="btn-mini" onclick="loadLockouts()">刷新</button>
+            </div>
+            <div id="lockoutSummary" class="sec-summary" data-i18n-raw></div>
+            <div id="lockoutBody" class="sec-list" data-i18n-raw><div class="dev-empty">加载中…</div></div>
+            <div class="actions"><button onclick="closeLockouts()">关闭</button></div>
+        </div>
+    </div>
+
+    <!-- 安全与合规：TLS 证书校验报告（清单 34） -->
+    <div class="mask" role="dialog" aria-modal="true" id="tlsMask" onclick="if(event.target===this) closeTls()">
+        <div class="panel wide-panel">
+            <h3>TLS 证书校验报告</h3>
+            <div class="dev-toolbar">
+                <input id="tlsTarget" type="text" maxlength="300" placeholder="example.com 或 https://example.com:443" autocomplete="off" onkeydown="if(event.key==='Enter') tlsInspectNow()">
+                <input id="tlsPort" type="number" min="1" max="65535" placeholder="端口（默认 443）" style="max-width:120px">
+                <button class="btn-mini" onclick="tlsInspectNow()">检测证书</button>
+            </div>
+            <div id="tlsBody" class="sec-list" data-i18n-raw><div class="dev-empty">输入目标主机后点击「检测证书」查看证书链与自签名 / 过期等风险提示。</div></div>
+            <div class="actions"><button onclick="closeTls()">关闭</button></div>
+        </div>
+    </div>
+
+    <!-- 安全与合规：审计日志哈希链校验与导出（清单 35） -->
+    <div class="mask" role="dialog" aria-modal="true" id="auditChainMask" onclick="if(event.target===this) closeAuditChain()">
+        <div class="panel wide-panel">
+            <h3>审计日志哈希链</h3>
+            <div class="dev-toolbar">
+                <span class="hint">每条审计记录按上一条哈希链式计算 SHA-256，并与落盘锚点比对；导出文件附带每行 prev / hash，便于独立校验是否被篡改。</span>
+                <span class="spacer"></span>
+                <button class="btn-mini" onclick="loadAuditVerify()">重新校验</button>
+                <button class="btn-mini" onclick="exportAuditChain()">导出带链 JSON</button>
+            </div>
+            <div id="auditChainBody" class="sec-list" data-i18n-raw><div class="dev-empty">正在校验…</div></div>
+            <div class="actions"><button onclick="closeAuditChain()">关闭</button></div>
+        </div>
+    </div>
+
+    <!-- 安全与合规：自定义脱敏规则（清单 36） -->
+    <div class="mask" role="dialog" aria-modal="true" id="redactMask" onclick="if(event.target===this) closeRedactRules()">
+        <div class="panel wide-panel">
+            <h3>自定义脱敏规则</h3>
+            <div class="hint" id="redactHint">自定义规则在默认脱敏之后追加执行，作用于抓包对外输出、审计写入与审计展示；按顺序依次替换。</div>
+            <div class="sec-grid">
+                <div class="sec-col">
+                    <div class="sec-sub">已保存规则</div>
+                    <div id="redactRules" class="sec-list" data-i18n-raw><div class="dev-empty">加载中…</div></div>
+                    <div class="sec-sub">默认脱敏集（内置）</div>
+                    <div id="redactBuiltin" class="sec-list" data-i18n-raw></div>
+                </div>
+                <div class="sec-col">
+                    <div class="sec-sub">新建 / 编辑规则</div>
+                    <input id="redactEditId" type="hidden">
+                    <input id="redactName" type="text" maxlength="30" placeholder="规则名称（最多 30 字）" autocomplete="off">
+                    <input id="redactPattern" type="text" maxlength="160" placeholder="正则表达式，如 secretroom-\\d+" autocomplete="off" spellcheck="false">
+                    <input id="redactReplacement" type="text" maxlength="40" placeholder="替换为（默认 ***）" autocomplete="off">
+                    <label class="sec-check"><input id="redactEnabled" type="checkbox" checked> 启用该规则</label>
+                    <div class="sec-row">
+                        <button class="btn-primary" onclick="saveRedactRule()">保存规则</button>
+                        <button class="btn-mini" onclick="resetRedactForm()">清空表单</button>
+                    </div>
+                    <div class="sec-sub">即时预览</div>
+                    <textarea id="redactPreviewInput" rows="3" maxlength="20000" placeholder="输入一段文本，实时查看脱敏效果…" spellcheck="false" oninput="onRedactPreviewInput()"></textarea>
+                    <div id="redactPreviewHits" class="hint"></div>
+                    <pre id="redactPreviewOut" class="sec-preview" data-i18n-raw></pre>
+                </div>
+            </div>
+            <div class="actions"><button onclick="closeRedactRules()">关闭</button></div>
+        </div>
+    </div>
+
     <!-- 角色主题立绘装饰层：仅角色主题显示（CSS 控制），纯装饰不接收指针事件 -->
     <div class="theme-art" id="themeArt" aria-hidden="true"></div>
 
@@ -1209,5 +1353,6 @@
     <script src="/static/js/08-resilience.js"></script>
     <script src="/static/js/09-automation.js"></script>
     <script src="/static/js/10-access.js"></script>
+    <script src="/static/js/11-security.js"></script>
 </body>
 </html>

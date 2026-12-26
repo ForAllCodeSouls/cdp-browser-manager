@@ -305,7 +305,15 @@ def _mask_secrets_text(value) -> str:
         bearer = val[:7] if val[:7].lower() == "bearer " else ""
         return m.group("key") + m.group("sep") + bearer + _mask_secret(val[len(bearer):])
 
-    return _SECRET_KV_RE.sub(_repl, text)
+    out = _SECRET_KV_RE.sub(_repl, text)
+    # 清单 36：在默认键值凭据掩码之后追加用户自定义脱敏规则（无规则时零成本）。
+    try:
+        sec = _security()
+        if sec is not None and sec.has_redact_rules():
+            out = sec.redact_text(out)
+    except Exception:
+        pass
+    return out
 
 
 # ---------- 多主机聚合（后端代理，浏览器只连本机） ----------
@@ -1054,11 +1062,43 @@ class ApiKeyGuardMiddleware:
                 if not supplied:
                     qs = dict(parse_qsl(scope.get("query_string", b"").decode("latin-1")))
                     supplied = qs.get("ticket", "") or qs.get("key", "")
+                # 清单 33：鉴权失败按客户端 host 计数，窗口内达阈值临时锁定（429 + Retry-After）。
+                client = scope.get("client")
+                client_host = (client[0] if client else "unknown") or "unknown"
+                sec = _security()
+                if sec is not None:
+                    wait = sec.auth_locked(client_host)
+                    # 管理员解锁入口：锁定期内仍接受正确密钥访问，避免把自己永久锁在门外
+                    # （密钥错误时照常落入下方失败计数，不能用来爆破）。
+                    unlock_path = path.startswith("/api/auth/lockouts") and key_ok(supplied)
+                    if wait > 0 and not unlock_path:
+                        secs = max(1, int(wait + 0.999))
+                        resp = JSONResponse(
+                            status_code=429,
+                            content={"detail": f"鉴权失败次数过多，已临时锁定，请 {secs} 秒后重试",
+                                     "code": "auth_locked", "retry_after": secs},
+                            headers={"Retry-After": str(secs)})
+                        await resp(scope, receive, send)
+                        return
                 if not key_ok(supplied):
-                    resp = JSONResponse(status_code=401,
-                                        content={"detail": "API 密钥无效或缺失"})
+                    response_status, detail, retry_secs = 401, "API 密钥无效或缺失", 0
+                    if sec is not None:
+                        info = sec.auth_fail(client_host)
+                        if info.get("locked"):
+                            response_status = 429
+                            retry_secs = max(1, int(info.get("retry_after") or 1))
+                            detail = f"鉴权失败次数过多，已临时锁定，请 {retry_secs} 秒后重试"
+                    if response_status == 401:
+                        resp = JSONResponse(status_code=401, content={"detail": detail})
+                    else:
+                        resp = JSONResponse(status_code=429,
+                                            content={"detail": detail, "code": "auth_locked",
+                                                     "retry_after": retry_secs},
+                                            headers={"Retry-After": str(retry_secs)})
                     await resp(scope, receive, send)
                     return
+                if sec is not None:
+                    sec.auth_ok(client_host)
                 # 清单 28：通过鉴权后再做角色越权判定（观察员只读 / 操作员禁管理员操作）。
                 # 未设置 API_KEY 时 role 为 "admin"，直接放行，旧部署行为零变化。
                 ac = _access()
@@ -6278,3 +6318,30 @@ def _access():
 
 bind_core_deps("access_core", sys.modules[__name__])
 _register_access_core(app)
+
+# ===========================================================================
+# 安全与合规（清单 31–36）：会话级拦截策略 / 敏感信息泄漏扫描 /
+# 鉴权失败锁定 / TLS 证书校验报告 / 审计哈希链 / 自定义脱敏规则。
+# 已拆到 app/security_core.py。
+if __package__:
+    from .security_core import *  # noqa: F401,F403
+    from .security_core import register as _register_security_core
+else:
+    from security_core import *  # noqa: F401,F403
+    from security_core import register as _register_security_core
+
+
+def _security():
+    """惰性取安全与合规模块；不可用返回 None。"""
+    try:
+        if __package__:
+            from . import security_core as mod
+        else:
+            import security_core as mod
+        return mod
+    except Exception:
+        return None
+
+
+bind_core_deps("security_core", sys.modules[__name__])
+_register_security_core(app)
