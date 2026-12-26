@@ -694,6 +694,36 @@
         .dev-meter { height: 6px; border-radius: 3px; background: var(--surface-3); overflow: hidden; margin-top: 6px; }
         .dev-meter i { display: block; height: 100%; background: var(--accent); }
         .dev-empty { color: var(--muted); font-size: 12px; padding: 28px; text-align: center; }
+        /* 系统健康与资源治理面板：双列卡片 + 水位条，窄屏自动单列 */
+        .res-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
+        @media (max-width: 720px) { .res-grid { grid-template-columns: 1fr; } }
+        .res-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 12px 14px; }
+        .res-card h4, .res-cfg h4 { margin: 0 0 10px; font-size: 13px; font-weight: 600; }
+        .res-row-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 6px; font-size: 12px; }
+        .res-row-head span { color: var(--muted); font-size: 11px; }
+        .res-bar { height: 8px; border-radius: 99px; background: var(--on); overflow: hidden; }
+        .res-bar > i { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .24s ease; }
+        .res-bar.warn > i { background: var(--warn); }
+        .res-bar.drain > i, .res-bar.reject > i, .res-bar.full > i { background: var(--danger); }
+        .res-hint { color: var(--muted); font-size: 11px; margin-top: 6px; line-height: 1.5; }
+        .res-stat { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+        .res-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 99px; font-size: 11px;
+            background: var(--on); color: var(--text); white-space: nowrap; }
+        .res-badge.ok { background: var(--ok-bg); color: var(--success); }
+        .res-badge.warn { background: var(--warn-bg); color: var(--warn); }
+        .res-badge.err { background: var(--danger-bg); color: var(--danger); }
+        .res-list { max-height: 220px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm);
+            background: var(--surface-2); margin-bottom: 12px; }
+        .res-item { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-bottom: 1px solid var(--border-soft); font-size: 12px; }
+        .res-item:last-child { border-bottom: none; }
+        .res-item .hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .res-cfg { border-top: 1px solid var(--border-soft); padding-top: 12px; }
+        .res-cfg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 12px; }
+        .res-cfg-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+        .res-cfg-grid input[type="number"] { padding: 6px 8px; font: inherit; font-size: 12px; color: var(--text);
+            background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); outline: none; }
+        .res-cfg-grid input[type="number"]:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+        .res-cfg-grid label.res-chk { flex-direction: row; align-items: center; gap: 6px; grid-column: 1 / -1; color: var(--text); font-size: 12px; }
         .dev-code { width: 100%; min-height: 140px; font: 13px/1.6 ui-monospace, monospace;
             background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
             border-radius: 8px; padding: 10px 12px; resize: vertical; }

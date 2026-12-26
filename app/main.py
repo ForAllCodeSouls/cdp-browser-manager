@@ -95,6 +95,15 @@ def _lr():
         import local_runtime_core as _m
     return _m
 
+
+def _resilience():
+    """惰性取资源治理 core（避免在 main import 早期形成环形依赖）。"""
+    if __package__:
+        import app.resilience_core as _rc
+    else:
+        import resilience_core as _rc
+    return _rc
+
 # M-47：静默吞异常统一计数 + debug 留痕，故障可定位但不改变控制流。
 SWALLOWED_ERRORS: "dict[str, int]" = {}
 
@@ -2264,6 +2273,10 @@ def sync_instances():
             # 实例从 running 变为退出/死亡：检查是否 OOM，触发主动通知（去重由冷却窗口保证）。
             if prev_status == "running" and status in ("exited", "dead"):
                 try:
+                    _resilience().note_unexpected_exit(sid, item)
+                except Exception:
+                    pass
+                try:
                     state = (container.attrs or {}).get("State", {}) or {}
                     if state.get("OOMKilled"):
                         notify_event("oom", sid, f"实例 OOM 被杀（退出码 {state.get('ExitCode')}）")
@@ -2278,6 +2291,10 @@ def sync_instances():
             with LOCK:
                 gone = INSTANCES.pop(sid, None)
             if gone is not None:
+                try:
+                    _resilience().note_unexpected_gone(sid, gone)
+                except Exception:
+                    pass
                 _forget_instance_runtime(sid, gone, where="sync_instances")
         except docker.errors.APIError:
             pass
@@ -2346,6 +2363,10 @@ def restore_instances():
 
 def to_view(item: dict, request: Request) -> dict:
     data = dict(item)
+    try:
+        data["health"] = _resilience().health_of(item)
+    except Exception:
+        pass
     base = external_base(request)
     host = host_for_url(host_from_base(base))
     debug = item.get("debug_port")
@@ -3446,6 +3467,10 @@ def cdp_command(sid: str, target_id: str, method: str, params: dict) -> dict:
     import websocket
 
     started = time.time()
+    try:
+        _resilience().touch_instance(sid)
+    except Exception:
+        pass
     ok = False
     err = ""
     # 防御性校验：定时任务等内部调用方可能把持久化文件里的 tid 直接传进来，
@@ -4232,6 +4257,9 @@ async def new_instance(request: Request):
             detail=PROFILE_NAME_HINT,
         )
     try:
+        allowed, reason = _resilience().can_create()
+        if not allowed:
+            raise HTTPException(status_code=503, detail=reason)
         sid = str(uuid.uuid4())
         data = await run_in_threadpool(
             start_browser_instance, sid, mode, name, browser_mode, vnc_refresh, proxy,
@@ -6100,3 +6128,14 @@ else:
     from forensics_core import register as _register_forensics_core
 bind_core_deps("forensics_core", sys.modules[__name__])
 _register_forensics_core(app)
+
+
+# ===========================================================================
+# 稳定性与资源治理（内存水位 / 崩溃自愈 / 就绪探针 / 健康度 / 并发闸门 / 磁盘配额 / 优雅退出）
+# 已拆到 app/resilience_core.py；依赖经 bind_core_deps 显式注入，默认保守不干预既有流程。
+if __package__:
+    from .resilience_core import register as _register_resilience_core
+else:
+    from resilience_core import register as _register_resilience_core
+bind_core_deps("resilience_core", sys.modules[__name__])
+_register_resilience_core(app)

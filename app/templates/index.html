@@ -183,6 +183,7 @@
                         <button onclick="openNotifyCfg()"><svg class="ico"><use href="#i-warn"/></svg>异常通知</button>
                         <button onclick="openVault()"><svg class="ico"><use href="#i-lock"/></svg>保险库</button>
                         <button onclick="openSniff()"><svg class="ico"><use href="#i-wave"/></svg>全局抓包</button>
+                        <button onclick="openResilience()"><svg class="ico"><use href="#i-shield"/></svg>系统健康</button>
                     </div>
                     <div class="tool-group">
                         <div class="tool-group-title">录制与界面</div>
@@ -822,6 +823,15 @@
         </div>
     </div>
 
+    <!-- 系统健康与资源治理弹窗 -->
+    <div class="mask" role="dialog" aria-modal="true" id="resilienceMask" onclick="if(event.target===this) closeResilience()">
+        <div class="panel wide-panel">
+            <h3>系统健康与资源治理</h3>
+            <div id="resilienceBody"><div class="dev-empty">加载中…</div></div>
+            <div class="actions"><button class="btn-primary" onclick="closeResilience()">关闭</button></div>
+        </div>
+    </div>
+
     <!-- 资源监控弹窗 -->
     <div class="mask" role="dialog" aria-modal="true" id="resMask" onclick="if(event.target===this) closeRes()">
         <div class="panel wide-panel">
@@ -1003,5 +1013,6 @@
     <script src="/static/js/04-monitor.js"></script>
     <script src="/static/js/05-tools.js"></script>
     <script src="/static/js/06-boot.js"></script>
+    <script src="/static/js/08-resilience.js"></script>
 </body>
 </html>
