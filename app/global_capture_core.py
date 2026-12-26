@@ -164,6 +164,16 @@ _RECORD_LOCK = threading.RLock()
 _SEQ = [0]                                   # 自增序号
 _PENDING = OrderedDict()                     # (sid,tid,requestId) -> record 引用（在途）
 _BODY_CACHE = OrderedDict()                  # seq -> {"request":..., "response":...}
+# 第九轮：子目标（iframe / Worker）自动补挂与 WebSocket 帧有界缓冲
+POST_DATA_MAX = _env_int("SNIFF_POST_DATA_MAX", 64 * 1024, 1024, 1024 * 1024)
+WS_FRAMES_MAX = _env_int("SNIFF_WS_FRAMES_MAX", 2000, 100, 10000)
+WS_PAYLOAD_MAX = _env_int("SNIFF_WS_PAYLOAD_MAX", 16 * 1024, 512, 256 * 1024)
+AUTO_ATTACH = os.environ.get("SNIFF_AUTO_ATTACH", "").strip().lower() not in ("0", "false", "no")
+MAX_CHILD_SESSIONS = _env_int("SNIFF_MAX_CHILD_SESSIONS", 8, 0, 32)
+_WS_FRAMES = deque(maxlen=WS_FRAMES_MAX)     # 最新在队尾
+_WS_FRAMES_LOCK = threading.RLock()
+_WS_SEQ = [0]
+_WS_CONN = OrderedDict()                     # (sid,tid,requestId) -> 连接元信息（有界 300）
 
 # 协调线程状态：key=(sid,tid) -> Subscription（回退模式：每标签一条连接）
 _SUBS = {}
@@ -363,7 +373,20 @@ def _on_request(sid, tid, inst_label, tab_title, tab_url, params):
             "failed": "",
             "from_cache": bool(params.get("fromDiskCache")),
             "wall_time": params.get("wallTime", ""),
+            "origin": "page",
+            "frame_url": "",
+            "post_data": "",
+            "timings": {},
         }
+        pd = req.get("postData")
+        if pd is not None:
+            rec["post_data"] = str(pd)[:POST_DATA_MAX]
+        try:
+            if req.get("hasPostData") and not rec["post_data"]:
+                # 大请求体 CDP 不在事件里内联，仅标记存在，由详情/重放按需获取
+                rec["post_data_truncated"] = True
+        except Exception:
+            pass
         _RECORDS.append(rec)
         _PENDING[key] = rec
         while len(_PENDING) > PENDING_MAX:
@@ -379,11 +402,44 @@ def _find_pending(sid, tid, params) -> dict | None:
         return rec
 
 
+def _compute_timings(timing) -> dict:
+    """把 CDP response.timing 换算成毫秒分阶段耗时（非法/缺失返回空 dict）。"""
+    if not isinstance(timing, dict):
+        return {}
+    try:
+        def num(k, default=0.0):
+            v = timing.get(k, default)
+            return float(v) if isinstance(v, (int, float)) else default
+        req_t = float(timing.get("requestTime", 0) or 0)
+        dns_s, dns_e = num("dnsStart", -1), num("dnsEnd", -1)
+        con_s, con_e = num("connectStart", -1), num("connectEnd", -1)
+        ssl_s, ssl_e = num("sslStart", -1), num("sslEnd", -1)
+        snd_s, snd_e = num("sendStart", -1), num("sendEnd", -1)
+        recv_h = num("receiveHeadersEnd", 0)
+        dns = max(0.0, dns_e - dns_s) if dns_s >= 0 and dns_e >= 0 else 0.0
+        connect = max(0.0, con_e - con_s) if con_s >= 0 and con_e >= 0 else 0.0
+        ssl = max(0.0, ssl_e - ssl_s) if ssl_s >= 0 and ssl_e >= 0 else 0.0
+        send = max(0.0, snd_e - snd_s) if snd_s >= 0 and snd_e >= 0 else 0.0
+        base = snd_e if snd_e >= 0 else (con_e if con_e >= 0 else 0.0)
+        wait = max(0.0, recv_h - base) if recv_h > 0 else 0.0
+        total = max(recv_h, dns + connect + send + wait)
+        def rd(v):
+            return round(min(v, 3600000.0), 1)
+        out = {"dns": rd(dns), "connect": rd(connect), "ssl": rd(ssl), "send": rd(send),
+               "wait": rd(wait), "receive": 0.0, "ttfb": rd(recv_h), "total": rd(total)}
+        if req_t <= 0:
+            out.pop("total", None)
+        return out
+    except Exception:
+        return {}
+
+
 def _on_response(sid, tid, params):
     resp = params.get("response") or {}
     rec = _find_pending(sid, tid, params)
     if rec is None:
         return None
+    timings = _compute_timings(resp.get("timing"))
     with _RECORD_LOCK:
         rec["status"] = int(resp.get("status") or 0)
         rec["status_text"] = str(resp.get("statusText") or "")[:80]
@@ -392,6 +448,8 @@ def _on_response(sid, tid, params):
         rec["size"] = int(resp.get("encodedDataLength") or 0)
         rec["resp_headers"] = _clip_headers(resp.get("headers"))
         rec["from_cache"] = bool(resp.get("fromDiskCache") or rec.get("from_cache"))
+        if timings:
+            rec["timings"] = timings
     return rec
 
 
@@ -406,6 +464,14 @@ def _on_finished(sid, tid, params):
         rt = params.get("timestamp")
         if rt is not None and rec.get("_req_ts") is not None:
             rec["duration_ms"] = max(0, int((float(rt) - float(rec["_req_ts"])) * 1000))
+        t = rec.get("timings")
+        if isinstance(t, dict) and t:
+            total = float(t.get("total") or rec.get("duration_ms") or 0)
+            ttfb = float(t.get("ttfb") or 0)
+            # 顺序：先用实测总耗时抬高 total，再以 total - ttfb 得出「接收」阶段，
+            # 否则响应体接收耗时会被低估为 0（timings 只覆盖到首字节）。
+            t["total"] = round(max(total, float(rec.get("duration_ms") or 0)), 1)
+            t["receive"] = round(max(0.0, float(t["total"]) - ttfb), 1)
         _PENDING.pop((sid, tid, str(params.get("requestId") or "")), None)
     return rec
 
@@ -436,12 +502,164 @@ def _row_payload(rec: dict) -> dict:
     return data
 
 
-def _apply_event(sid, tid, inst_label, tab_title, tab_url, method, params):
+_WS_MASK_RE = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{6,}")
+_WS_SECRET_RE = re.compile(r'(?i)("(?:password|passwd|token|secret|api_?key)"\s*:\s*")([^"]{2,})(")')
+
+
+def _mask_ws_payload(text: str) -> str:
+    """WebSocket 载荷脱敏：Bearers 与常见 JSON 密钥字段，避免帧详情泄漏令牌。"""
+    try:
+        text = _WS_MASK_RE.sub(r"\1 ***", text)
+        text = _WS_SECRET_RE.sub(r"\1***\3", text)
+    except Exception:
+        pass
+    return text
+
+
+def _ws_public(frame: dict) -> dict:
+    return dict(frame)
+
+
+def _ws_append(sid, tid, rid, direction, payload, opcode="", error=""):
+    text = str(payload if payload is not None else "")
+    truncated = len(text) > WS_PAYLOAD_MAX
+    shown = _mask_ws_payload(text[:WS_PAYLOAD_MAX])
+    with _WS_FRAMES_LOCK:
+        _WS_SEQ[0] += 1
+        frame = {"seq": _WS_SEQ[0], "ts": _now_ms(), "sid": sid, "tid": tid, "rid": rid,
+                 "dir": direction, "opcode": str(opcode or ""), "len": len(text),
+                 "payload": shown, "truncated": truncated, "error": str(error or "")[:200]}
+        _WS_FRAMES.append(frame)
+    _broadcast("ws_frame", _ws_public(frame))
+    return frame
+
+
+def _ws_conn_put(sid, tid, rid, **kw):
+    with _WS_FRAMES_LOCK:
+        key = (sid, tid, rid)
+        info = _WS_CONN.get(key) or {"sid": sid, "tid": tid, "rid": rid, "url": "", "status": 0,
+                                     "opened_ms": _now_ms(), "closed": False, "frames": 0,
+                                     "bytes": 0}
+        info.update(kw)
+        _WS_CONN[key] = info
+        while len(_WS_CONN) > 300:
+            _WS_CONN.popitem(last=False)
+        if "closed" in kw:
+            info["closed"] = True
+
+
+def ws_frames(q: dict | None = None) -> dict:
+    """WebSocket 帧查询：按 sid/tid/dir/关键字过滤，最新在前分页。"""
+    q = q or {}
+    sid = str(q.get("sid") or "").strip()
+    tid = str(q.get("tid") or "").strip()
+    direction = str(q.get("dir") or "").strip()
+    kw = str(q.get("q") or "").strip().lower()
+    limit = min(max(int(q.get("limit") or 200), 1), 1000)
+    offset = max(int(q.get("offset") or 0), 0)
+    with _WS_FRAMES_LOCK:
+        frames = list(_WS_FRAMES)
+        conns = list(_WS_CONN.values())
+    matched = []
+    for f in reversed(frames):
+        if sid and f.get("sid") != sid:
+            continue
+        if tid and f.get("tid") != tid:
+            continue
+        if direction and f.get("dir") != direction:
+            continue
+        if kw:
+            hay = (str(f.get("payload") or "") + " " + str(f.get("rid") or "")).lower()
+            if kw not in hay:
+                continue
+        matched.append(f)
+    page = matched[offset:offset + limit]
+    stats = {"total": len(frames), "matched": len(matched), "connections": len(conns),
+             "sent": sum(1 for f in frames if f.get("dir") == "sent" and (not sid or f.get("sid") == sid)),
+             "recv": sum(1 for f in frames if f.get("dir") == "recv" and (not sid or f.get("sid") == sid))}
+    return {"frames": [_ws_public(f) for f in page], "total": len(frames),
+            "matched": len(matched), "offset": offset, "limit": limit, "stats": stats,
+            "connections": [dict(c) for c in conns[-50:]]}
+
+
+def aggregate_errors(limit: int = 20) -> dict:
+    """错误请求聚合：4xx/5xx 与 failed 按状态/原因归组，返回计数、代表样本与明细。"""
+    limit = max(1, min(100, int(limit or 20)))
+    filters = _load_filters()
+    with _RECORD_LOCK:
+        snapshot = list(_RECORDS)
+    groups = {}
+    total = 0
+    for rec in snapshot:
+        st = int(rec.get("status") or 0)
+        failed = str(rec.get("failed") or "")
+        if 400 <= st < 600:
+            key = f"http:{st}"
+            label = f"HTTP {st}"
+        elif failed:
+            key = "fail:" + failed[:40]
+            label = failed[:80]
+        else:
+            continue
+        total += 1
+        g = groups.get(key)
+        if not g:
+            g = {"key": key, "label": label, "count": 0, "bytes": 0, "sample": None,
+                 "methods": {}, "types": {}}
+            groups[key] = g
+        g["count"] += 1
+        g["bytes"] += int(rec.get("size") or 0)
+        g["methods"][rec.get("method", "GET")] = g["methods"].get(rec.get("method", "GET"), 0) + 1
+        g["types"][rec.get("type", "other")] = g["types"].get(rec.get("type", "other"), 0) + 1
+        if g["sample"] is None or int(rec.get("seq") or 0) > int(g["sample"].get("seq") or 0):
+            g["sample"] = _public(rec, redact=bool(filters.get("redact_headers", True)))
+    rows = sorted(groups.values(), key=lambda g: (-g["count"], -g["bytes"]))
+    return {"total": total, "groups": rows[:limit]}
+
+
+def aggregate_slow(threshold_ms: int = 1000, limit: int = 10) -> dict:
+    """慢请求 Top N（按耗时降序，含分阶段 timings）。"""
+    try:
+        threshold_ms = max(1, int(threshold_ms))
+    except (TypeError, ValueError):
+        threshold_ms = 1000
+    limit = max(1, min(100, int(limit or 10)))
+    filters = _load_filters()
+    with _RECORD_LOCK:
+        snapshot = list(_RECORDS)
+    slow = [r for r in snapshot if int(r.get("duration_ms") or 0) >= threshold_ms]
+    slow.sort(key=lambda r: int(r.get("duration_ms") or 0), reverse=True)
+    rows = [_public(r, redact=bool(filters.get("redact_headers", True))) for r in slow[:limit]]
+    return {"threshold_ms": threshold_ms, "total": len(slow), "rows": rows}
+
+
+def get_record(seq: int):
+    """按 seq 取原始记录引用（内部使用，调用方勿写回）。"""
+    with _RECORD_LOCK:
+        for rec in reversed(_RECORDS):
+            if int(rec.get("seq") or 0) == int(seq):
+                return rec
+    return None
+
+
+def clear_ws() -> int:
+    with _WS_FRAMES_LOCK:
+        n = len(_WS_FRAMES)
+        _WS_FRAMES.clear()
+        _WS_CONN.clear()
+    return n
+
+
+def _apply_event(sid, tid, inst_label, tab_title, tab_url, method, params, origin="page", frame_url=""):
     """把一条 CDP Network 事件并入聚合记录。返回骨架记录（若有）。"""
     result = None
     if method == "Network.requestWillBeSent":
         rec = _on_request(sid, tid, inst_label, tab_title, tab_url, params)
         if rec is not None:
+            if origin and origin != "page":
+                rec["origin"] = origin
+                if frame_url:
+                    rec["frame_url"] = str(frame_url)[:MAX_URL]
             ts = params.get("timestamp")
             if ts is not None:
                 with _RECORD_LOCK:
@@ -460,6 +678,30 @@ def _apply_event(sid, tid, inst_label, tab_title, tab_url, method, params):
         rec = _on_failed(sid, tid, params)
         if rec is not None:
             _broadcast("row_update", _row_payload(rec))
+    elif method == "Network.webSocketCreated":
+        rid = str(params.get("requestId") or "")
+        if rid:
+            _ws_conn_put(sid, tid, rid, url=str(params.get("url") or "")[:MAX_URL])
+    elif method == "Network.webSocketHandshakeResponseReceived":
+        rid = str(params.get("requestId") or "")
+        resp = params.get("response") or {}
+        if rid:
+            _ws_conn_put(sid, tid, rid, status=int(resp.get("status") or 0))
+    elif method == "Network.webSocketFrameSent":
+        rid = str(params.get("requestId") or "")
+        r = params.get("response") or {}
+        _ws_append(sid, tid, rid, "sent", r.get("payloadData") or "", r.get("opcode"))
+    elif method == "Network.webSocketFrameReceived":
+        rid = str(params.get("requestId") or "")
+        r = params.get("response") or {}
+        _ws_append(sid, tid, rid, "recv", r.get("payloadData") or "", r.get("opcode"))
+    elif method == "Network.webSocketFrameError":
+        rid = str(params.get("requestId") or "")
+        _ws_append(sid, tid, rid, "recv", "", "", params.get("errorMessage") or "frame error")
+    elif method == "Network.webSocketClosed":
+        rid = str(params.get("requestId") or "")
+        if rid:
+            _ws_conn_put(sid, tid, rid, closed=True)
     return result
 
 
@@ -639,6 +881,8 @@ class BrowserLink:
         self.pending_lock = threading.Lock()
         self.sessions = {}                    # tid -> sessionId
         self.tid_by_session = {}              # sessionId -> tid
+        self.child_sessions = {}              # 子 sessionId -> {tid, origin, url, type}
+        self.child_lock = threading.RLock()
         self.meta = {}                        # tid -> (title, url)
         self.meta_lock = threading.RLock()
 
@@ -689,6 +933,99 @@ class BrowserLink:
             self.sessions[tid] = sess
             self.tid_by_session[sess] = tid
             self.meta[tid] = (title, url)
+        # 第九轮：对页 session 启用自动补挂，覆盖同源/OOPIF iframe 与 Worker 流量
+        self._enable_auto_attach(sess)
+
+    def _enable_auto_attach(self, sess):
+        if not AUTO_ATTACH or MAX_CHILD_SESSIONS <= 0:
+            return
+        try:
+            self.command_local(
+                "Target.setAutoAttach",
+                {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True},
+                session_id=sess, timeout=2,
+            )
+        except Exception:
+            # 旧内核不支持 autoAttach 时静默退回仅 page 级抓包
+            pass
+
+    def _send_fire_and_forget(self, method, params, session_id):
+        """不等待响应的发送（在 pump 线程内启用子 session 用，避免自锁）。"""
+        if not self.ws or not self.alive:
+            return
+        with self.send_lock:
+            self.cmd_id[0] += 1
+            msg = {"id": self.cmd_id[0], "method": method, "params": params or {}}
+            if session_id:
+                msg["sessionId"] = session_id
+            try:
+                self.ws.send(json.dumps(msg))
+            except Exception:
+                pass
+
+    def handle_message(self, m: dict) -> bool:
+        """处理一条浏览器级 CDP 消息；返回是否被消费（可脱离网络单测）。"""
+        if not isinstance(m, dict):
+            return False
+        if "id" in m and "method" not in m:
+            cid = m.get("id")
+            with self.pending_lock:
+                slot = self.pending.get(cid)
+            if slot is not None:
+                slot["msg"] = m
+                slot["event"].set()
+            return True
+        method = str(m.get("method") or "")
+        params = m.get("params") or {}
+        sess = str(m.get("sessionId") or "")
+        if method == "Target.attachedToTarget":
+            info = params.get("targetInfo") or {}
+            child = str(params.get("sessionId") or "")
+            ttype = str(info.get("type") or "")
+            if not child or ttype not in ("iframe", "worker", "shared_worker", "service_worker"):
+                return True
+            with self.meta_lock:
+                parent_tid = self.tid_by_session.get(sess)
+            if not parent_tid:
+                with self.child_lock:
+                    parent = self.child_sessions.get(sess)
+                parent_tid = parent.get("tid") if parent else None
+            if not parent_tid:
+                return True
+            with self.child_lock:
+                if child in self.child_sessions:
+                    return True
+                if len(self.child_sessions) >= MAX_CHILD_SESSIONS:
+                    return True
+                origin = "worker" if "worker" in ttype else "iframe"
+                self.child_sessions[child] = {
+                    "tid": parent_tid, "origin": origin,
+                    "url": str(info.get("url") or "")[:MAX_URL], "type": ttype,
+                }
+            self._send_fire_and_forget("Network.enable", {}, child)
+            return True
+        if method == "Target.detachedFromTarget":
+            child = str(params.get("sessionId") or "")
+            with self.child_lock:
+                self.child_sessions.pop(child, None)
+            return True
+        if not method.startswith("Network."):
+            return False
+        with self.child_lock:
+            cinfo = self.child_sessions.get(sess)
+        with self.meta_lock:
+            tid = self.tid_by_session.get(sess)
+            title, url = self.meta.get(tid, ("", "")) if tid else ("", "")
+            if not tid and cinfo:
+                tid = cinfo.get("tid")
+                title, url = self.meta.get(tid, ("", ""))
+        if not tid:
+            return False
+        origin = cinfo.get("origin") if cinfo else "page"
+        frame_url = cinfo.get("url", "") if cinfo else ""
+        _apply_event(self.sid, tid, self.label, title, url, method, params,
+                     origin=origin or "page", frame_url=frame_url)
+        return True
 
     def detach(self, tid):
         with self.meta_lock:
@@ -728,29 +1065,10 @@ class BrowserLink:
                     continue
                 if not isinstance(m, dict):
                     continue
-                # 命令响应：按 id 分发（与 session 无关）
-                if "id" in m and "method" not in m:
-                    cid = m.get("id")
-                    with self.pending_lock:
-                        slot = self.pending.get(cid)
-                    if slot is not None:
-                        slot["msg"] = m
-                        slot["event"].set()
-                    continue
-                method = m.get("method", "")
-                if not method.startswith("Network."):
-                    continue
-                sess = str(m.get("sessionId") or "")
-                with self.meta_lock:
-                    tid = self.tid_by_session.get(sess)
-                    if not tid:
-                        continue
-                    title, url = self.meta.get(tid, ("", ""))
                 try:
-                    _apply_event(self.sid, tid, self.label, title, url,
-                                 method, m.get("params") or {})
+                    self.handle_message(m)
                 except Exception as e:
-                    log.debug("sniff link event %s 处理失败: %s", method, e)
+                    log.debug("sniff link event %s 处理失败: %s", m.get("method", ""), e)
         except Exception as e:
             log.debug("sniff 共享连接 %s 失败: %s", self.sid[:8], e)
             with _ENGINE_LOCK:
@@ -1020,6 +1338,12 @@ def query_rows(q: dict) -> dict:
     rtype = str(q.get("type") or "").strip()
     status = str(q.get("status") or "").strip()
     method = str(q.get("method") or "").strip().upper()
+    origin = str(q.get("origin") or "").strip()
+    sort_key = str(q.get("sort") or "").strip().lower()
+    try:
+        min_ms = max(0, int(q.get("min_ms") or 0))
+    except (TypeError, ValueError):
+        min_ms = 0
     include_hidden = _truthy(q.get("include_hidden"))
     limit = min(max(int(q.get("limit") or 200), 1), 1000)
     offset = max(int(q.get("offset") or 0), 0)
@@ -1061,6 +1385,10 @@ def query_rows(q: dict) -> dict:
             continue
         if method and rec.get("method", "").upper() != method:
             continue
+        if origin and str(rec.get("origin") or "page") != origin:
+            continue
+        if min_ms and int(rec.get("duration_ms") or 0) < min_ms:
+            continue
         if status:
             st_num = int(rec.get("status") or 0)
             if not _status_hidden(st_num, [status]) and str(st_num) != status:
@@ -1078,6 +1406,12 @@ def query_rows(q: dict) -> dict:
         matched.append(rec)
 
     total_matched = len(matched)
+    if sort_key in ("duration", "duration_ms"):
+        matched.sort(key=lambda r: int(r.get("duration_ms") or 0), reverse=True)
+    elif sort_key == "size":
+        matched.sort(key=lambda r: int(r.get("size") or 0), reverse=True)
+    elif sort_key == "seq":
+        matched.sort(key=lambda r: int(r.get("seq") or 0), reverse=True)
     redact = bool(filters.get("redact_headers", True))
     page = [_public(r, redact=redact) for r in matched[offset:offset + limit]]
     return {
@@ -1656,6 +1990,11 @@ def register(app):
             eng["enum_failing"] = sum(1 for st in _ENUM_FAILS.values() if st.get("fails", 0) > 0)
         # cdp_connections：当前实际占用的 CDP WS 条数（共享模式通常远小于标签数）
         eng["cdp_connections"] = links + subs
+        eng["auto_attach"] = bool(AUTO_ATTACH)
+        eng["child_sessions"] = sum(len(getattr(l, "child_sessions", {}) or {}) for l in _LINKS.values() if getattr(l, "alive", False))
+        with _WS_FRAMES_LOCK:
+            eng["ws_frames"] = len(_WS_FRAMES)
+            eng["ws_connections"] = len(_WS_CONN)
         return eng
 
     @app.post("/api/sniff/enable")
@@ -1721,6 +2060,23 @@ def register(app):
     @app.get("/api/sniff/body/{seq}")
     async def api_sniff_body(seq: int):
         return await _m().run_in_threadpool(get_body, seq)
+
+    @app.get("/api/sniff/ws")
+    async def api_sniff_ws(request: Request):
+        q = dict(request.query_params)
+        return await _m().run_in_threadpool(ws_frames, q)
+
+    @app.post("/api/sniff/ws/clear")
+    async def api_sniff_ws_clear():
+        return {"ok": True, "cleared": await _m().run_in_threadpool(clear_ws)}
+
+    @app.get("/api/sniff/errors")
+    async def api_sniff_errors(limit: int = 20):
+        return await _m().run_in_threadpool(aggregate_errors, limit)
+
+    @app.get("/api/sniff/slow")
+    async def api_sniff_slow(ms: int = 1000, limit: int = 10):
+        return await _m().run_in_threadpool(aggregate_slow, ms, limit)
 
     @app.websocket("/ws/sniff")
     async def ws_sniff(websocket: WebSocket):

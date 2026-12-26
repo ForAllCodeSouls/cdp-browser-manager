@@ -6139,3 +6139,13 @@ else:
     from resilience_core import register as _register_resilience_core
 bind_core_deps("resilience_core", sys.modules[__name__])
 _register_resilience_core(app)
+
+# ===========================================================================
+# 抓包扩展（标签备注 / 快照 / 重放 / 对比）
+# 已拆到 app/sniff_ext_core.py；依赖经 bind_core_deps 显式注入。
+if __package__:
+    from .sniff_ext_core import register as _register_sniff_ext_core
+else:
+    from sniff_ext_core import register as _register_sniff_ext_core
+bind_core_deps("sniff_ext_core", sys.modules[__name__])
+_register_sniff_ext_core(app)
