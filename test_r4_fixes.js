@@ -87,7 +87,7 @@ function fireStorage(w, key, newValue) {
   {
     const w = makeDom();
     const masks = w.document.querySelectorAll(".mask");
-    eq(masks.length, 28, "共 28 个 mask（含指纹自检/Cookies/代理池/保险库/主题中心/系统健康等新增弹窗）");
+    eq(masks.length, 32, "共 32 个 mask（含系统健康/触发器/组合动作/执行历史/录制编辑等新增弹窗）");
     let allDialog = true;
     masks.forEach(m => {
       if (m.getAttribute("role") !== "dialog" || m.getAttribute("aria-modal") !== "true") allDialog = false;

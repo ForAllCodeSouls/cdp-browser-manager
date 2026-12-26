@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent
 APP_DIR = ROOT / "app"
 CORE_NAMES = ("hosts_core", "share_core", "store_core", "schedules_core",
               "scripts_core", "devtools_core", "monitor_core", "forensics_core",
-              "resilience_core", "sniff_ext_core")
+              "resilience_core", "sniff_ext_core", "automation_core")
 
 
 def _run(code):
@@ -97,6 +97,8 @@ class ModuleBoundaryTests(TestCase):
             "    ('devtools_core', '_dt_event_put', ['key','raw']),\n"
             "    ('resilience_core', 'update_config', ['patch']),\n"
             "    ('sniff_ext_core', 'diff_records', ['a','b']),\n"
+            "    ('automation_core', 'cron_validate', ['expr']),\n"
+            "    ('automation_core', 'run_action_steps', ['targets','steps']),\n"
             "]\n"
             "sig = {}\n"
             "for name, fn, params in cases:\n"

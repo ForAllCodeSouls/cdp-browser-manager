@@ -13,7 +13,7 @@
 | 功能手册 | [功能说明.md](功能说明.md) | 全部已上线功能、入口、开关、自检命令 |
 | 排错手册 | 本文件「故障排查」与「分层自查」 | 50+ 症状—原因—处理条目，按层定位 CDP 连不上等问题 |
 | 开发文档 | [统一CDP调试工具-开发需求规格.md](统一CDP调试工具-开发需求规格.md)、本文件「本地构建」「修改后自检」 | 模块契约、core 注册规范、CI 与测试套件 |
-| 更新日志 | `CHANGELOG-*.md`（主题与深色图标 / 全局抓包 / 抓包增强三则 / 安全复查 / 工具与CDP端点复查 / 持续迭代 / 体积与内存极简 / 第二轮枚举退避与隐私加固 / 第三轮HAR导出与帧合批 / 第四轮HAR内联响应体 / 第五轮后台轮询与筛选体验 / 第六轮会话取证包与失败分级保留 / 第七轮统一交互反馈与主题快捷切换 / 第八轮稳定性与资源治理 / 第九轮抓包与DevTools增强） | 逐轮变更、风险与验证结果 |
+| 更新日志 | `CHANGELOG-*.md`（主题与深色图标 / 全局抓包 / 抓包增强三则 / 安全复查 / 工具与CDP端点复查 / 持续迭代 / 体积与内存极简 / 第二轮枚举退避与隐私加固 / 第三轮HAR导出与帧合批 / 第四轮HAR内联响应体 / 第五轮后台轮询与筛选体验 / 第六轮会话取证包与失败分级保留 / 第七轮统一交互反馈与主题快捷切换 / 第八轮稳定性与资源治理 / 第九轮抓包与DevTools增强 / 第十轮自动化与脚本） | 逐轮变更、风险与验证结果 |
 | 迭代路线图 | [ITERATION-第一轮复盘与路线图.md](ITERATION-第一轮复盘与路线图.md) | 隐藏问题复盘、界面方案、竞品调研、安全审计、P0/P1/P2 roadmap |
 
 ## 架构
@@ -310,6 +310,15 @@ manager 支持以下环境变量（Compose 中已给出常用项）：
     - **请求差异对比**：`POST /api/sniff/compare`（`a_seq/b_seq` 或传对象，`with_body` 默认开启）对比方法/URL/状态/MIME/类型/耗时/大小/来源/失败标记、请求头（仅 A/仅 B/值变化，大小写不敏感）与正文（SHA-256 摘要 + `unified_diff` 最多 60 行，比较窗口 `SNIFF_COMPARE_BODY_MAX` 64KB）；前端「设为对比基准 → 与基准对比」弹窗按卡片展示。
     - **错误聚合 & 慢请求 Top N**：`GET /api/sniff/errors`（4xx/5xx 按状态码、失败按错误原因归组，含计数、字节、方法/类型分布与最新样本）与 `GET /api/sniff/slow?ms=&limit=`（按耗时降序）；前端「分析」弹窗展示条形排行，默认阈值 1000ms 可改，点「查看」直接定位到该记录。
     - 自检：`python -m unittest test_sniff_ext`（28 项：计时换算与补齐、来源/排序/阈值筛选、错误聚合、慢请求、WS 帧缓冲/截断/脱敏、子会话补挂与上限、标签 CRUD 与淘汰、快照创建/加载/上限/ID 校验、重放计划校验/表达式净化/执行、差异对比、HTTP 路由）、`node test_sniff_ext_ui.js`（147 项：分页翻页/每页切换/越界跳页、窗口化渲染与滚动窗口起点、来源筛选与徽标、标签保存回填/星标/筛选、重放、对比、快照保存加载删除与离线态、WS 帧列表/筛选/加载更多/实时追加/清空确认、分析弹窗与阈值、耗时瀑布）。
+  - **第十轮自动化与脚本扩展（清单 18–24，`app/automation_core.py` + 调度 / 存储扩展 + 主面板工具菜单）**：
+    - **cron 定时任务**：`POST /api/schedules` 新增可选 `cron`（5 段：分 时 日 月 周，支持 `* , - /` 与 `@hourly/@daily/@weekly/@monthly/@yearly` 宏），保存时校验（非法返回 400 与中文原因）并按 cron 计算下次执行时间；未填 cron 仍按间隔秒。新增 `POST /api/schedules/{job_id}/run` 立即执行一次（执行中返回 409）。任务卡片展示 cron 表达式、下次执行时间、上次失败标记与「立即执行」按钮。
+    - **事件触发器**：事件 `instance.exited`（实例异常退出）/ `schedule.ok` / `schedule.fail`（定时任务成功 / 失败），动作 `eval`（对目标标签执行 JS，可填 `sid/tid`）、`stop`（停止实例）、`webhook`（POST JSON，5 秒超时，`X-CDP-Trigger: 1`）；支持 `match_sid` 精确匹配、`match_keyword` 关键字匹配、`cooldown_sec` 冷却（0–86400）。`GET/POST /api/triggers`、`DELETE /api/triggers/{tid}`、`POST /api/triggers/{tid}/test`，存 `DATA_DIR/triggers.json`（最多 `TRIGGERS_MAX`=200 条），命中记录在锁外执行并回写 `fire_count/last_status/last_error`。
+    - **组合动作模板**：把 `eval` / `navigate` / `wait` 三类步骤组合为一次动作（单模板最多 20 步、最多 `ACTION_TEMPLATES_MAX`=100 个模板，`wait` 单步 0–60000ms，`navigate` 仅 http/https），对当前已打开标签按序执行，整体预算 `ACTION_RUN_TIMEOUT`（默认 60 秒），失败即停并逐目标逐步骤返回结果。`GET/POST /api/action-templates`、`DELETE /api/action-templates/{tid}`、`POST /api/action-templates/run`。
+    - **执行历史**：批量执行、定时任务、组合动作、事件触发器四类执行统一记入 `DATA_DIR/exec_history.json`（`HISTORY_MAX`=300 条，原子写盘），`GET /api/exec-history?kind=&limit=&q=` 按类型与关键字查询，`DELETE /api/exec-history?kind=` 按类型或全量清空（前端二次确认）。
+    - **录制脚本编辑**：录制列表新增「编辑」弹窗：改名称、按键内容、点击坐标、每步等待毫秒（0–60000），支持上移 / 下移 / 删除 / 新增点击（`x=y=0`）与新增按键；`POST /api/recordings` 按白名单规整事件（click 的 `x/y/vw/vh` 与 `nx/ny`、key 的 `key/code` 与修饰键、`delay`，最多 500 条，畸形条目丢弃），回放按每步 `delay` 等待（旧数据缺省 150ms）。
+    - **脚本文件载入与片段库导入导出**：批量执行弹窗可「上传 JS 文件」（≤200KB，只填框不自动执行）；片段库新增分组字段（`group` ≤30 字，保存携带、卡片徽标、载入回填），`GET /api/snippets/export` 导出 `cdp-snippets` JSON 并下载，`POST /api/snippets/import` 按 `name + group` 合并（单次 ≤200 条、总量 ≤500 条，空名/空代码跳过，超限整批不写入）。
+    - 新增/变更接口：`GET/POST /api/triggers`、`DELETE /api/triggers/{tid}`、`POST /api/triggers/{tid}/test`、`GET/POST /api/action-templates`、`DELETE /api/action-templates/{tid}`、`POST /api/action-templates/run`、`GET/DELETE /api/exec-history`、`GET /api/snippets/export`、`POST /api/snippets/import`、`POST /api/schedules/{job_id}/run`。
+    - 自检：`python -m unittest test_automation`（25 项：cron 校验与下次时刻、触发器匹配/冷却/关键字/上限、组合动作清洗与执行、历史过滤与清空、录制事件清洗、定时任务 cron 与立即执行、片段导入导出、路由注册）、`node test_automation_ui.js`（76 项：三入口接线、触发器渲染/编辑/校验/测试/删除确认、动作模板渲染/校验/目标收集/失败展示、历史渲染/筛选/防抖/清空确认、200KB 文件拒绝与正常载入、片段分组/导出/导入、录制编辑全流程、定时任务 cron 与立即执行）。
 - **多语言（中 / 英 / 日，即时切换）**：顶栏工具栏「语言」下拉可切换界面语言，当前页**即时生效、无需刷新或重开窗口**，选择持久化到 localStorage（`cdpLang`）。采用 DOM 文本节点翻译 + MutationObserver 覆盖动态内容，切换后所有可见文案即时更新，不 reload 页面、不打断抓包或调试。字典已全量补齐（中文原文当 key 策略，**63 → 约 644 条**，en/ja）；运行时数据（实例名、日志、标签标题等）由 `data-i18n-raw` 标记保护，不会被误翻译。新增翻译：在 `app/static/js/01b-i18n-extra.js` 的 `Object.assign(I18N, { "中文原文": {en:"…", ja:"…"} })` 里加一条即可；动态插入且不该被翻译的内容，给容器加 `data-i18n-raw`。DevTools 侧 zh→zh-Hans 映射未变，老用户偏好不丢。
 - **主题与快捷键**：顶栏工具菜单「切换主题」打开主题中心，可选深色 / 浅色与 4 个原创二次元角色立绘主题（详述见「界面信息架构 → 主题中心」）；`L` 锁屏、`D` 打开同屏开发者工具页（画面 + 原生 DevTools）、`Esc` 关闭弹窗
 - **面板偏好跨主机同步（2026-12-01 新增）**：主题、语言、主机筛选、分组折叠四类 UI 偏好不再只存本地——任一面板切换后推送到本机 + 所有已连远端，另一端即时应用（`applyingRemotePrefs` 防 A→B→A 回环）。服务端 `/api/prefs` 用独立 rev 做 last-write-wins，字段白名单校验；与监控勾选共用 `/ws/state` 广播和 5 秒 pull 兜底，断线重连后状态收敛。

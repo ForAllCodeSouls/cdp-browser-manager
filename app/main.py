@@ -2284,6 +2284,14 @@ def sync_instances():
                         notify_event("exit", sid, f"实例意外退出（退出码 {state.get('ExitCode')}）")
                 except Exception as e:
                     log.debug("异常通知判断失败 %s: %s", sid[:8], e)
+                # 清单 18：事件触发器（instance.exited），规则命中后异步执行动作
+                try:
+                    ac = _automation()
+                    if ac is not None:
+                        ac.emit_event("instance.exited", {"sid": sid, "status": status,
+                                                          "name": str(item.get("name") or "")})
+                except Exception:
+                    pass
         except docker.errors.NotFound:
             # 容器被外部删除（docker rm / compose down / 手工清理）。实例从面板
             # 消失后，它的伪装守护线程、注入记录、标签顺序、DT 缓存就再也没人
@@ -5980,8 +5988,21 @@ async def ws_inspect(websocket: WebSocket, sid: str, tid: str):
 BATCH_EXEC_TIMEOUT = max(1.0, float(os.environ.get("BATCH_EXEC_TIMEOUT", "60")))
 
 
+def _automation():
+    """惰性取自动化扩展模块（触发规则 / 执行历史 / cron）；不可用返回 None。"""
+    try:
+        if __package__:
+            from . import automation_core as mod
+        else:
+            import automation_core as mod
+        return mod
+    except Exception:
+        return None
+
+
 @app.post("/api/batch/exec")
 async def api_batch_exec(request: Request):
+    _batch_t0 = time.monotonic()
     body = await parse_json_body(request)
     targets = body.get("targets") or []   # [{sid, tid}]
     # R4-06：targets 必须是数组，否则字符串/dict/数字会被切片或遍历成非 dict
@@ -6046,6 +6067,18 @@ async def api_batch_exec(request: Request):
         except Exception as e:
             results.append({"sid": sid, "ok": False, "error": str(e)[:200]})
     audit("batch.exec", detail=f"{len(results)} targets, method={method}")
+    # 清单 24：批量执行历史（有界落盘，失败不影响原响应）
+    try:
+        ac = _automation()
+        ok_n = sum(1 for r in results if r.get("ok"))
+        if ac is not None:
+            ac.record_history("batch", name="批量执行 " + method.split(".")[-1],
+                              status="ok" if ok_n == len(results) else ("partial" if ok_n else "error"),
+                              ok_count=ok_n, fail_count=len(results) - ok_n,
+                              duration_ms=int((time.monotonic() - _batch_t0) * 1000),
+                              detail=f"{len(results)} 个目标 · {method}")
+    except Exception:
+        pass
     return {"results": results}
 
 
@@ -6149,3 +6182,13 @@ else:
     from sniff_ext_core import register as _register_sniff_ext_core
 bind_core_deps("sniff_ext_core", sys.modules[__name__])
 _register_sniff_ext_core(app)
+
+# ===========================================================================
+# 自动化与脚本扩展（触发规则 / cron / 组合动作 / 执行历史 / 片段导入导出）
+# 已拆到 app/automation_core.py；依赖经 bind_core_deps 显式注入。
+if __package__:
+    from .automation_core import register as _register_automation_core
+else:
+    from automation_core import register as _register_automation_core
+bind_core_deps("automation_core", sys.modules[__name__])
+_register_automation_core(app)

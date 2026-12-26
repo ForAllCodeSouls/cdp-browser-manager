@@ -172,11 +172,14 @@
                         <button onclick="openProxyPool()"><svg class="ico"><use href="#i-link"/></svg>代理池批量创建</button>
                         <button onclick="openInject()"><svg class="ico"><use href="#i-shield"/></svg>CDP 脚本注入</button>
                         <button onclick="openSnipLib()"><svg class="ico"><use href="#i-code"/></svg>脚本片段库</button>
+                        <button onclick="openAct()"><svg class="ico"><use href="#i-stack"/></svg>组合动作模板</button>
                         <button onclick="openTpl()"><svg class="ico"><use href="#i-grid"/></svg>实例模板</button>
                     </div>
                     <div class="tool-group">
                         <div class="tool-group-title">运维治理</div>
                         <button onclick="openSched()"><svg class="ico"><use href="#i-clock"/></svg>定时任务</button>
+                        <button onclick="openTrig()"><svg class="ico"><use href="#i-shield"/></svg>事件触发器</button>
+                        <button onclick="openHist()"><svg class="ico"><use href="#i-clock"/></svg>执行历史</button>
                         <button onclick="openAudit()"><svg class="ico"><use href="#i-check"/></svg>操作审计</button>
                         <button onclick="openRes()"><svg class="ico"><use href="#i-chart"/></svg>资源监控</button>
                         <button onclick="openBackup()"><svg class="ico"><use href="#i-stack"/></svg>配置备份/恢复</button>
@@ -586,6 +589,10 @@
         <div class="panel wide-panel">
             <h3>批量执行 JavaScript</h3>
             <div class="hint">对本机已选实例的所有标签页执行同一段 JS（Runtime.evaluate，只读 returnByValue）。</div>
+            <div class="dev-toolbar" style="margin-bottom:8px">
+                <label class="btn-mini" style="cursor:pointer;display:inline-flex;align-items:center">上传 JS 文件<input type="file" id="batchFile" accept=".js,.mjs,.txt,text/javascript" style="display:none" onchange="loadBatchFile(this)"></label>
+                <span class="hint" id="batchFileName">选择 .js 文件后自动填入下方代码框（≤200KB），确认内容后再点「执行」</span>
+            </div>
             <textarea class="dev-code" id="batchCode" spellcheck="false" placeholder="document.title"></textarea>
             <div class="dev-result" id="batchResult" style="display:none"></div>
             <div class="actions">
@@ -769,7 +776,13 @@
             <h3>脚本片段库</h3>
             <div class="dev-toolbar">
                 <input id="snipName" placeholder="片段名称" style="flex:1;min-width:120px">
+                <input id="snipGroup" placeholder="分组（可选，≤30 字）" style="width:150px" maxlength="30">
                 <button class="btn-mini" onclick="saveSnippet()">保存当前</button>
+            </div>
+            <div class="dev-toolbar" style="margin-top:6px">
+                <button class="btn-mini" onclick="exportSnippets()">导出 JSON</button>
+                <label class="btn-mini" style="cursor:pointer;display:inline-flex;align-items:center">导入 JSON<input type="file" id="snipImport" accept=".json,application/json" style="display:none" onchange="importSnippetsFile(this)"></label>
+                <span class="hint" id="snipHint">导入按「名称 + 分组」合并：同名同组更新代码，其它新增</span>
             </div>
             <textarea class="dev-code" id="snipCode" spellcheck="false" placeholder="在此输入 JS 代码"></textarea>
             <div class="dev-grid" id="snipList" style="margin-top:12px"></div>
@@ -798,6 +811,7 @@
                 <input id="schedName" placeholder="任务名称" style="flex:1;min-width:110px">
                 <select id="schedAction"><option value="eval">执行 JS</option><option value="stop">停止实例</option></select>
                 <input id="schedInterval" type="number" value="3600" min="60" style="width:100px" title="间隔秒">
+                <input id="schedCron" placeholder="cron（可选，如 */10 * * * *）" style="flex:1;min-width:150px" title="5 段 cron：分 时 日 月 周；填写后忽略间隔秒">
                 <button class="btn-mini" onclick="saveSchedule()">添加</button>
             </div>
             <textarea class="dev-code" id="schedExpr" spellcheck="false" placeholder="document.title"></textarea>
@@ -1002,6 +1016,96 @@
         </div>
     </div>
 
+    <!-- 事件触发器弹窗 -->
+    <div class="mask" role="dialog" aria-modal="true" id="trigMask" onclick="if(event.target===this) closeTrig()">
+        <div class="panel wide-panel">
+            <h3>事件触发器</h3>
+            <div class="hint">事件发生时自动执行动作：执行 JS（需目标 sid 与标签 tid）、停止实例、调用 Webhook。同一规则在冷却秒数内只触发一次。</div>
+            <div class="dev-toolbar">
+                <input id="trigName" placeholder="规则名称" style="flex:1;min-width:110px">
+                <select id="trigEvent" title="触发事件"></select>
+                <select id="trigAction" title="执行动作"><option value="eval">执行 JS</option><option value="stop">停止实例</option><option value="webhook">Webhook</option></select>
+            </div>
+            <div class="dev-toolbar" style="margin-top:6px">
+                <input id="trigSid" placeholder="目标 sid（事件自带可留空）" style="flex:1;min-width:130px">
+                <input id="trigTid" placeholder="目标标签 tid（执行 JS 必填）" style="flex:1;min-width:130px">
+                <input id="trigCool" type="number" min="0" max="86400" value="60" style="width:96px" title="冷却秒数">
+            </div>
+            <div class="dev-toolbar" style="margin-top:6px">
+                <input id="trigMatchSid" placeholder="仅匹配 sid（可选）" style="flex:1;min-width:110px">
+                <input id="trigMatchKw" placeholder="仅匹配关键字（可选）" style="flex:1;min-width:110px">
+            </div>
+            <textarea class="dev-code" id="trigExpr" spellcheck="false" placeholder="执行 JS 动作的表达式，例如 sessionStorage.clear()"></textarea>
+            <input id="trigUrl" placeholder="Webhook 地址 https://…（Webhook 动作必填）" style="width:100%;margin-top:8px">
+            <div class="dev-toolbar" style="margin-top:8px">
+                <button class="btn-mini" onclick="saveTrigger()">保存规则</button>
+                <span class="hint" id="trigHint">保存后规则立即生效；点「测试」可立即执行一次动作</span>
+            </div>
+            <div class="dev-grid" id="trigList" style="margin-top:10px" data-i18n-raw></div>
+            <div class="actions"><button class="btn-primary" onclick="closeTrig()">关闭</button></div>
+        </div>
+    </div>
+
+    <!-- 组合动作模板弹窗 -->
+    <div class="mask" role="dialog" aria-modal="true" id="actMask" onclick="if(event.target===this) closeAct()">
+        <div class="panel wide-panel">
+            <h3>组合动作模板</h3>
+            <div class="hint">把多个步骤组合成一次动作，对每个已打开标签按序执行：navigate 打开网址、wait 等待毫秒、eval 执行 JS。步骤用 JSON 数组书写，例如 [{"type":"navigate","url":"https://example.com"},{"type":"wait","ms":1000},{"type":"eval","expression":"document.title"}]（最多 20 步）。</div>
+            <div class="dev-toolbar">
+                <input id="actName" placeholder="模板名称" style="flex:1;min-width:120px">
+                <button class="btn-mini" onclick="saveActTemplate()">保存模板</button>
+                <button class="btn-mini btn-primary" onclick="runAct()">对已打开标签执行</button>
+            </div>
+            <textarea class="dev-code" id="actSteps" spellcheck="false" placeholder='[{"type":"wait","ms":500}]'></textarea>
+            <div class="dev-result" id="actResult" style="display:none"></div>
+            <div class="dev-grid" id="actList" style="margin-top:10px" data-i18n-raw></div>
+            <div class="actions"><button class="btn-primary" onclick="closeAct()">关闭</button></div>
+        </div>
+    </div>
+
+    <!-- 执行历史弹窗 -->
+    <div class="mask" role="dialog" aria-modal="true" id="histMask" onclick="if(event.target===this) closeHist()">
+        <div class="panel wide-panel">
+            <h3>执行历史</h3>
+            <div class="hint">记录批量执行、定时任务、组合动作与事件触发器的最近 300 次执行结果。</div>
+            <div class="dev-toolbar">
+                <select id="histKind" aria-label="历史类型">
+                    <option value="">全部类型</option>
+                    <option value="batch">批量执行</option>
+                    <option value="schedule">定时任务</option>
+                    <option value="action">组合动作</option>
+                    <option value="trigger">事件触发器</option>
+                </select>
+                <input id="histQ" type="text" autocomplete="off" spellcheck="false" placeholder="搜索名称 / 详情…" style="flex:1;min-width:120px" oninput="onHistSearch()">
+                <span class="hint" id="histCount"></span>
+                <button class="btn-mini" onclick="loadHistory()">刷新</button>
+                <button class="btn-mini btn-danger" onclick="clearHistory()">清空历史</button>
+            </div>
+            <div class="dev-grid" id="histList" data-i18n-raw></div>
+            <div class="actions"><button class="btn-primary" onclick="closeHist()">关闭</button></div>
+        </div>
+    </div>
+
+    <!-- 录制脚本编辑弹窗 -->
+    <div class="mask" role="dialog" aria-modal="true" id="recEditMask" onclick="if(event.target===this) closeRecEdit()">
+        <div class="panel wide-panel">
+            <h3>编辑录制脚本</h3>
+            <div class="hint">可修改名称、按键内容、坐标、每步后等待毫秒（0–60000），或删除 / 上移 / 下移步骤；保存后回放按新顺序与新间隔执行。</div>
+            <div class="dev-toolbar">
+                <input id="recEditName" placeholder="录制名称" style="flex:1;min-width:140px" maxlength="60">
+                <input id="recEditDelay" type="number" min="0" max="60000" value="150" style="width:96px" title="新增步骤的等待毫秒">
+                <button class="btn-mini" onclick="recEditAdd('click')">加点击</button>
+                <button class="btn-mini" onclick="recEditAdd('key')">加按键</button>
+            </div>
+            <div class="dev-log" id="recEditList" style="max-height:46vh" data-i18n-raw></div>
+            <div class="hint" id="recEditHint"></div>
+            <div class="actions">
+                <button onclick="closeRecEdit()">取消</button>
+                <button class="btn-primary" onclick="saveRecEdit()">保存修改</button>
+            </div>
+        </div>
+    </div>
+
     <!-- 角色主题立绘装饰层：仅角色主题显示（CSS 控制），纯装饰不接收指针事件 -->
     <div class="theme-art" id="themeArt" aria-hidden="true"></div>
 
@@ -1014,5 +1118,6 @@
     <script src="/static/js/05-tools.js"></script>
     <script src="/static/js/06-boot.js"></script>
     <script src="/static/js/08-resilience.js"></script>
+    <script src="/static/js/09-automation.js"></script>
 </body>
 </html>

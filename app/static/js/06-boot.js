@@ -258,7 +258,8 @@
             api("/api/snippets").then(d => {
                 const el = $("snipList");
                 el.innerHTML = (d.snippets || []).length ? d.snippets.map(s =>
-                    '<div class="dev-card"><div class="t">' + esc(s.name) + '</div>' +
+                    '<div class="dev-card"><div class="t">' + esc(s.name) +
+                    (s.group ? ' <span class="badge">' + esc(s.group) + '</span>' : '') + '</div>' +
                     '<div class="m">' + esc((s.code || "").slice(0, 80)) + '</div>' +
                     '<div class="dev-toolbar" style="margin-top:8px">' +
                     '<button class="btn-mini" onclick="useSnippet(' + jsArg(s.id) + ')">载入</button>' +
@@ -270,14 +271,18 @@
             const name = $("snipName").value.trim(), code = $("snipCode").value;
             if (!name) { toast("请输入片段名称"); return; }
             api("/api/snippets", { method: "POST", headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ name: name, code: code }) })
+                body: JSON.stringify({ name: name, code: code,
+                    group: ($("snipGroup") || {}).value ? $("snipGroup").value.trim() : "" }) })
                 .then(() => { $("snipName").value = ""; toast("片段已保存", "ok"); loadSnippets(); })
                 .catch(e => toast("保存失败: " + e.message, "error"));
         }
         function useSnippet(id) {
             api("/api/snippets").then(d => {
                 const s = (d.snippets || []).find(x => x.id === id);
-                if (s) { $("snipCode").value = s.code; $("snipName").value = s.name; }
+                if (s) {
+                    $("snipCode").value = s.code; $("snipName").value = s.name;
+                    const g = $("snipGroup"); if (g) g.value = s.group || "";
+                }
             });
         }
         async function deleteSnippet(id) {
@@ -359,10 +364,13 @@
             api("/api/schedules").then(d => {
                 const el = $("schedList");
                 el.innerHTML = (d.schedules || []).length ? d.schedules.map(s =>
-                    '<div class="dev-card"><div class="t">' + esc(s.name) + (s.enabled ? '' : ' (停用)') + '</div>' +
-                    '<div class="m">' + esc(s.action) + ' · 每 ' + s.interval_sec + ' 秒<br>' +
-                    (s.last_run ? '上次: ' + new Date(s.last_run * 1000).toLocaleString() : '尚未运行') + '</div>' +
+                    '<div class="dev-card"><div class="t">' + esc(s.name) + (s.enabled ? '' : ' (停用)') +
+                    (s.last_status === "fail" ? ' <span class="badge" style="color:var(--danger)">失败</span>' : '') + '</div>' +
+                    '<div class="m">' + esc(s.action) + ' · ' + (s.cron ? 'cron ' + esc(s.cron) : '每 ' + s.interval_sec + ' 秒') + '<br>' +
+                    (s.last_run ? '上次: ' + new Date(s.last_run * 1000).toLocaleString() : '尚未运行') +
+                    (s.next_run ? ' · 下次: ' + new Date(s.next_run * 1000).toLocaleString() : '') + '</div>' +
                     '<div class="dev-toolbar" style="margin-top:8px">' +
+                    '<button class="btn-mini" onclick="runSchedNow(' + jsArg(s.id) + ')">立即执行</button>' +
                     '<button class="btn-mini" onclick="toggleSched(' + jsArg(s.id) + ',' + !s.enabled + ')">' +
                     (s.enabled ? '停用' : '启用') + '</button>' +
                     '<button class="btn-mini" onclick="deleteSched(' + jsArg(s.id) + ')">删除</button></div></div>'
@@ -375,6 +383,13 @@
             const action = $("schedAction").value;
             const body = { name: name, action: action,
                 interval_sec: parseInt($("schedInterval").value, 10) || 3600, enabled: true };
+            const cronEl = $("schedCron");
+            const cron = cronEl ? cronEl.value.trim() : "";
+            if (cron) {
+                // 5 段 cron：分 时 日 月 周；后端仍会再校验一次
+                if (cron.split(/\s+/).length !== 5) { toast("cron 需为 5 段：分 时 日 月 周"); return; }
+                body.cron = cron;
+            }
             if (action === "eval") {
                 body.expression = $("schedExpr").value.trim();
                 if (!body.expression) { toast("请输入要执行的 JS"); return; }
@@ -393,6 +408,11 @@
                 body: JSON.stringify(body) })
                 .then(() => { $("schedName").value = ""; toast("任务已添加", "ok"); loadScheds(); })
                 .catch(e => toast("添加失败: " + e.message, "error"));
+        }
+        function runSchedNow(id) {
+            api("/api/schedules/" + encodeURIComponent(id) + "/run", { method: "POST" })
+                .then(() => { toast("已立即执行，稍后查看执行历史", "ok"); setTimeout(loadScheds, 800); })
+                .catch(e => toast("执行失败: " + e.message, "error"));
         }
         function toggleSched(id, enabled) {
             api("/api/schedules").then(d => {
@@ -639,6 +659,8 @@
             remoteMask: () => closeRemote(), injectMask: () => closeInject(),
             themeMask: () => closeTheme(),
             resilienceMask: () => closeResilience(),
+            trigMask: () => closeTrig(), actMask: () => closeAct(),
+            histMask: () => closeHist(), recEditMask: () => closeRecEdit(),
         };
         // R4-05 焦点管理：集中观察 .mask 的 open 切换，不逐个改 18 个 open 函数。
         // 打开时记住触发元素、聚焦弹窗内首个可交互项（若 open 函数已聚焦内部则不强抢）；
@@ -836,6 +858,7 @@
                     '<div class="m">' + (r.events || []).length + ' 个事件</div>' +
                     '<div class="dev-toolbar" style="margin-top:8px">' +
                     '<button class="btn-mini" onclick="replayRecording(' + jsArg(r.id) + ')">回放</button>' +
+                    '<button class="btn-mini" onclick="editRecording(' + jsArg(r.id) + ')">编辑</button>' +
                     '<button class="btn-mini" onclick="deleteRecording(' + jsArg(r.id) + ')">删除</button></div></div>'
                 ).join("") : '<div class="dev-empty">暂无录制</div>';
             }).catch(e => toast("加载录制失败: " + e.message, "error"));
@@ -890,7 +913,11 @@
                             return send(keyDispatchParams(ev, true)).then(() => send(keyDispatchParams(ev, false)));
                         }
                         return Promise.resolve();
-                    }).then(() => new Promise(res => setTimeout(res, 150)));
+                    }).then(() => new Promise(res => {
+                        // 每步等待：老录制没有 delay 字段时按 150ms 兜底，范围 0–60000ms
+                        const d = (typeof ev.delay === "number" && isFinite(ev.delay)) ? ev.delay : 150;
+                        setTimeout(res, Math.max(0, Math.min(60000, d)));
+                    }));
                 });
                 return chain.then(() => skippedKeys);
             }).then(skipped => toast(skipped

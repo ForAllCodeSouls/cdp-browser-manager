@@ -36,6 +36,18 @@ def _m():
     return fallback_main(__name__)
 
 
+def _auto():
+    """惰性取自动化扩展模块（cron 计算 / 执行历史 / 事件派发）；不可用返回 None。"""
+    try:
+        if __package__:
+            from . import automation_core as mod
+        else:
+            import automation_core as mod
+        return mod
+    except Exception:
+        return None
+
+
 def _load_jobs() -> list:
     """按列表语义读取 schedules.json：存量文件被改成对象/标量时回落空列表。
 
@@ -105,6 +117,7 @@ def schedule_run(job: dict) -> None:
     action = job.get("action")
     jid = job.get("id")
     name = job.get("name", "")
+    started = time.time()
     error = ""
     sent = 0
     try:
@@ -175,6 +188,21 @@ def schedule_run(job: dict) -> None:
                 )
         except Exception as fe:
             _m().log.debug("定时任务成功采样取证包生成失败: %s", fe)
+    # 清单 19/24：执行历史 + 事件触发器派发（失败不影响任务结果）
+    try:
+        ac = _auto()
+        if ac is not None:
+            ac.record_history("schedule", name=str(name or jid or "定时任务"),
+                              status="error" if error else "ok",
+                              ok_count=0 if error else max(1, sent), fail_count=1 if error else 0,
+                              duration_ms=int((time.time() - started) * 1000),
+                              detail=str(action or "") + (f" · {sent} 个目标" if sent else ""), error=error)
+            ac.emit_event("schedule.fail" if error else "schedule.ok",
+                          {"job_id": str(jid or ""), "name": str(name or ""),
+                           "action": str(action or ""), "error": error,
+                           "sid": str(job.get("sid") or "")}, sync=True)
+    except Exception as he:
+        _m().log.debug("定时任务历史/事件派发失败: %s", he)
 
 
 def _forensics():
@@ -230,6 +258,19 @@ def _job_interval(job: dict) -> int:
     return max(60, interval)
 
 
+def _next_run_for(job: dict, now: float) -> float:
+    """下次执行时间：配置了 cron 的任务按表达式计算，否则按间隔（清单 19）。"""
+    cron = str(job.get("cron") or "").strip()
+    if cron:
+        ac = _auto()
+        if ac is not None:
+            try:
+                return ac.cron_next(cron, now)
+            except Exception:
+                pass
+    return now + _job_interval(job)
+
+
 def schedule_tick() -> None:
     now = time.time()
     with SCHEDULE_LOCK:
@@ -264,7 +305,7 @@ def schedule_tick() -> None:
                 # 存量 schedules.json 可能混有非 dict 元素，回写阶段同样要跳过。
                 if not isinstance(j, dict) or j.get("id") not in sub_ids:
                     continue
-                j["next_run"] = now + _job_interval(j)
+                j["next_run"] = _next_run_for(j, now)
                 j["last_run"] = now
             if not _m().store_save("schedules", current):
                 _m().log.warning("定时任务调度字段回写失败：数据目录不可写")
@@ -337,7 +378,21 @@ async def api_schedules_save(request: Request):
         if action not in ("stop", "eval"):
             raise HTTPException(status_code=400, detail="action 只能是 stop 或 eval")
         enabled = _parse_enabled(body.get("enabled", old.get("enabled", True)))
-        interval = _parse_interval(body.get("interval_sec", old.get("interval_sec")))
+        # 清单 19：cron 模式下用 5 段表达式计算下次执行时间；留空则回退间隔模式
+        cron = str(body.get("cron", old.get("cron", "")) or "").strip()[:120]
+        if cron:
+            ac = _auto()
+            err = ac.cron_validate(cron) if ac is not None else "cron 支持不可用"
+            if err:
+                raise HTTPException(status_code=400, detail="cron 表达式不合法：" + err)
+            try:
+                next_run_at = ac.cron_next(cron, time.time())
+            except Exception as e:
+                raise HTTPException(status_code=400, detail="cron 表达式不合法：" + str(e)[:120])
+            interval = 60
+        else:
+            interval = _parse_interval(body.get("interval_sec", old.get("interval_sec")))
+            next_run_at = time.time() + interval
         targets = body.get("targets", old.get("targets", []))
         if not isinstance(targets, list):
             raise HTTPException(status_code=400, detail="targets 必须是数组")
@@ -353,10 +408,11 @@ async def api_schedules_save(request: Request):
             "action": action,
             "enabled": enabled,
             "interval_sec": interval,
+            "cron": cron,
             "sid": str(body.get("sid", old.get("sid", "")) or ""),
             "targets": targets,
             "expression": str(body.get("expression", old.get("expression", "")) or "")[:10000],
-            "next_run": time.time() + interval,
+            "next_run": next_run_at,
             "last_run": 0,
             # 新建时状态为空；执行后由 schedule_run 落盘，面板据此显示成功/失败。
             "last_status": "",
@@ -394,6 +450,23 @@ async def api_schedules_delete(job_id: str):
             )
     return {"ok": True}
 
+async def api_schedule_run_now(job_id: str):
+    """立即执行一次定时任务（不等下次到期），执行结果照常回写任务状态。"""
+    with SCHEDULE_LOCK:
+        jobs = _load_jobs()
+    job = next((j for j in jobs if isinstance(j, dict) and j.get("id") == job_id), None)
+    if job is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    with _running_lock:
+        if job_id in _running_ids:
+            raise HTTPException(status_code=409, detail="任务正在执行中，请稍候")
+        _running_ids.add(job_id)
+        _ACTIVE["count"] += 1
+    threading.Thread(target=_schedule_run_tracked, args=(dict(job),), daemon=True,
+                     name=f"sched-run-{job_id}").start()
+    return {"ok": True, "started": True}
+
+
 def register(app):
     """原装饰器声明（拆分前在 main.py）：
     @app.get("/api/schedules")
@@ -402,4 +475,5 @@ def register(app):
     """
     app.add_api_route('/api/schedules', api_schedules_get, methods=["GET"])
     app.add_api_route('/api/schedules', api_schedules_save, methods=["POST"])
+    app.add_api_route('/api/schedules/{job_id}/run', api_schedule_run_now, methods=["POST"])
     app.add_api_route('/api/schedules/{job_id}', api_schedules_delete, methods=["DELETE"])

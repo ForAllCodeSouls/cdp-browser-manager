@@ -233,6 +233,7 @@ async def api_snippets_save(request: Request):
     item = {
         "id": str(body.get("id") or uuid.uuid4().hex),
         "name": str(body.get("name") or "未命名")[:60],
+        "group": str(body.get("group") or "").strip()[:30],
         "code": str(body.get("code") or "")[:20000],
     }
     idx = next((i for i, x in enumerate(items)
@@ -283,6 +284,63 @@ async def api_templates_delete(tid: str):
 
 
 # ---- 录制脚本（前端事件序列，后端只存取） ----
+def _clean_delay(v):
+    try:
+        d = float(v)
+    except (TypeError, ValueError):
+        return None
+    if d != d or d < 0:  # NaN / 负数
+        return None
+    return min(60000, int(d))
+
+
+def _clean_rec_events(events) -> list:
+    """录制事件入库规整（清单 22：支持前端编辑后回存）。
+
+    只保留 click / key 两类可回放事件，字段白名单 + 数值范围收敛；最多 500 条。
+    未知类型/畸形元素直接丢弃而不是 500——编辑后的脏数据不应阻断保存。
+    """
+    if not isinstance(events, list):
+        return []
+    out = []
+    for ev in events[:500]:
+        if not isinstance(ev, dict):
+            continue
+        t = str(ev.get("t") or "")
+        if t == "click":
+            item = {"t": "click"}
+            for k, hi in (("x", 100000), ("y", 100000), ("vw", 100000), ("vh", 100000)):
+                try:
+                    item[k] = max(0, min(hi, int(round(float(ev.get(k) or 0)))))
+                except (TypeError, ValueError):
+                    item[k] = 0
+            for k in ("nx", "ny"):
+                try:
+                    v = float(ev.get(k))
+                    if v == v:
+                        item[k] = max(0.0, min(1.0, v))
+                except (TypeError, ValueError):
+                    pass
+        elif t == "key":
+            key = str(ev.get("key") or "")
+            if not key or len(key) > 40:
+                continue
+            item = {"t": "key", "key": key}
+            code = str(ev.get("code") or "")
+            if code and len(code) <= 40:
+                item["code"] = code
+            for k in ("ctrlKey", "metaKey", "altKey", "shiftKey"):
+                if ev.get(k):
+                    item[k] = True
+        else:
+            continue
+        delay = _clean_delay(ev.get("delay"))
+        if delay is not None:
+            item["delay"] = delay
+        out.append(item)
+    return out
+
+
 async def api_recordings_get():
     return {"recordings": _public_list(_load_list("recordings"))}
 
@@ -293,7 +351,7 @@ async def api_recordings_save(request: Request):
     item = {
         "id": str(body.get("id") or uuid.uuid4().hex),
         "name": str(body.get("name") or "未命名录制")[:60],
-        "events": body.get("events") or [],
+        "events": _clean_rec_events(body.get("events")),
     }
     idx = next((i for i, x in enumerate(items)
                 if isinstance(x, dict) and x.get("id") == item["id"]), -1)
