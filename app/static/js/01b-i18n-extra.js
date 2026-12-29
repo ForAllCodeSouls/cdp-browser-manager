@@ -643,4 +643,11 @@ Object.assign(I18N, {
     "采集失败: ": {en:"Capture failed: ", ja:"取得失敗: "},
     "删除失败: ": {en:"Delete failed: ", ja:"削除失敗: "},
     "失败自动全量保留（默认 60 秒窗口），成功按采样率保留；所有内容强制脱敏，受包数/总字节/保留天数上限约束。": {en:"Failures are captured automatically (default 60s window); successes follow the sample rate. All content is redacted and bounded by pack count, total bytes and retention days.", ja:"失敗時は自動で全量保存（既定 60 秒ウィンドウ）、成功時はサンプリング率に従います。内容は常にマスクされ、パック数・総容量・保持日数の上限が適用されます。"},
+    // API 密钥弹窗：保存前验证的就地反馈
+    "请输入访问密钥": {en:"Please enter the access key", ja:"アクセスキーを入力してください"},
+    "验证中…": {en:"Verifying…", ja:"確認中…"},
+    "密钥已保存，已连接": {en:"Key saved. Connected.", ja:"キーを保存しました。接続済みです。"},
+    "密钥不正确，请检查后重试": {en:"Incorrect key. Check it and try again.", ja:"キーが正しくありません。確認して再試行してください。"},
+    "尝试次数过多，请稍等片刻再试": {en:"Too many attempts. Please wait a moment and try again.", ja:"試行回数が多すぎます。しばらく待ってから再試行してください。"},
+    "无法连接服务，请检查网络后重试": {en:"Cannot reach the service. Check your network and try again.", ja:"サービスに接続できません。ネットワークを確認して再試行してください。"},
 });

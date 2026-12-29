@@ -1377,6 +1377,17 @@
             .toolbar { flex-wrap: wrap; overflow-x: auto; }
             .mon-card { width: 100%; min-width: 0; }
             .item, .share-item { min-width: 0; overflow-wrap: anywhere; }
+
+            /* 手机首屏：顶栏收紧（副标题单行省略、工具栏按钮更紧凑），
+               把更多高度留给实例列表与画面区。按钮 min-height 保持 32px 不缩小可点区域。 */
+            header { padding: 10px 12px 9px; gap: 8px; }
+            header > div:first-child { min-width: 0; max-width: 100%; }
+            .subtitle { white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+                max-width: 100%; font-size: 11px; margin-top: 2px; }
+            .disclaimer-note { margin-top: 3px; padding: 2px 6px; font-size: 10px; max-width: 100%; }
+            .toolbar { gap: 4px; }
+            .toolbar .btn-icon { padding: 5px 9px; font-size: 12px; gap: 4px; }
+            .toolbar .switch-wrap { font-size: 12px; }
         }
 
         /* ============================================================
@@ -1463,6 +1474,13 @@
             color: var(--text); letter-spacing: .3px;
         }
         .empty-view > div { font-size: 12px; line-height: 1.6; }
+        /* 空状态主操作：新用户不用找侧栏的小 + 号，直接一键新建临时实例 */
+        .empty-view .empty-actions { margin-top: 14px; }
+        .empty-view .empty-cta {
+            display: inline-flex; align-items: center; gap: 6px;
+            min-height: 36px; padding: 8px 16px; font-size: 13px;
+        }
+        .empty-view .empty-cta .ico { width: 15px; height: 15px; color: #fff; }
 
         /* ===== 扩展功能：指纹自检 / Cookies / 代理池 / 保险库 ===== */
         .panel-title { display: flex; align-items: center; gap: 8px; margin-bottom: 12px;

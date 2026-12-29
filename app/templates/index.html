@@ -244,6 +244,9 @@
                     <div class="empty-view" id="viewerEmpty">
                         <h2>暂无可显示的画面</h2>
                         <div>点击实例列表，或点「临时实例」右侧的 + 新建</div>
+                        <div class="empty-actions">
+                            <button class="btn-primary empty-cta" onclick="openCreate('temp')"><svg class="ico"><use href="#i-plus"/></svg><span>新建临时实例</span></button>
+                        </div>
                     </div>
                     <div class="frame-wrap" id="frameWrap" style="display:none">
                         <div class="frame-overlay" id="frameOverlay"></div>
@@ -553,12 +556,14 @@
             <h3>API 密钥</h3>
             <div class="row">
                 <label for="keyInput">本机访问密钥</label>
-                <input id="keyInput" type="password" autocomplete="off" placeholder="输入 manager 的 API_KEY">
+                <input id="keyInput" type="password" autocomplete="off" placeholder="输入 manager 的 API_KEY"
+                       onkeydown="if(event.key==='Enter'){event.preventDefault();saveKey();}">
                 <div class="hint" id="keyHint">服务端设置了 API_KEY 时，所有管理请求都需要它。密钥只保存在当前浏览器，远端主机的密钥由服务端配置，不会显示在这里。</div>
+                <div class="hint error" id="keyError" role="alert" style="display:none"></div>
             </div>
             <div class="actions">
                 <button onclick="closeKey()">取消</button>
-                <button class="btn-primary" onclick="saveKey()">保存并连接</button>
+                <button class="btn-primary" id="btnSaveKey" onclick="saveKey()">保存并连接</button>
             </div>
         </div>
     </div>

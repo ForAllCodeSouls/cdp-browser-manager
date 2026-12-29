@@ -67,10 +67,62 @@
             const el = $("keyLabel");
             if (el) el.textContent = (apiKey ? "已设置" : "需设置");
         }
-        function openKey() { $("keyMask").classList.add("open"); $("keyInput").focus(); }
+        let keySaving = false;
+        function setKeyError(msg) {
+            const el = $("keyError");
+            if (!el) return;
+            el.textContent = msg || "";
+            el.style.display = msg ? "block" : "none";
+        }
+        function openKey() {
+            setKeyError("");
+            $("keyMask").classList.add("open");
+            const inp = $("keyInput");
+            if (inp) { try { inp.focus(); inp.select(); } catch (e) { try { inp.focus(); } catch (e2) {} } }
+        }
         function closeKey() { $("keyMask").classList.remove("open"); }
-        function saveKey() {
-            apiKey = ($("keyInput").value || "").trim();
+        // 保存前先向免鉴权接口验证一次：错密钥不写入本地、不关闭弹窗，
+        // 也就不会出现「点了保存→弹窗闪退→401 又弹出来」的反复。
+        async function saveKey() {
+            if (keySaving) return;
+            const key = ($("keyInput").value || "").trim();
+            if (!key) {
+                setKeyError("请输入访问密钥");
+                try { $("keyInput").focus(); } catch (e) {}
+                return;
+            }
+            const btn = $("btnSaveKey");
+            const oldTxt = btn ? btn.textContent : "";
+            keySaving = true;
+            if (btn) { btn.disabled = true; btn.textContent = "验证中…"; }
+            setKeyError("");
+            let ok = false, failMsg = "";
+            try {
+                const res = await fetch("/api/hosts", {
+                    headers: { "X-API-Key": key }, signal: AbortSignal.timeout(10000)
+                });
+                if (res.status === 429) {
+                    failMsg = "尝试次数过多，请稍等片刻再试";
+                } else if (!res.ok) {
+                    failMsg = "无法验证密钥（HTTP " + res.status + "），请稍后重试";
+                } else {
+                    const data = await res.json();
+                    if (data && data.needs_key === false) ok = true;
+                    else failMsg = "密钥不正确，请检查后重试";
+                }
+            } catch (e) {
+                failMsg = "无法连接服务，请检查网络后重试";
+            } finally {
+                keySaving = false;
+                if (btn) { btn.disabled = false; btn.textContent = oldTxt; }
+            }
+            if (!ok) {
+                setKeyError(failMsg);
+                const inp = $("keyInput");
+                if (inp) { try { inp.focus(); inp.select(); } catch (e) {} }
+                return;
+            }
+            apiKey = key;
             try { localStorage.setItem(API_KEY_STORAGE, apiKey); } catch (e) {}
             closeKey();
             updateKeyLabel();
@@ -79,6 +131,7 @@
             if (stateWsRetry) { clearTimeout(stateWsRetry); stateWsRetry = null; }
             stateWsRetryDelay = 1000;  // 新密钥重连从最短退避开始
             authExpiredNotified = false;
+            toast("密钥已保存，已连接", "ok");
             initHosts().then(() => {
                 load(); loadRemoteProfiles(); refreshTicket(); connectStateWs();
                 if (typeof loadWhoami === "function") loadWhoami();

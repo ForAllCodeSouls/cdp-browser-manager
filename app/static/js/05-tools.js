@@ -467,9 +467,10 @@
             // 每组都放「新建 + 停止」两个图标，且只作用于本组：临时组不碰持久实例，反之亦然。
             const groupBtns = (key, name) =>
                 '<button class="grp-btn btn-primary" data-grp-action="create"' + busyAttr +
-                    ' title="新建' + esc(name) + '" onclick="event.stopPropagation(); openCreate(\'' + key + '\')">' +
+                    ' aria-label="新建' + esc(name) + '" title="新建' + esc(name) + '" onclick="event.stopPropagation(); openCreate(\'' + key + '\')">' +
                     '<svg class="ico"><use href="#i-plus"/></svg></button>' +
                 '<button class="grp-btn btn-danger" data-grp-action="stop"' + busyAttr +
+                    ' aria-label="停止' + esc(name) + '"' +
                     ' title="停止' + esc(name) + '（默认全选，可勾选）"' +
                     ' onclick="event.stopPropagation(); openStopDialog(\'' + key + '\')">' +
                     '<svg class="ico"><use href="#i-stop"/></svg></button>';
