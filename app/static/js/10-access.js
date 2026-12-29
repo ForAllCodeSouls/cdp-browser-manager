@@ -97,7 +97,13 @@
             if (!authKnown) { el.style.display = "none"; return; }
             const role = (authInfo && authInfo.role) || "admin";
             const label = (typeof ROLE_LABELS === "object" && ROLE_LABELS[role]) || role;
-            el.textContent = label + (role === "viewer" ? "（只读）" : "");
+            // 角色徽标是静态文案：data-i18n 显式标记 + i18nWalk 让它在英/日界面也翻译；
+            // 角色变化时清掉显式缓存，避免沿用上一个角色的原文。
+            const rawText = label + (role === "viewer" ? "（只读）" : "");
+            el.setAttribute("data-i18n", rawText);
+            if (typeof _i18nExplicit === "object" && _i18nExplicit.delete) _i18nExplicit.delete(el);
+            el.textContent = rawText;
+            if (typeof i18nWalk === "function") i18nWalk(el);
             el.className = "badge role-badge role-" + role;
             const kind = authInfo && AUTH_KIND_LABELS[authInfo.kind];
             el.title = "当前凭据角色：" + label +

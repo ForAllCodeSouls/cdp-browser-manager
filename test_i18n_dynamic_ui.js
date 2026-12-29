@@ -127,6 +127,21 @@ const FAKE = {
     w.close();
   }
 
+  console.log("[顶栏角色徽标] 英/日界面翻译，角色切换不沿用旧原文");
+  {
+    const w = makeDom();
+    const el = w.document.getElementById("roleBadge");
+    w.eval("authKnown = true; authInfo = { role: 'admin', kind: 'apikey' }; applyLang('en'); updateRoleBadge();");
+    eq(el.textContent, "Admin", "英文界面管理员显示 Admin");
+    w.eval("authInfo = { role: 'viewer', kind: 'apikey' }; updateRoleBadge();");
+    eq(el.textContent, "Viewer (read-only)", "切换到观察员后显示 Viewer (read-only)，不沿用 Admin");
+    w.eval("applyLang('ja')");
+    eq(el.textContent, "閲覧者（読み取り専用）", "切到日文后徽标跟着翻译");
+    w.eval("applyLang('zh')");
+    eq(el.textContent, "观察员（只读）", "切回中文恢复原文");
+    w.close();
+  }
+
   console.log(`\n结果: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 })().catch((e) => { console.error("FATAL", e); process.exit(1); });

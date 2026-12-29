@@ -671,4 +671,8 @@ Object.assign(I18N, {
     "老无头": {en:"Old headless", ja:"旧無頭"},
     "新无头": {en:"New headless", ja:"新無頭"},
     "未知": {en:"Unknown", ja:"不明"},
+    "管理员": {en:"Admin", ja:"管理者"},
+    "操作员": {en:"Operator", ja:"オペレーター"},
+    "观察员": {en:"Viewer", ja:"閲覧者"},
+    "观察员（只读）": {en:"Viewer (read-only)", ja:"閲覧者（読み取り専用）"},
 });
