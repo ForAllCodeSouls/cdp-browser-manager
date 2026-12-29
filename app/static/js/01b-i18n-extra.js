@@ -748,4 +748,5 @@ Object.assign(I18N, {
     "观察员密钥": {en:"Viewer key", ja:"閲覧者キー"},
     "接入令牌": {en:"Access token", ja:"アクセストークン"},
     "短期票据": {en:"Short-lived ticket", ja:"短期チケット"},
+    "已锁定": {en:"Locked", ja:"ロック中"},
 });

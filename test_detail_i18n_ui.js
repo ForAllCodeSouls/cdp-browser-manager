@@ -187,6 +187,32 @@ function renderEn(w, sid) {
     w.close();
   }
 
+  console.log("[顶栏] 屏幕锁按钮提示与日志过滤框 aria-label 跟随语言");
+  {
+    const w = makeDom();
+    w.eval("applyLang('en');");
+    const d = w.document;
+    const lock = d.getElementById("btnScreenLock");
+    eq(lock.title, "Lock view input to prevent accidental clicks during scripts", "未锁定时 title 英译");
+    eq(lock.querySelector("span").textContent, "Screen Lock", "屏幕锁文字英译");
+    eq(d.getElementById("logFilter").getAttribute("aria-label"), "Filter logs", "日志过滤框 aria-label 英译");
+    w.eval("applyLang('ja');");
+    eq(lock.title, "画面入力をロックし、スクリプト実行中の誤クリックを防ぎます", "未锁定时 title 日译");
+    eq(d.getElementById("logFilter").getAttribute("aria-label"), "ログを絞り込む", "日志过滤框 aria-label 日译");
+    // 锁定后：标题换成另一条译文、文字为「已锁定」译文，切换语言仍跟随
+    w.eval("screenLocked = true; applyScreenLock();");
+    eq(lock.title, "画面入力がロックされています。クリックして解除", "锁定后 title 日译");
+    eq(lock.querySelector("span").textContent, "ロック中", "锁定后文字日译");
+    w.eval("applyLang('en');");
+    eq(lock.title, "View input locked; click to unlock", "锁定后切换英文 title 跟随");
+    eq(lock.querySelector("span").textContent, "Locked", "锁定后切换英文文字跟随");
+    w.eval("applyLang('zh'); applyScreenLock();");
+    eq(lock.title, "画面输入已锁定，点击解锁", "切回中文 title 恢复原文");
+    w.eval("screenLocked = false; applyScreenLock();");
+    eq(lock.title, "锁定画面输入，防止脚本执行时误点击", "解锁后中文 title 恢复原文");
+    w.close();
+  }
+
   console.log("[样式] 手机端工具菜单放宽宽度");
   {
     const m = css.match(/@media \(max-width: 640px\)\s*\{([\s\S]*?)\n        \}/);

@@ -538,12 +538,18 @@
             const btn = $("btnScreenLock");
             if (btn) {
                 btn.innerHTML = screenLocked
-                    ? '<svg class="ico"><use href="#i-lock"/></svg><span>已锁定</span>'
-                    : '<svg class="ico"><use href="#i-unlock"/></svg><span>屏幕锁</span>';
+                    ? '<svg class="ico"><use href="#i-lock"/></svg><span data-i18n="已锁定">已锁定</span>'
+                    : '<svg class="ico"><use href="#i-unlock"/></svg><span data-i18n="屏幕锁">屏幕锁</span>';
                 btn.classList.toggle("btn-locked", screenLocked);
-                btn.title = screenLocked
+                // 直接赋 title 会盖掉 i18n 译文且切语言不跟随；改挂显式标记并清缓存重译。
+                const lockTitle = screenLocked
                     ? "画面输入已锁定，点击解锁"
                     : "锁定画面输入，防止脚本执行时误点击";
+                btn.title = lockTitle;
+                btn.setAttribute("data-i18n-title", lockTitle);
+                if (typeof _i18nAttr === "object" && _i18nAttr.delete) _i18nAttr.delete(btn);
+                // 文字标签用 data-i18n 显式标记；i18nWalk(btn) 处理 title 并下钻到显式标记的 span
+                if (typeof i18nWalk === "function") i18nWalk(btn);
             }
             // 导航条在锁定时禁用，防止通过地址栏/标签操作干扰脚本
             const bar = $("castBar");

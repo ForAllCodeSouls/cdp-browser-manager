@@ -126,6 +126,14 @@
                     || node.hasAttribute("data-i18n-title")
                     || node.hasAttribute("data-i18n-aria-label"))) {
                     applyExplicit(node);
+                    // data-i18n 会整体替换 textContent；仅属性标记（title / aria）时
+                    // 仍要处理内部显式标记的后代（如按钮里的 <span data-i18n>），
+                    // 但未标记的子文本不自动翻，避免把其中的运行时数据误翻。
+                    if (!node.hasAttribute("data-i18n")) {
+                        Array.prototype.forEach.call(
+                            node.querySelectorAll("[data-i18n],[data-i18n-title],[data-i18n-aria-label]"),
+                            applyExplicit);
+                    }
                     return;
                 }
                 // M-08/R3-06 防误翻：标记容器内的文本是运行时数据（实例名、日志、
