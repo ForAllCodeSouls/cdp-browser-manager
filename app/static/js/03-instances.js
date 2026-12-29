@@ -215,6 +215,7 @@
                 }
             }
             updateHostPrefHint(hid);
+            updateCreateAdvState();
         }
         function updateHostPrefHint(host) {
             const el = $("hostPrefHint");
@@ -308,7 +309,35 @@
             }
             // 目标主机若配置了差异化默认，覆盖上面的全局上次选择。
             applyHostPrefsToCreate($("createHost") ? $("createHost").value : CDMP_CONST.HOST_LOCAL);
+            // 每次打开都收起「更多设置」，首屏只留主流程；已改过的项在标题右侧给摘要。
+            const adv = $("createAdvanced");
+            if (adv) {
+                if (!adv._bound) {
+                    adv._bound = true;
+                    // 高级项里的下拉/复选框/输入变化时实时刷新摘要（程序赋值不触发事件，
+                    // 打开弹窗时由 applyHostPrefsToCreate 末尾统一刷新一次）。
+                    adv.addEventListener("change", updateCreateAdvState);
+                    adv.addEventListener("input", updateCreateAdvState);
+                }
+                adv.open = false;
+            }
+            updateCreateAdvState();
             $("createMask").classList.add("open");
+        }
+        // 「更多设置」标题右侧的状态摘要：默认显示「默认」，改过任一高级项就列出改了哪些。
+        function updateCreateAdvState() {
+            const el = $("createAdvState");
+            if (!el) return;
+            const items = [];
+            const launcher = $("createLauncher") ? $("createLauncher").value : "chrome";
+            if (launcher && launcher !== "chrome") items.push("pydoll");
+            if ($("createStealth") && $("createStealth").checked) items.push("启动层伪装");
+            const tz = $("createTimezone") ? String($("createTimezone").value || "") : "";
+            if (tz) items.push(tz);
+            const proxy = $("createProxy") ? String($("createProxy").value || "").trim() : "";
+            if (proxy) items.push("代理");
+            el.textContent = items.length ? "已设：" + items.join(" · ") : "默认";
+            el.classList.toggle("on", items.length > 0);
         }
         function closeCreate() { $("createMask").classList.remove("open"); }
         function onModeChange() {
@@ -409,6 +438,8 @@
             setBusy(true);
             const btn = $("btnConfirmCreate");
             const original = btn.textContent;
+            const wasDisabled = btn.disabled;
+            btn.disabled = true;  // 提交期间置灰，避免连点；finally 恢复
             try {
                 // 复用持久目录前实时复核占用：下拉里的 used_by 是 60 秒缓存，
                 // 这期间对应主机可能刚启动了占用该目录的实例。后端创建时也会
@@ -476,6 +507,7 @@
                 toast("创建失败: " + e.message, "error");
             } finally {
                 btn.textContent = original;
+                btn.disabled = wasDisabled;
                 setBusy(false);
             }
         }

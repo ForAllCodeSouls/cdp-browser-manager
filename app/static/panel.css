@@ -1263,6 +1263,41 @@
         .badge-jump:hover { filter: brightness(1.25); }
         .profile-offline { color: var(--danger); }
         .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+        /* 弹窗操作区吸底：内容超过一屏时「创建/保存/关闭」始终贴在面板底部可见，
+           不用先滚到底才能点到；左右负边距让吸底条铺满面板内宽。 */
+        .panel > .actions {
+            position: sticky; bottom: -22px; z-index: 3;
+            margin: 18px -24px -22px; padding: 12px 24px;
+            background: var(--surface); border-top: 1px solid var(--border-soft);
+            border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+        }
+        .panel.inject-panel > .actions {
+            bottom: -20px; margin: 16px -22px -20px; padding: 12px 22px;
+        }
+        /* 新建弹窗「更多设置」折叠区：默认收起，首屏只留内核/目录等主流程 */
+        .adv-details {
+            margin: 4px 0 14px; border: 1px solid var(--border-soft);
+            border-radius: 10px; background: var(--surface-2);
+        }
+        .adv-details > summary {
+            display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+            cursor: pointer; list-style: none; font-size: 12.5px; font-weight: 600;
+            color: var(--text); border-radius: 10px;
+        }
+        .adv-details > summary::-webkit-details-marker { display: none; }
+        .adv-details > summary::before {
+            content: "▸"; color: var(--muted); font-size: 11px;
+            transition: transform .15s; flex: 0 0 auto;
+        }
+        .adv-details[open] > summary::before { transform: rotate(90deg); }
+        .adv-details > summary:hover { color: var(--accent); }
+        .adv-details .adv-state {
+            margin-left: auto; font-size: 11px; font-weight: 400;
+            color: var(--muted); text-align: right;
+        }
+        .adv-details .adv-state.on { color: var(--accent); }
+        .adv-body { padding: 12px 12px 0; border-top: 1px solid var(--border-soft); }
+        .adv-body .row:last-child { margin-bottom: 12px; }
         .foot { font-size: 11px; color: var(--muted); border-top: 1px solid var(--border); padding-top: 12px; margin-top: 4px; }
 
         @media (max-width: 760px) {
