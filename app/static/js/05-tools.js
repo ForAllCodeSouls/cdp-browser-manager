@@ -442,6 +442,11 @@
                 if (ha !== hb) return ha - hb;
                 return (b.created_at || 0) - (a.created_at || 0);
             });
+            // 标签页标题带运行中数量：切去别的标签时也能看出还有浏览器在跑。
+            try {
+                const runningN = all.filter(i => i.status === CDMP_CONST.STATUS_RUNNING).length;
+                document.title = (runningN ? "(" + runningN + ") " : "") + "CDP Browser Manager";
+            } catch (e) {}
             renderHostFilter(all);
             const list = all.filter(i =>
                 (hostFilter === "all" ||
@@ -686,8 +691,8 @@
                                 ' title="在新窗口打开该实例的抓屏画面">抓屏画面 ↗</button>') +
                         '<button class="btn-mini detail-more-btn" onclick="toggleDetailMore()"' +
                             ' aria-expanded="' + (detailMoreOpen ? "true" : "false") + '"' +
-                            ' title="展开/收起 CDP 端点与工具链接">' +
-                            (detailMoreOpen ? "收起详情" : "端点与工具") + '</button>' +
+                            ' title="展开/收起 CDP 地址、画质、抓屏方式与端点工具">' +
+                            (detailMoreOpen ? "收起详情" : "展开详情") + '</button>' +
                         '<button class="btn-danger" onclick="stop(' + jsArg(sel.sid) + ')">停止</button>' +
                     '</div>' +
                     ((pinfo || vncInfo || noteInfo || tzInfo) ? '<div class="detail-meta">' + pinfo + vncInfo + noteInfo + tzInfo + '</div>' : '') +

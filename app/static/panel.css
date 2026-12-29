@@ -1426,9 +1426,16 @@
             .toolbar .btn-icon { padding: 5px 9px; font-size: 12px; gap: 4px; }
             .toolbar .switch-wrap { font-size: 12px; }
 
-            /* 手机详情栏：默认只留身份、CDP 地址、画面档位与停止；端点/工具链接收进按钮里，
-               画面区不再被十几行次要信息挤到首屏之外。 */
+            /* 手机详情栏：默认只留实例身份与「停止 / 展开详情」，CDP 地址、画质、
+               抓屏方式与端点链接全部收进按钮里，画面区不再被十几行次要信息挤到首屏之外。 */
+            aside { max-height: 168px; }
+            .viewer { padding: 10px 10px 14px; gap: 8px; }
             .detail { padding: 0 12px; }
+            .detail-main { min-height: 44px; padding: 7px 0; gap: 8px; }
+            .detail.mobile-compact .detail-main > :not(.detail-identity):not(.btn-danger):not(.detail-more-btn) {
+                display: none;
+            }
+            .detail.mobile-compact .detail-main > .btn-danger { margin-left: auto; }
             .detail.mobile-compact .detail-meta,
             .detail.mobile-compact .detail-links { display: none; }
             .detail .detail-more-btn { display: inline-flex; align-items: center; }

@@ -63,9 +63,19 @@ const FAKE = {
     const btn = detail.querySelector(".detail-more-btn");
     ok(!!btn, "存在「端点与工具」按钮");
     eq(btn ? btn.getAttribute("aria-expanded") : null, "false", "默认 aria-expanded=false");
-    eq(btn ? btn.textContent : null, "端点与工具", "默认按钮文案");
+    eq(btn ? btn.textContent : null, "展开详情", "默认按钮文案");
     ok(!!detail.querySelector(".detail-meta"), ".detail-meta 仍在（时区/目录/备注行）");
     eq(w.__jsErrors.length, 0, "渲染无 JS 异常");
+    w.close();
+  }
+
+  console.log("[标签页标题] 运行中实例数写进 document.title");
+  {
+    const w = makeDom();
+    w.eval("instances = " + JSON.stringify(FAKE) + "; selectedSid = 'sid-m-1'; render();");
+    eq(w.document.title, "(2) CDP Browser Manager", "有 2 个运行中实例时标题带 (2)");
+    w.eval("instances = {}; render();");
+    eq(w.document.title, "CDP Browser Manager", "没有运行中实例时标题恢复原样");
     w.close();
   }
 
@@ -105,6 +115,7 @@ const FAKE = {
     const block = m ? m[1] : "";
     ok(/\.detail\.mobile-compact \.detail-links\s*\{[^}]*display:\s*none/.test(block), "手机端收起 .detail-links");
     ok(/\.detail\.mobile-compact \.detail-meta[^{]*\{[^}]*display:\s*none/.test(block), "手机端收起 .detail-meta");
+    ok(/\.detail\.mobile-compact \.detail-main > :not\(\.detail-identity\)/.test(block), "收起态只留身份/停止/展开按钮（隐藏 CDP 地址与画质控件）");
     ok(/\.detail \.detail-more-btn\s*\{[^}]*display:\s*inline-flex/.test(block), "手机端显示展开按钮");
   }
 
