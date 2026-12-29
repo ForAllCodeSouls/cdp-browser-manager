@@ -205,6 +205,13 @@ console.log("[工具菜单] CSS 规则");
   ok(/\.tool-menu\s*\{[^}]*max-width:\s*calc\(100vw - 16px\)/.test(css), "菜单宽度不超出视口");
   ok(/\.tool-empty\s*\{/.test(css) && /\.tool-empty\[hidden\]\s*\{\s*display:\s*none/.test(css), "空态提示样式与 hidden 规则");
   ok(/\.tool-menu\.up\s*\{/.test(css) && /\.tool-menu\.left\s*\{/.test(css), "保留 up / left 避让类");
+  // 手机端 .toolbar 若带 overflow-x:auto，overflow-y 会计算为 auto，把绝对定位的工具菜单整块裁掉
+  const mq = css.match(/@media \(max-width: 640px\)\s*\{([\s\S]*?)\n        \}/);
+  const block = mq ? mq[1] : "";
+  const tbRule = (block.match(/\.toolbar\s*\{[^}]*\}/) || [""])[0];
+  ok(/flex-wrap:\s*wrap/.test(tbRule), "手机端 .toolbar 保留换行");
+  ok(!/overflow-x:\s*auto/.test(tbRule) && !/overflow:\s*hidden/.test(tbRule),
+    "手机端 .toolbar 不设 overflow（否则工具菜单被裁切）");
 }
 
 console.log(`\n结果: ${passed} passed, ${failed} failed`);

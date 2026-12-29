@@ -1434,7 +1434,7 @@
             .castbar { flex-wrap: wrap; }
             .castbar .tabrow { flex-wrap: wrap; overflow-x: auto; }
             .castbar input.url { min-width: 0; width: 100%; flex-basis: 100%; }
-            .toolbar { flex-wrap: wrap; overflow-x: auto; }
+            .toolbar { flex-wrap: wrap; overflow: visible; }
             .mon-card { width: 100%; min-width: 0; }
             .item, .share-item { min-width: 0; overflow-wrap: anywhere; }
 
