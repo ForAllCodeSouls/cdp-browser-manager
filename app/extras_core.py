@@ -339,8 +339,17 @@ async def api_cookies_import(request: Request):
     if not isinstance(cookies, list):
         raise HTTPException(status_code=400, detail="cookies 必须是数组")
     _m().get_instance(sid)  # 不存在 → 404
+    tid = str(body.get("tid") or body.get("target_id") or "").strip()
+    if tid and not _m().valid_target_id(tid):
+        raise HTTPException(status_code=400, detail="非法的标签 ID")
     clean = [_clean_cookie(c) for c in cookies[:MAX_COOKIES]]
     clean = [c for c in clean if c.get("name") and (c.get("domain") or c.get("url"))]
+    # Network.setCookies 挂在页面会话上；cdp_command 拒绝空 tid，未指定时自动挑
+    # 一个页面目标，否则真实环境每条都会以「非法的标签 ID」失败（与导出同因）。
+    if clean and not tid:
+        tid = _pick_page_target_id(sid)
+        if not tid:
+            raise HTTPException(status_code=502, detail="写入 Cookies 失败: 实例没有可用标签页")
     # Network.setCookies 要求 domain/path 与 url 二选一；这里只保留字段完整的条目，
     # 前端导出的数据天然带 domain/path，手工粘贴无 domain 的会被跳过（在 result 体现）。
     skipped = len(cookies) - len(clean)
@@ -349,7 +358,7 @@ async def api_cookies_import(request: Request):
     for c in clean:
         try:
             await _m().run_in_threadpool(
-                _m().cdp_command, sid, "", "Network.setCookies", {"cookies": [c]}
+                _m().cdp_command, sid, tid, "Network.setCookies", {"cookies": [c]}
             )
             ok_count += 1
         except Exception as e:

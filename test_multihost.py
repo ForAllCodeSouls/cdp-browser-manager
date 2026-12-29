@@ -45,13 +45,16 @@ if not HAS_TESTCLIENT:
 
 # 模块导入会启动两个后台线程并创建 Docker 客户端；测试里都屏蔽，
 # 避免本机没装 Docker 时 from_env() 直接抛错（装了 fastapi 的环境同样适用）。
-_real_thread = threading.Thread
-threading.Thread = lambda *a, **kw: SimpleNamespace(start=lambda: None)
+# 只把 Thread.start 换成空操作、不替换 Thread 本身：导入期定义的
+# `class X(threading.Thread)` 子类（如安全拦截的 _TargetWorker）需要一个真类，
+# 替换成函数会让单独运行本文件时 import 直接 TypeError。
+_real_thread_start = threading.Thread.start
+threading.Thread.start = lambda self: None
 try:
     with patch("docker.from_env", return_value=MagicMock()):
         import app.main as main
 finally:
-    threading.Thread = _real_thread
+    threading.Thread.start = _real_thread_start
 
 
 class FakeRequest:
@@ -3387,7 +3390,7 @@ class ExtrasFeaturesTests(unittest.TestCase):
             calls.append((method, params))
             return {}
         with patch.object(main, "cdp_command", fake_cdp):
-            r = self.client.post("/api/cookies/import", json={"sid": "sid1", "cookies": [
+            r = self.client.post("/api/cookies/import", json={"sid": "sid1", "tid": "TID1", "cookies": [
                 {"name": "a", "value": "1", "domain": ".x.com", "path": "/"},
                 {"name": "bad"},  # 无 domain/url → 跳过
             ]})
@@ -3396,6 +3399,41 @@ class ExtrasFeaturesTests(unittest.TestCase):
         self.assertEqual(d["imported"], 1)
         self.assertEqual(d["skipped"], 1)
         self.assertEqual(calls[0][0], "Network.setCookies")
+
+    def test_cookies_import_falls_back_to_page_target(self):
+        """真实 cdp_command 拒绝空 tid：导入同样按页面目标回填，否则真实环境恒失败。"""
+        calls = []
+
+        def fake_cdp(sid, tid, method, params):
+            calls.append((tid, method))
+            if not main.valid_target_id(tid):
+                raise ValueError("非法的标签 ID")
+            return {}
+
+        cookie = {"name": "a", "value": "1", "domain": ".x.com", "path": "/"}
+        with patch.object(main, "cdp_command", fake_cdp), \
+                patch.object(main, "cdp_http", lambda sid, path, method="GET", timeout=None: [
+                    {"type": "other", "id": "BAD!"}, {"type": "page", "id": "TID1"}]):
+            r = self.client.post("/api/cookies/import", json={"sid": "sid1", "cookies": [cookie]})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["imported"], 1)
+        self.assertEqual(r.json()["errors"], [])
+        self.assertEqual(calls, [("TID1", "Network.setCookies")])
+        # 没有可用页面目标时给出清楚的 502，不假装成功
+        with patch.object(main, "cdp_command", fake_cdp), \
+                patch.object(main, "cdp_http", lambda sid, path, method="GET", timeout=None: []):
+            r2 = self.client.post("/api/cookies/import", json={"sid": "sid1", "cookies": [cookie]})
+        self.assertEqual(r2.status_code, 502, r2.text)
+        self.assertIn("没有可用标签页", r2.json()["detail"])
+        # 显式传非法 tid 直接 400；显式合法 tid 直接使用
+        self.assertEqual(self.client.post("/api/cookies/import",
+                         json={"sid": "sid1", "tid": "BAD!", "cookies": [cookie]}).status_code, 400)
+        calls.clear()
+        with patch.object(main, "cdp_command", fake_cdp):
+            r3 = self.client.post("/api/cookies/import",
+                                  json={"sid": "sid1", "tid": "TID9", "cookies": [cookie]})
+        self.assertEqual(r3.status_code, 200, r3.text)
+        self.assertEqual(calls, [("TID9", "Network.setCookies")])
 
     def test_cookies_requires_sid_and_valid_array(self):
         self.assertEqual(self.client.post("/api/cookies/export", json={}).status_code, 400)
