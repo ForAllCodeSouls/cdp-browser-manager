@@ -139,6 +139,13 @@ class _InjectSession:
         self.ws = ws_client.create_connection(url, timeout=6, suppress_origin=True)
         self.lock = threading.Lock()
         self.seq = 0
+        # 实测：不先开 Page 域时 addScriptToEvaluateOnNewDocument 会被接受并返回
+        # identifier，但脚本永远不会在新文档里执行（注册静默不生效）。
+        try:
+            self.call("Page.enable")
+        except Exception:
+            self.close()
+            raise
 
     def alive(self) -> bool:
         return bool(getattr(self.ws, "connected", False))
@@ -307,6 +314,9 @@ def inject_watch_loop(sid: str, script_ids: list, stop_event: threading.Event):
                 session = (result or {}).get("sessionId")
                 if not session:
                     return
+                # 必须先在会话上开 Page 域，否则下面的 addScriptToEvaluateOnNewDocument
+                # 只是被接受、脚本不会在新文档里执行（见 _InjectSession.__init__ 注释）。
+                send("Page.enable", {}, session_id=session)
                 for script_id in script_ids:
                     script = resolve_inject_script(script_id)
                     if not script:

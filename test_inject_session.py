@@ -38,6 +38,7 @@ class FakeWs:
         self.scripts = {}
         self.seq = 0
         self.queue = []
+        self.methods = []
         self.force_remove_error = None
         self.url = ""
         created.append(self)
@@ -48,6 +49,7 @@ class FakeWs:
         msg = json.loads(raw)
         reply = {"id": msg["id"]}
         method = msg["method"]
+        self.methods.append(method)
         if method == "Page.addScriptToEvaluateOnNewDocument":
             self.seq += 1
             ident = str(self.seq)
@@ -140,6 +142,11 @@ class InjectSessionTests(unittest.TestCase):
         self.assertEqual(out["identifier"], "1")
         self.assertEqual(len(self.created), 1, "addScript 后连接必须保持常驻")
         self.assertTrue(self.created[0].connected)
+        # 实测 Chrome：不开 Page 域时 addScript 会被接受但永不执行，必须先 Page.enable
+        self.assertEqual(
+            self.created[0].methods[:2],
+            ["Page.enable", "Page.addScriptToEvaluateOnNewDocument"],
+        )
         self.assertIn("1", self.created[0].scripts)
 
         res = scripts_core.inject_session_call(
@@ -147,6 +154,12 @@ class InjectSessionTests(unittest.TestCase):
         self.assertEqual(res, {})
         self.assertEqual(len(self.created), 1, "撤销必须复用同一条连接")
         self.assertEqual(self.created[0].scripts, {})
+
+    def test_01b_watcher_enables_page_domain_before_script(self):
+        src = Path(scripts_core.__file__).read_text(encoding="utf-8")
+        self.assertIn('send("Page.enable", {}, session_id=session)', src)
+        block = src.split("def on_attach(result):")[1].split("for script_id in script_ids:")[0]
+        self.assertIn("Page.enable", block)
 
     def test_02_multiple_scripts_get_distinct_identifiers(self):
         a = scripts_core.apply_inject_script("sid1", "TID1", {"code": "1;"}, "new_document")
