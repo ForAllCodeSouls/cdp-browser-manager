@@ -274,6 +274,22 @@ def _clean_cookie(c) -> dict:
     return out
 
 
+def _pick_page_target_id(sid: str) -> str:
+    """从实例页面列表挑一个合法 tid；Network.getAllCookies 挂在页面会话上即可读全量 Cookies。"""
+    try:
+        rows = _m().cdp_http(sid, "/json/list", timeout=3)
+    except Exception:
+        return ""
+    if not isinstance(rows, list):
+        return ""
+    for row in rows:
+        if isinstance(row, dict) and row.get("type") == "page":
+            tid = str(row.get("id") or "")
+            if _m().valid_target_id(tid):
+                return tid
+    return ""
+
+
 async def api_cookies_export(request: Request):
     """从实例导出全部 Cookies（Network.getAllCookies）。"""
     body = await _m().parse_json_body(request)
@@ -281,12 +297,29 @@ async def api_cookies_export(request: Request):
     if not sid:
         raise HTTPException(status_code=400, detail="缺少 sid")
     _m().get_instance(sid)  # 不存在 → 404
+    tid = str(body.get("tid") or body.get("target_id") or "").strip()
+    if tid and not _m().valid_target_id(tid):
+        raise HTTPException(status_code=400, detail="非法的标签 ID")
     try:
         r = await _m().run_in_threadpool(
-            _m().cdp_command, sid, "", "Network.getAllCookies", {}
+            _m().cdp_command, sid, tid, "Network.getAllCookies", {}
         )
     except Exception as e:
-        raise HTTPException(status_code=502, detail="读取 Cookies 失败: %s" % str(e)[:160])
+        # 兼容只传 sid 的旧前端/旧脚本：空 tid 会被 cdp_command 拒绝，
+        # 此时自动选一个页面目标重试，避免真实部署下 Cookies 导出恒 502。
+        if not tid and "非法的标签 ID" in str(e):
+            tid = _pick_page_target_id(sid)
+            if tid:
+                try:
+                    r = await _m().run_in_threadpool(
+                        _m().cdp_command, sid, tid, "Network.getAllCookies", {}
+                    )
+                except Exception as e2:
+                    raise HTTPException(status_code=502, detail="读取 Cookies 失败: %s" % str(e2)[:160])
+            else:
+                raise HTTPException(status_code=502, detail="读取 Cookies 失败: 实例没有可用标签页")
+        else:
+            raise HTTPException(status_code=502, detail="读取 Cookies 失败: %s" % str(e)[:160])
     cookies = r.get("cookies", []) if isinstance(r, dict) else []
     if not isinstance(cookies, list):
         cookies = []

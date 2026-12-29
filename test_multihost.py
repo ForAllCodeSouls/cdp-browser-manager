@@ -3354,6 +3354,33 @@ class ExtrasFeaturesTests(unittest.TestCase):
         self.assertNotIn("junk", d["cookies"][0])
         self.assertTrue(d["cookies"][0]["httpOnly"])
 
+    def test_cookies_export_falls_back_to_page_target(self):
+        """真实 cdp_command 拒绝空 tid：只传 sid 时自动挑页面目标重试（旧前端兼容）。"""
+        calls = []
+
+        def fake_cdp(sid, tid, method, params):
+            calls.append(tid)
+            if not main.valid_target_id(tid):
+                raise ValueError("非法的标签 ID")
+            return {"cookies": [{"name": "qa", "value": "1", "domain": ".x.com", "path": "/"}]}
+
+        with patch.object(main, "cdp_command", fake_cdp), \
+                patch.object(main, "cdp_http", lambda sid, path, method="GET", timeout=None: [
+                    {"type": "other", "id": "BAD!"}, {"type": "page", "id": "TID1"}]):
+            r = self.client.post("/api/cookies/export", json={"sid": "sid1"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["count"], 1)
+        self.assertEqual(calls, ["", "TID1"])
+        # 没有可用页面目标时给出清楚的 502 而不是空成功
+        with patch.object(main, "cdp_command", fake_cdp), \
+                patch.object(main, "cdp_http", lambda sid, path, method="GET", timeout=None: []):
+            r2 = self.client.post("/api/cookies/export", json={"sid": "sid1"})
+        self.assertEqual(r2.status_code, 502, r2.text)
+        self.assertIn("没有可用标签页", r2.json()["detail"])
+        # 显式传非法 tid 直接 400
+        self.assertEqual(self.client.post("/api/cookies/export",
+                                          json={"sid": "sid1", "tid": "BAD!"}).status_code, 400)
+
     def test_cookies_import_skips_incomplete(self):
         calls = []
         def fake_cdp(sid, tid, method, params):
