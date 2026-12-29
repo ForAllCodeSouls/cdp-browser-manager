@@ -652,6 +652,10 @@
                     '<span class="lk-group"><span class="lk-label">CDP 端点</span>' + endpointLinks + '</span>' +
                     '<span class="lk-group"><span class="lk-label">工具</span>' + toolLinks + '</span>' +
                     '</div>';
+                // 手机端默认收起 CDP 端点与工具链接，画面区不被挤到首屏外；点「端点与工具」再展开。
+                // 桌面端 CSS 隐藏该按钮、始终全展开。
+                const detailEl = $("detail");
+                detailEl.classList.toggle("mobile-compact", !detailMoreOpen);
                 $("detail").innerHTML =
                     '<div class="detail-main">' +
                         '<span class="detail-identity">' +
@@ -680,6 +684,10 @@
                                 ' title="在新窗口打开该实例的 VNC 画面">VNC画面 ↗</button>'
                             : '<button class="btn-mini" onclick="openCastPage()"' +
                                 ' title="在新窗口打开该实例的抓屏画面">抓屏画面 ↗</button>') +
+                        '<button class="btn-mini detail-more-btn" onclick="toggleDetailMore()"' +
+                            ' aria-expanded="' + (detailMoreOpen ? "true" : "false") + '"' +
+                            ' title="展开/收起 CDP 端点与工具链接">' +
+                            (detailMoreOpen ? "收起详情" : "端点与工具") + '</button>' +
                         '<button class="btn-danger" onclick="stop(' + jsArg(sel.sid) + ')">停止</button>' +
                     '</div>' +
                     ((pinfo || vncInfo || noteInfo || tzInfo) ? '<div class="detail-meta">' + pinfo + vncInfo + noteInfo + tzInfo + '</div>' : '') +
@@ -707,6 +715,13 @@
             if (selectedSid === sid) return;
             selectedSid = sid;
             saveLastView();
+            render();
+        }
+
+        // 手机端详情栏「端点与工具」展开/收起。详情栏每次 render 都会重绘，
+        // 状态记在全局变量里；展开后切实例、刷新列表都保持展开，直到用户再次收起。
+        function toggleDetailMore() {
+            detailMoreOpen = !detailMoreOpen;
             render();
         }
 

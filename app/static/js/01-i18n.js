@@ -188,6 +188,8 @@
         // 与本机 profiles 分开存，避免把远端卷误当成可在「复用」里挂载的本机卷。
         let remoteProfiles = [];
         let selectedSid = null;
+        // 手机端详情栏「端点与工具」是否展开（≤640px 默认收起次要信息，桌面端始终全展开）
+        let detailMoreOpen = false;
         let frameSid = null;        // 当前 iframe 加载的实例 sid
         let frameTimer = null;
         let currentFrameUrl = "";

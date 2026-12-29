@@ -613,6 +613,8 @@
             cursor: pointer;
         }
         .detail .detail-links .lk:hover { color: var(--text); border-color: var(--accent); }
+        /* 「端点与工具」展开按钮只在手机端出现（桌面端详情栏始终全展开） */
+        .detail .detail-more-btn { display: none; }
 
         /* CDP 信息弹窗：结构化展示 /json/version，长值允许折行 */
         .cdp-info-body { display: flex; flex-direction: column; gap: 9px; max-height: 60vh; overflow: auto; }
@@ -1423,6 +1425,13 @@
             .toolbar { gap: 4px; }
             .toolbar .btn-icon { padding: 5px 9px; font-size: 12px; gap: 4px; }
             .toolbar .switch-wrap { font-size: 12px; }
+
+            /* 手机详情栏：默认只留身份、CDP 地址、画面档位与停止；端点/工具链接收进按钮里，
+               画面区不再被十几行次要信息挤到首屏之外。 */
+            .detail { padding: 0 12px; }
+            .detail.mobile-compact .detail-meta,
+            .detail.mobile-compact .detail-links { display: none; }
+            .detail .detail-more-btn { display: inline-flex; align-items: center; }
         }
 
         /* ============================================================
