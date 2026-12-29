@@ -437,6 +437,14 @@
             '</section>';
         }
 
+        // 详情栏位于 data-i18n-raw 容器（含实例名 / 备注 / 地址等运行时数据），
+        // 其中静态文案不会自动翻译，需逐个挂 data-i18n / data-i18n-title 显式标记。
+        // 返回可直接拼进标签属性的字符串；label / tip 为中文原文，同时用作词典 key。
+        function i18nA(label, tip) {
+            return (label ? ' data-i18n="' + esc(label) + '"' : '') +
+                (tip ? ' data-i18n-title="' + esc(tip) + '"' : '');
+        }
+
         function render() {
             // 排序：本机在前、远端主机在后，各自按创建时间倒序（最新在前）。
             const all = Object.values(instances).sort((a, b) => {
@@ -584,94 +592,111 @@
                     (location.origin + "/" + sel.debug_port)).replace(/\/$/, "");
                 const versionUrl = cdpRoot + "/json/version";
                 const pinfo = sel.profile_mode === "persistent"
-                    ? '<span class="kv">目录 <b>' + esc(sel.profile_name) + '</b></span>'
+                    ? '<span class="kv"><span' + i18nA("目录") + '>目录</span> <b>' + esc(sel.profile_name) + '</b></span>'
                     : '';
                 const noteInfo = sel.note
-                    ? '<span class="kv" title="' + esc(sel.note) + '">备注 <b>' + esc(sel.note) + '</b></span>'
+                    ? '<span class="kv" title="' + esc(sel.note) + '"><span' + i18nA("备注") + '>备注</span> <b>' + esc(sel.note) + '</b></span>'
                     : '';
                 // 启动层时区（创建时指定，非默认时展示，便于核对 JS Date / 日志时间）。
                 const tzInfo = sel.timezone
-                    ? '<span class="kv" title="启动层注入的 TZ 环境变量，创建后不可更改">时区 <b>' + esc(sel.timezone) + '</b></span>'
+                    ? '<span class="kv" title="启动层注入的 TZ 环境变量，创建后不可更改"' +
+                        ' data-i18n-title="启动层注入的 TZ 环境变量，创建后不可更改"' +
+                        '><span' + i18nA("时区") + '>时区</span> <b>' + esc(sel.timezone) + '</b></span>'
                     : '';
                 // 点档位即全局热改：对所有主机所有运行实例生效，服务端记住选择。
                 const vncInfo = !headless
-                    ? '<span class="kv">VNC 刷新 <select class="vnc-sel" title="全局档位，对所有实例生效；切换即刻热改，无需重建" onchange="setVncRefresh(this.value)">' +
+                    ? '<span class="kv"><span' + i18nA("VNC 刷新") + '>VNC 刷新</span> ' +
+                        '<select class="vnc-sel" title="全局档位，对所有实例生效；切换即刻热改，无需重建"' +
+                        ' data-i18n-title="全局档位，对所有实例生效；切换即刻热改，无需重建"' +
+                        ' onchange="setVncRefresh(this.value)">' +
                         Object.keys(VNC_REFRESH_LABELS).map(k =>
-                            '<option value="' + k + '"' + (k === vncRefresh ? ' selected' : '') + '>' +
+                            '<option value="' + k + '"' + (k === vncRefresh ? ' selected' : '') +
+                            ' data-i18n="' + esc(VNC_REFRESH_LABELS[k]) + '">' +
                             VNC_REFRESH_LABELS[k] + '</option>'
                         ).join('') + '</select></span>'
                     : '';
                 const qseg =
-                    '<span class="seg qseg" title="全局画质档位，对所有实例生效">' +
+                    '<span class="seg qseg" title="全局画质档位，对所有实例生效"' +
+                        ' data-i18n-title="全局画质档位，对所有实例生效">' +
                         CDMP_CONST.QUALITY_VALUES.map(k =>
                             '<button class="' + (settings.quality === k ? "on" : "") + '"' +
                             ' title="' + QUALITY_LABELS[k] + '"' +
+                            ' data-i18n-title="' + esc(QUALITY_LABELS[k]) + '"' +
+                            ' data-i18n="' + esc(QUALITY_LABELS[k]) + '"' +
                             ' onclick="setQuality(\'' + k + '\')">' + QUALITY_LABELS[k] + '</button>'
                         ).join('') +
                     '</span>';
                 // 抓屏方式只在「抓屏」模式下有意义：Cast 变化推帧 / Snap 定时截图。
                 const cm = settings.captureMode === CDMP_CONST.CAPTURE_SNAP ? CDMP_CONST.CAPTURE_SNAP : CDMP_CONST.CAPTURE_CAST;
                 const capseg = mode !== CDMP_CONST.PREVIEW_CAST ? '' :
-                    '<span class="seg qseg" title="全局抓屏方式：Cast 变化推帧，Snap 定时截图">' +
-                        CDMP_CONST.CAPTURE_VALUES.map(k =>
-                            '<button class="' + (cm === k ? "on" : "") + '"' +
-                            ' title="' + (k === CDMP_CONST.CAPTURE_CAST ? "变化推帧 + 定时保底，最跟手" : "纯定时截图，帧率固定") + '"' +
-                            ' onclick="setCaptureMode(\'' + k + '\')">' + CAPTURE_LABELS[k] + '</button>'
-                        ).join('') +
+                    '<span class="seg qseg" title="全局抓屏方式：Cast 变化推帧，Snap 定时截图"' +
+                        ' data-i18n-title="全局抓屏方式：Cast 变化推帧，Snap 定时截图">' +
+                        CDMP_CONST.CAPTURE_VALUES.map(k => {
+                            const capTip = k === CDMP_CONST.CAPTURE_CAST ? "变化推帧 + 定时保底，最跟手" : "纯定时截图，帧率固定";
+                            return '<button class="' + (cm === k ? "on" : "") + '"' +
+                                ' title="' + capTip + '" data-i18n-title="' + esc(capTip) + '"' +
+                                ' onclick="setCaptureMode(\'' + k + '\')">' + CAPTURE_LABELS[k] + '</button>';
+                        }).join('') +
                     '</span>' +
                     // 两模式共用定时节奏：Snap 是抓帧间隔，Cast 是保底心跳（变化推帧更快）。
-                    '<span class="seg qseg" title="定时抓帧节奏：Snap 的抓图间隔 / Cast 的保底心跳，全局生效">' +
-                        CDMP_CONST.SNAP_RATES.map(k =>
-                            '<button class="' + (settings.snapRate === k ? "on" : "") + '"' +
-                            ' title="每 ' + ({ fast: "0.2", normal: "0.5", eco: "1" }[k]) + ' 秒抓一帧"' +
-                            ' onclick="setSnapRate(\'' + k + '\')">' + SNAP_RATE_LABELS[k] + '</button>'
-                        ).join('') + '</span>';
+                    '<span class="seg qseg" title="定时抓帧节奏：Snap 的抓图间隔 / Cast 的保底心跳，全局生效"' +
+                        ' data-i18n-title="定时抓帧节奏：Snap 的抓图间隔 / Cast 的保底心跳，全局生效">' +
+                        CDMP_CONST.SNAP_RATES.map(k => {
+                            const rateTip = "每 " + ({ fast: "0.2", normal: "0.5", eco: "1" }[k]) + " 秒抓一帧";
+                            return '<button class="' + (settings.snapRate === k ? "on" : "") + '"' +
+                                ' title="' + rateTip + '" data-i18n-title="' + esc(rateTip) + '"' +
+                                ' data-i18n="' + esc(SNAP_RATE_LABELS[k]) + '"' +
+                                ' onclick="setSnapRate(\'' + k + '\')">' + SNAP_RATE_LABELS[k] + '</button>';
+                        }).join('') + '</span>';
+                const qhintText = qualityHint(mode, settings.quality, cm, settings.snapRate);
                 const seg =
                     '<span class="seg">' +
                         '<button class="' + (mode === CDMP_CONST.PREVIEW_VNC ? "on" : "") + '"' +
-                            (headless ? ' disabled title="无头实例无 VNC"' : '') +
+                            (headless ? ' disabled title="无头实例无 VNC" data-i18n-title="无头实例无 VNC"' : '') +
+                            ' data-i18n="完整浏览器"' +
                             ' onclick="setPreview(\'vnc\')">完整浏览器</button>' +
                         '<button class="' + (mode === CDMP_CONST.PREVIEW_CAST ? "on" : "") + '"' +
+                            ' data-i18n="抓屏"' +
                             ' onclick="setPreview(\'cast\')">抓屏</button>' +
                     '</span>' + qseg + capseg +
-                    '<span class="qhint">' + esc(qualityHint(mode, settings.quality, cm, settings.snapRate)) + '</span>';
+                    '<span class="qhint"' + i18nA(qhintText) + '>' + esc(qhintText) + '</span>';
                 // 常用 CDP 端点快捷链接：版本 / 标签 / 协议 / 文档。
                 // VNC 直达与 noVNC 画面两个链接已移除——VNC 画面入口由详情栏那个
                 // 随模式变化的「VNC画面 ↗」按钮承担，不在快捷链接区重复。
                 const cdpLinks = [
-                    { label: "版本信息", url: versionUrl,
+                    { label: "版本信息 ↗", url: versionUrl,
                       tip: "浏览器版本与浏览器级 webSocketDebuggerUrl，脚本连接入口" },
-                    { label: "标签列表", url: cdpRoot + "/json/list",
+                    { label: "标签列表 ↗", url: cdpRoot + "/json/list",
                       tip: "所有标签的 id / url / 页面级 webSocketDebuggerUrl" },
-                    { label: "协议定义", url: cdpRoot + "/json/protocol",
+                    { label: "协议定义 ↗", url: cdpRoot + "/json/protocol",
                       tip: "完整 CDP 协议 JSON，文件较大，打开会慢" },
                 ];
-                cdpLinks.push({ label: "协议文档",
+                cdpLinks.push({ label: "协议文档 ↗",
                     url: "https://chromedevtools.github.io/devtools-protocol/",
                     tip: "Chrome DevTools Protocol 官方文档（新窗口）" });
                 const endpointLinks = cdpLinks.filter(l => l.url).map(l =>
                     '<a class="lk" href="' + esc(l.url) + '" target="_blank" rel="noopener"' +
-                    ' title="' + esc(l.tip) + '">' + esc(l.label) + ' ↗</a>'
+                    i18nA(l.label, l.tip) + '>' + esc(l.label) + '</a>'
                 ).join('');
-                const toolLinks =
-                    '<button class="lk" onclick="copyBrowserWs()"' +
-                    ' title="读取版本信息并复制浏览器级 webSocketDebuggerUrl，脚本连接常用">' +
-                    '复制浏览器 WS</button>' +
-                    '<button class="lk" onclick="copyCurrentPageWs()"' +
-                    ' title="复制当前选中标签的页面级 webSocketDebuggerUrl，操作具体页面用">' +
-                    '复制当前页 WS</button>' +
-                    '<button class="lk" onclick="openSnippet()"' +
-                    ' title="打开脚本代码生成面板：pydoll / websocket-client / Playwright / nodriver / DrissionPage，自动附带 API_KEY">' +
-                    'Python 代码</button>' +
-                    '<button class="lk" onclick="openDev()"' +
-                    ' title="打开同屏开发者工具：左侧浏览器画面 + 右侧原生 DevTools（F12 同款，支持复制 cURL / Python）">' +
-                    '开发者工具</button>' +
-                    '<button class="lk" onclick="openQuiet()"' +
-                    ' title="打开低暴露抓包：只订阅 Network 域，不启用 Runtime / Console，附带暴露度体检">' +
-                    '低暴露抓包</button>';
+                const toolLinkDefs = [
+                    { label: "复制浏览器 WS", tip: "读取版本信息并复制浏览器级 webSocketDebuggerUrl，脚本连接常用",
+                      fn: "copyBrowserWs()" },
+                    { label: "复制当前页 WS", tip: "复制当前选中标签的页面级 webSocketDebuggerUrl，操作具体页面用",
+                      fn: "copyCurrentPageWs()" },
+                    { label: "Python 代码", tip: "打开脚本代码生成面板：pydoll / websocket-client / Playwright / nodriver / DrissionPage，自动附带 API_KEY",
+                      fn: "openSnippet()" },
+                    { label: "开发者工具", tip: "打开同屏开发者工具：左侧浏览器画面 + 右侧原生 DevTools（F12 同款，支持复制 cURL / Python）",
+                      fn: "openDev()" },
+                    { label: "低暴露抓包", tip: "打开低暴露抓包：只订阅 Network 域，不启用 Runtime / Console，附带暴露度体检",
+                      fn: "openQuiet()" },
+                ];
+                const toolLinks = toolLinkDefs.map(l =>
+                    '<button class="lk" onclick="' + l.fn + '"' + i18nA(l.label, l.tip) + '>' +
+                    esc(l.label) + '</button>'
+                ).join('');
                 const linksHtml = '<div class="detail-links">' +
-                    '<span class="lk-group"><span class="lk-label">CDP 端点</span>' + endpointLinks + '</span>' +
-                    '<span class="lk-group"><span class="lk-label">工具</span>' + toolLinks + '</span>' +
+                    '<span class="lk-group"><span class="lk-label"' + i18nA("CDP 端点") + '>CDP 端点</span>' + endpointLinks + '</span>' +
+                    '<span class="lk-group"><span class="lk-label"' + i18nA("工具") + '>工具</span>' + toolLinks + '</span>' +
                     '</div>';
                 // 手机端默认收起 CDP 端点与工具链接，画面区不被挤到首屏外；点「端点与工具」再展开。
                 // 桌面端 CSS 隐藏该按钮、始终全展开。
@@ -685,16 +710,18 @@
                                   '<span class="sid sid-short">' + esc(sel.sid.slice(0, 8)) + '</span>'
                                 : '<span class="sid">' + esc(sel.sid.slice(0, 8)) + '</span>') +
                             '<button class="lk meta-edit-btn" onclick="openMetaEdit(' + jsArg(sel.sid) + ')"' +
-                                ' title="修改实例的显示名与备注">重命名</button>' +
+                                i18nA("重命名", "修改实例的显示名与备注") + '>重命名</button>' +
                             statusBadge(sel) + kernelBadge(sel) + profileBadge(sel) +
                         '</span>' +
                         '<span class="detail-connection">' +
-                            '<span class="kv">' + (cdpProxyFull ? "CDP(域名)" : "CDP") +
+                            '<span class="kv"><span' + i18nA(cdpProxyFull ? "CDP(域名)" : "CDP") + '>' +
+                                (cdpProxyFull ? "CDP(域名)" : "CDP") + '</span>' +
                                 ' <b id="cdpVal">' + esc(cdp) + '</b>' +
-                                '<button class="copy" onclick="copyCdp(\'domain\')">复制</button></span>' +
+                                '<button class="copy" onclick="copyCdp(\'domain\')"' + i18nA("复制") + '>复制</button></span>' +
                             (cdpProxyFull && cdpDirectFull
-                                ? '<span class="kv">CDP(直连) <b>' + esc(sel.cdp_addr || cdpDirectFull) + '</b>' +
-                                    '<button class="copy" onclick="copyCdp(\'direct\')">复制</button></span>'
+                                ? '<span class="kv"><span' + i18nA("CDP(直连)") + '>CDP(直连)</span>' +
+                                    ' <b>' + esc(sel.cdp_addr || cdpDirectFull) + '</b>' +
+                                    '<button class="copy" onclick="copyCdp(\'direct\')"' + i18nA("复制") + '>复制</button></span>'
                                 : '') +
                         '</span>' +
                         '<span class="spacer"></span>' +
@@ -702,17 +729,20 @@
                         // 只留一个画面按钮：文字与点击都跟当前模式走（VNC / 抓屏），不再有下拉。
                         (mode === CDMP_CONST.PREVIEW_VNC && vncUrl(sel)
                             ? '<button class="btn-mini" onclick="openVncPage()"' +
-                                ' title="在新窗口打开该实例的 VNC 画面">VNC画面 ↗</button>'
+                                i18nA("VNC画面 ↗", "在新窗口打开该实例的 VNC 画面") + '>VNC画面 ↗</button>'
                             : '<button class="btn-mini" onclick="openCastPage()"' +
-                                ' title="在新窗口打开该实例的抓屏画面">抓屏画面 ↗</button>') +
+                                i18nA("抓屏画面 ↗", "在新窗口打开该实例的抓屏画面") + '>抓屏画面 ↗</button>') +
                         '<button class="btn-mini detail-more-btn" onclick="toggleDetailMore()"' +
                             ' aria-expanded="' + (detailMoreOpen ? "true" : "false") + '"' +
-                            ' title="展开/收起 CDP 地址、画质、抓屏方式与端点工具">' +
+                            i18nA(detailMoreOpen ? "收起详情" : "展开详情", "展开/收起 CDP 地址、画质、抓屏方式与端点工具") + '>' +
                             (detailMoreOpen ? "收起详情" : "展开详情") + '</button>' +
-                        '<button class="btn-danger" onclick="stop(' + jsArg(sel.sid) + ')">停止</button>' +
+                        '<button class="btn-danger" onclick="stop(' + jsArg(sel.sid) + ')"' + i18nA("停止") + '>停止</button>' +
                     '</div>' +
                     ((pinfo || vncInfo || noteInfo || tzInfo) ? '<div class="detail-meta">' + pinfo + vncInfo + noteInfo + tzInfo + '</div>' : '') +
                     linksHtml;
+                // 详情栏整体在 data-i18n-raw 里，重绘后同步翻译显式标记的静态文案
+                // （不等 MutationObserver 微任务，也保证测试里 render 后立即可见）。
+                if (typeof i18nWalk === "function") i18nWalk($("detail"));
             }
 
             // 右侧日志抽屉与画面并存：开关决定抽屉是否滑出，画面区独立按实例状态渲染。

@@ -1775,11 +1775,11 @@ class PanelEcoAndShareTests(unittest.TestCase):
         # VNC 直达与 noVNC 画面两个链接已删，入口由随模式变化的画面按钮承担。
         for token in (
             'class="detail-links"',
-            '{ label: "版本信息", url: versionUrl',
+            '{ label: "版本信息 ↗", url: versionUrl',
             'cdpRoot + "/json/list"',
             'cdpRoot + "/json/protocol"',
             "chromedevtools.github.io/devtools-protocol",
-            'onclick="copyBrowserWs()"',
+            'fn: "copyBrowserWs()"',
             "async function copyBrowserWs()",
             "data.webSocketDebuggerUrl",
         ):
@@ -1842,7 +1842,7 @@ class PanelEcoAndShareTests(unittest.TestCase):
             "from DrissionPage import Chromium",
             # WS 自动附 key：修复用现成的 keyQuery，不再有未定义的 withKey
             "$(\"snippetWs\").value = keyQuery(ws)",
-            "onclick=\"openSnippet()\"", "oninput=\"renderSnippetCode()\"",
+            "fn: \"openSnippet()\"", "oninput=\"renderSnippetCode()\"",
         ):
             self.assertIn(token, self.src)
 
@@ -2221,7 +2221,7 @@ class ExtendedFeaturesTests(unittest.TestCase):
         self.assertIn('proxy: ($("createProxy")', s)
         # 自研面板已移除；开发者工具入口为 detail 栏按钮 + D 键，打开同屏整合页 /devtools
         # （内部仍是原生 DevTools）。openNativeDevTools 保留供直链/兼容调用。
-        self.assertIn('onclick="openDev()"', s)
+        self.assertIn('fn: "openDev()"', s)
         self.assertIn('"/devtools?sid="', s)
         self.assertIn("function openNativeDevTools()", s)
         self.assertNotIn('id="devToolsFrame"', s)

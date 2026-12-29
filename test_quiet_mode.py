@@ -207,8 +207,8 @@ class QuietPageStaticContractTests(unittest.TestCase):
         """主面板新增并列入口 openQuiet，原有 openDev 一字不动。"""
         tools = (ROOT / "app" / "static" / "js" / "05-tools.js").read_text(encoding="utf-8")
         boot = (ROOT / "app" / "static" / "js" / "06-boot.js").read_text(encoding="utf-8")
-        self.assertIn('onclick="openQuiet()"', tools)
-        self.assertIn('onclick="openDev()"', tools)
+        self.assertIn('fn: "openQuiet()"', tools)
+        self.assertIn('fn: "openDev()"', tools)
         self.assertIn("async function openQuiet()", boot)
         self.assertIn('"/quiet?sid="', boot)
         self.assertIn("async function openDev()", boot)

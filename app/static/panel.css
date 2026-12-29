@@ -1448,6 +1448,8 @@
             .toolbar { gap: 4px; }
             .toolbar .btn-icon { padding: 5px 9px; font-size: 12px; gap: 4px; }
             .toolbar .switch-wrap { font-size: 12px; }
+            /* 手机端工具菜单放宽（原 186px 仅够短词，长译名被挤成多行 / 搜索框过窄） */
+            .tool-menu { width: min(300px, calc(100vw - 16px)); min-width: 0; }
 
             /* 手机详情栏：默认只留实例身份与「停止 / 展开详情」，CDP 地址、画质、
                抓屏方式与端点链接全部收进按钮里，画面区不再被十几行次要信息挤到首屏之外。 */

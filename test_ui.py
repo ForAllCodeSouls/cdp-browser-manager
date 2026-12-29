@@ -59,7 +59,7 @@ class DetailTests(unittest.TestCase):
 
     def test_link_groups(self):
         self.assertIn("CDP 端点", JS)
-        self.assertIn("<span class=\"lk-label\">工具</span>", JS)
+        self.assertIn("i18nA(\"工具\")", JS)
         self.assertIn("class=\"lk-group\"", JS)
 
 
@@ -170,7 +170,7 @@ class DevToolsDrawerTests(unittest.TestCase):
         self.assertIn("await devResolveTid()", open_dev)
         self.assertNotIn("await openNativeDevTools();", open_dev)
         self.assertNotIn('switchSideView("dev")', open_dev)
-        self.assertIn('onclick="openDev()"', INDEX)
+        self.assertIn('fn: "openDev()"', INDEX)
 
     def test_enhance_drawer_is_alias(self):
         # 兼容旧调用：openEnhanceDrawer 现在等价于 openDev

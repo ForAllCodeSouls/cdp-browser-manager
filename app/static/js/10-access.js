@@ -106,9 +106,22 @@
             if (typeof i18nWalk === "function") i18nWalk(el);
             el.className = "badge role-badge role-" + role;
             const kind = authInfo && AUTH_KIND_LABELS[authInfo.kind];
-            el.title = "当前凭据角色：" + label +
-                (role === "viewer" ? "（只读，写操作已禁用）" : "") +
-                (kind ? " · 凭据来源：" + kind : "");
+            // 悬浮提示是拼接串（角色 + 来源），字典按整句查不到，按当前语言直接拼。
+            // 角色名与来源名本身仍在词典里（管理员 / API 密钥 等），走 i18nLookup。
+            const tr = (s) => (typeof i18nLookup === "function" && i18nLookup(s)) || s;
+            if (typeof currentLang !== "undefined" && currentLang === CDMP_CONST.LANG_EN) {
+                el.title = "Credential role: " + tr(label) +
+                    (role === "viewer" ? " (read-only, writes disabled)" : "") +
+                    (kind ? " · Source: " + tr(kind) : "");
+            } else if (typeof currentLang !== "undefined" && currentLang === CDMP_CONST.LANG_JA) {
+                el.title = "認証ロール：" + tr(label) +
+                    (role === "viewer" ? "（読み取り専用、書き込み無効）" : "") +
+                    (kind ? " · 認証方法：" + tr(kind) : "");
+            } else {
+                el.title = "当前凭据角色：" + label +
+                    (role === "viewer" ? "（只读，写操作已禁用）" : "") +
+                    (kind ? " · 凭据来源：" + kind : "");
+            }
             el.style.display = "";
             if (role === "viewer") document.body.classList.add("role-viewer");
             else document.body.classList.remove("role-viewer");
