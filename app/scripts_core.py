@@ -30,8 +30,9 @@ else:
 # M-46：显式依赖边界（详见 deps.py）。
 REQUIRED_DEPS = (
     "ALLOWED_CDP_DOMAINS", "ALLOWED_CDP_METHODS", "INJECTIONS", "LOCK", "WATCHERS",
-    "audit", "cdp_command", "cdp_http", "container_ip_by_id", "get_instance",
-    "log", "run_in_threadpool", "store_load", "store_save", "valid_target_id",
+    "audit", "cdp_command", "cdp_http", "container_ip_by_id", "container_ip_for_sid",
+    "get_instance", "log", "run_in_threadpool", "store_load", "store_save",
+    "valid_target_id",
 )
 
 
@@ -116,6 +117,137 @@ def cdp_ws_call(url: str, method: str, params: dict = None,
             pass
 
 
+# ===========================================================================
+# 页面级常驻 CDP 会话（new_document 注入专用）
+#
+# Page.addScriptToEvaluateOnNewDocument 的注册与 identifier 都绑定在「注册它的
+# 那条 WebSocket 连接」上：连接一关注册随即失效（真实 Chrome 实测：换一条连接
+# 撤销报 `Script not found`，脚本也不再随后续导航执行）。所以 new_document 注入
+# 必须复用常驻连接，撤销时回到同一条连接 remove —— 不能走每次新建连接的
+# cdp_command，否则注入「看起来成功」实际从未生效、撤销必然 502。
+# ===========================================================================
+class _CdpError(RuntimeError):
+    """CDP 协议层返回的 error（会话本身仍可用），与连接断开区分开。"""
+
+
+class _InjectSession:
+    """单条页面级 WS 连接上的串行 CDP 调用。"""
+
+    def __init__(self, url: str):
+        import websocket as ws_client
+
+        self.ws = ws_client.create_connection(url, timeout=6, suppress_origin=True)
+        self.lock = threading.Lock()
+        self.seq = 0
+
+    def alive(self) -> bool:
+        return bool(getattr(self.ws, "connected", False))
+
+    def call(self, method: str, params: dict = None, timeout: float = 6) -> dict:
+        import websocket as ws_client
+
+        with self.lock:
+            self.seq += 1
+            call_id = self.seq
+            try:
+                self.ws.send(json.dumps({
+                    "id": call_id, "method": method, "params": params or {},
+                }))
+            except Exception as e:
+                raise RuntimeError(f"CDP 会话已断开: {e}")
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                try:
+                    raw = self.ws.recv()
+                except ws_client.WebSocketTimeoutException:
+                    continue
+                except Exception as e:
+                    raise RuntimeError(f"CDP 会话已断开: {e}")
+                try:
+                    msg = json.loads(raw)
+                except Exception:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("id") == call_id:
+                    if "error" in msg:
+                        raise _CdpError(str(msg["error"]))
+                    return msg.get("result", {})
+            raise RuntimeError("CDP 命令响应超时")
+
+    def close(self):
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+
+
+_INJECT_SESSIONS = {}  # (sid, tid) -> _InjectSession
+_INJECT_SESSIONS_LOCK = threading.Lock()
+
+
+def _page_ws_url(sid: str, tid: str) -> str:
+    if not _m().valid_target_id(tid):
+        raise ValueError("非法的标签 ID")
+    item = _m().get_instance(sid)
+    ip = _m().container_ip_for_sid(item.get("sid") or sid, item)
+    if not ip:
+        raise RuntimeError("容器网络未就绪")
+    return f"ws://{ip}:9222/devtools/page/{tid}"
+
+
+def _get_inject_session(sid: str, tid: str) -> _InjectSession:
+    key = (sid, tid)
+    with _INJECT_SESSIONS_LOCK:
+        sess = _INJECT_SESSIONS.get(key)
+        if sess is not None and not sess.alive():
+            _INJECT_SESSIONS.pop(key, None)
+            sess.close()
+            sess = None
+        if sess is None:
+            sess = _InjectSession(_page_ws_url(sid, tid))
+            _INJECT_SESSIONS[key] = sess
+        return sess
+
+
+def _drop_inject_session(sid: str, tid: str, sess: _InjectSession = None) -> None:
+    key = (sid, tid)
+    with _INJECT_SESSIONS_LOCK:
+        cur = _INJECT_SESSIONS.get(key)
+        if cur is not None and (sess is None or cur is sess):
+            _INJECT_SESSIONS.pop(key, None)
+            cur.close()
+
+
+def close_inject_sessions(sid: str = None) -> int:
+    """关闭常驻注入会话（实例销毁时调用；不传 sid 则全部关闭）。"""
+    with _INJECT_SESSIONS_LOCK:
+        keys = [k for k in _INJECT_SESSIONS if sid is None or k[0] == sid]
+        sessions = [_INJECT_SESSIONS.pop(k) for k in keys]
+    for sess in sessions:
+        sess.close()
+    return len(sessions)
+
+
+def inject_session_call(sid: str, tid: str, method: str, params: dict = None) -> dict:
+    """在常驻页面会话上执行 CDP 命令；仅连接类失败时换新连接重试一次。
+
+    CDP 业务错误（_CdpError，如 `Script not found`）原样抛出，不重试：
+    新连接上结果只会一样，还会连带丢掉旧会话里已注册的脚本。
+    """
+    last = None
+    for _attempt in range(2):
+        sess = _get_inject_session(sid, tid)
+        try:
+            return sess.call(method, params)
+        except _CdpError:
+            raise
+        except Exception as e:
+            last = e
+            _drop_inject_session(sid, tid, sess)
+    raise last
+
+
 def apply_inject_script(sid: str, tid: str, script: dict, mode: str) -> dict:
     if script.get("kind") == "cdp":
         method = str(script.get("method") or "")
@@ -128,7 +260,8 @@ def apply_inject_script(sid: str, tid: str, script: dict, mode: str) -> dict:
     if not source.strip():
         raise RuntimeError("脚本内容为空")
     if mode == "new_document":
-        result = _m().cdp_command(
+        # 注册绑定在连接上：必须走常驻会话，撤销才能在同一条连接上找到 identifier
+        result = inject_session_call(
             sid, tid, "Page.addScriptToEvaluateOnNewDocument", {"source": source}
         )
         # result 正常是对象；代理/桩返回标量时 .get 会 AttributeError → 500
@@ -420,20 +553,28 @@ async def api_injections_delete(sid: str, injection_id: str):
                     if isinstance(r, dict) and r.get("id") == injection_id), None)
     if not rec:
         raise HTTPException(status_code=404, detail="注入记录不存在")
+    already_gone = False
     if rec.get("identifier") and rec.get("tid"):
         try:
             await _m().run_in_threadpool(
-                _m().cdp_command, sid, rec["tid"],
+                inject_session_call, sid, rec["tid"],
                 "Page.removeScriptToEvaluateOnNewDocument",
                 {"identifier": rec["identifier"]},
             )
+        except HTTPException:
+            raise
         except Exception as e:
-            raise HTTPException(status_code=502, detail="撤销注入失败: " + str(e)[:200])
+            # 常驻会话曾断开重建 / 标签已关闭时，原注册已随旧连接一起失效，
+            # 「脚本不再生效」这一目标状态已经达成：清掉残留记录即可，不报 502。
+            if "Script not found" in str(e):
+                already_gone = True
+            else:
+                raise HTTPException(status_code=502, detail="撤销注入失败: " + str(e)[:200])
     with _m().LOCK:
         _m().INJECTIONS[sid] = [r for r in _m().INJECTIONS.get(sid, [])
                                 if not isinstance(r, dict) or r.get("id") != injection_id]
     _m().audit("scripts_inject_undo", sid=sid, detail=injection_id)
-    return {"ok": True}
+    return {"ok": True} if not already_gone else {"ok": True, "already_gone": True}
 
 
 async def api_inject_watch_start(sid: str, request: Request):

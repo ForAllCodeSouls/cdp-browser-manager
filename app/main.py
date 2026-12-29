@@ -2912,6 +2912,11 @@ def _forget_instance_runtime(sid: str, item: dict | None, *,
         stop_inject_watcher(sid)
     except Exception as e:
         _note_swallowed(f"{where}.stop_inject_watcher", e)
+    try:
+        # 常驻注入会话的宿主容器没了就关掉连接，避免页级 WS 悬空累积。
+        close_inject_sessions(sid)
+    except Exception as e:
+        _note_swallowed(f"{where}.close_inject_sessions", e)
     with LOCK:
         INJECTIONS.pop(sid, None)
     with _STORE_LOCK:
