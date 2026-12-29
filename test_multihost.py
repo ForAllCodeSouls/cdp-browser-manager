@@ -1268,7 +1268,8 @@ class PanelUiStateTests(unittest.TestCase):
 
     def test_create_and_stop_icons_moved_into_group_heads(self):
         g = self.src.index("const groupBtns = (key, name) =>")
-        gseg = self.src[g:g + 900]
+        # 第 13 轮起按钮带 data-i18n-title / data-i18n-aria-label 显式语言标记，代码变长，窗口相应放宽
+        gseg = self.src[g:g + 1800]
         for token in ('data-grp-action="create"', 'data-grp-action="stop"',
                       "openCreate(\\'' + key + '\\')", "openStopDialog(\\'' + key + '\\')",
                       '#i-plus', '#i-stop'):

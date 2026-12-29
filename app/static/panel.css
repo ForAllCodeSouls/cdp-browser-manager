@@ -662,7 +662,18 @@
         /* 靠近屏幕底部/左缘时由 toggleToolMenu 加上 up / left 类自动避让 */
         .tool-menu.up { top: auto; bottom: calc(100% + 6px); }
         .tool-menu.left { right: auto; left: 0; }
-        .tool-menu { max-height: calc(100vh - 76px); overflow-y: auto; }
+        .tool-menu { max-height: calc(100vh - 76px); overflow-y: auto; max-width: calc(100vw - 16px); }
+        /* 工具菜单搜索框：吸顶在菜单内，滚动长列表时始终可输入 */
+        .tool-menu-search { position: sticky; top: -8px; z-index: 2; display: flex; align-items: center; gap: 6px;
+            margin: -8px -8px 6px; padding: 8px; background: var(--surface);
+            border-bottom: 1px solid var(--border-soft); border-radius: var(--radius-lg) var(--radius-lg) 0 0; }
+        .tool-menu-search .ico { width: 14px; height: 14px; color: var(--muted); flex: none; margin-left: 2px; }
+        .tool-menu-search input { flex: 1; min-width: 0; width: 100%; padding: 5px 8px; font: inherit; font-size: 12.5px;
+            color: var(--text); background: var(--surface-2); border: 1px solid var(--border);
+            border-radius: var(--radius-sm); outline: none; }
+        .tool-menu-search input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+        .tool-empty { padding: 10px 10px 12px; font-size: 12px; color: var(--muted); text-align: center; }
+        .tool-empty[hidden] { display: none; }
         .tool-group + .tool-group { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border-soft); }
         .tool-group-title { font-size: 10px; color: var(--muted); letter-spacing: 1px;
             padding: 4px 10px 5px; font-weight: 600; text-transform: uppercase; }
@@ -1107,6 +1118,18 @@
         }
         .log-view-title { color: var(--text); white-space: nowrap; }
         .log-view-actions { display: inline-flex; gap: 8px; align-items: center; font-weight: 400; }
+        /* 日志过滤框：按关键字筛行，右侧 × 一键清空 */
+        .log-filter { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; padding: 8px 14px;
+            border-bottom: 1px solid var(--border); background: var(--surface); }
+        .log-filter input { flex: 1; min-width: 0; padding: 5px 9px; font: inherit; font-size: 12px;
+            color: var(--text); background: var(--surface-2); border: 1px solid var(--border);
+            border-radius: var(--radius-sm); outline: none; }
+        .log-filter input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+        .log-filter button { flex: none; width: 24px; height: 24px; padding: 0; border: 1px solid var(--border);
+            border-radius: var(--radius-sm); background: var(--surface-2); color: var(--muted);
+            line-height: 1; font-size: 14px; }
+        .log-filter button:hover { color: var(--text); border-color: var(--accent); }
+        .log-filter button[hidden] { display: none; }
         .log-info {
             flex: 0 0 auto;
             padding: 7px 14px;

@@ -158,7 +158,10 @@ class FrontendTests(unittest.TestCase):
     def test_uses_existing_helpers(self):
         for fn in ("function ask(", "function esc(", "function jsArg(", "async function api("):
             self.assertIn(fn, INDEX, fn)
-        self.assertNotIn("function closeToolMenu", INDEX)
+        # 注入弹窗走自己的 closeInject 关闭；原先这里断言「不存在 closeToolMenu」是防止
+        # 注入弹窗自造一个名字相近的关闭函数。第 13 轮工具菜单本身新增了 closeToolMenu()
+        # （收起 .tool-menu 下拉），与注入无关，因此改为确认注入弹窗的关闭函数仍在。
+        self.assertIn("function closeInject()", INDEX)
 
     def test_remote_script_library(self):
         self.assertIn("function injectScriptsUrl()", INDEX)

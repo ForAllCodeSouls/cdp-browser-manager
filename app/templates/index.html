@@ -164,6 +164,13 @@
             <div class="tool-more" id="toolMore">
                 <button class="btn-icon" onclick="toggleToolMenu()" title="更多工具：自动化 / 运维治理 / 录制 / 界面"><svg class="ico"><use href="#i-grid"/></svg><span>工具</span></button>
                 <div class="tool-menu" id="toolMenu">
+                    <div class="tool-menu-search">
+                        <svg class="ico"><use href="#i-search"/></svg>
+                        <input id="toolMenuSearch" type="text" placeholder="搜索工具…" aria-label="搜索工具"
+                               autocomplete="off" spellcheck="false" oninput="filterToolMenu(this.value)"
+                               onkeydown="if(event.key==='Enter'){event.preventDefault();selectFirstTool();}">
+                    </div>
+                    <div class="tool-empty" id="toolMenuEmpty" hidden>没有匹配的工具</div>
                     <div class="tool-group">
                         <div class="tool-group-title">自动化</div>
                         <button onclick="openBatch()"><svg class="ico"><use href="#i-stack"/></svg>批量执行</button>
@@ -273,6 +280,11 @@
                                     <button onclick="copyLogs()" title="复制当前日志到剪贴板">复制</button>
                                     <button onclick="loadLogs(true)">刷新</button>
                                 </span>
+                            </div>
+                            <div class="log-filter">
+                                <input id="logFilter" type="text" placeholder="过滤日志：输入关键字" aria-label="过滤日志"
+                                       autocomplete="off" spellcheck="false" oninput="setLogFilter(this.value)">
+                                <button id="logFilterClear" onclick="setLogFilter('')" title="清除过滤" hidden>×</button>
                             </div>
                             <div class="log-info" id="logInfo">全局 · manager</div>
                             <div class="log-swallowed" id="logSwallowed" hidden></div>

@@ -1,25 +1,118 @@
         // ===================================================================
         // 扩展功能：开发者工具 / 批量执行 / 脚本库 / 模板 / 定时任务 / 审计 / 监控
         // ===================================================================
-        // 工具菜单：打开后按视口边界自动避让（底部不够向上展开，左侧不够改为左对齐）
+        // 工具菜单：约 30 项分 5 组，装在可滚动面板里。
+        // 1) 开合与定位：按视口剩余空间决定向下/向上展开，并把 max-height 限制到该侧
+        //    可用高度——手机上菜单比屏幕高，旧逻辑「放不下就翻到上方」会把菜单顶出视口。
+        // 2) 搜索过滤：吸顶输入框，按中文原文或当前译文匹配，回车打开第一项。
+        // 3) 选中任一工具后菜单立即收起（弹窗在菜单之上，菜单不该留在背后），Esc 也能关。
+        function closeToolMenu() {
+            const m = $("toolMenu");
+            if (!m) return;
+            m.classList.remove("open", "up", "left");
+            m.style.maxHeight = "";
+            m.style.left = "";
+            m.style.right = "";
+            const inp = $("toolMenuSearch");
+            if (inp) inp.value = "";
+            filterToolMenu("");
+        }
+        function positionToolMenu() {
+            const m = $("toolMenu"), wrap = $("toolMore");
+            if (!m || !wrap || !m.classList.contains("open")) return;
+            const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+            const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+            if (!vw || !vh) return;
+            const btn = wrap.querySelector("button") || wrap;
+            const br = btn.getBoundingClientRect();
+            // 先清掉上一轮的限高/方向，量出内容自然高度
+            m.classList.remove("up");
+            m.style.maxHeight = "";
+            m.style.left = "";
+            m.style.right = "";
+            const natural = m.offsetHeight || 0;
+            const below = vh - br.bottom - 12;
+            const above = br.top - 12;
+            // 默认向下展开；只有下方放不下且上方更宽裕时才向上翻
+            const useUp = natural > below && above > below;
+            if (useUp) m.classList.add("up");
+            if (natural > 0) {
+                const room = Math.max(120, useUp ? above : below);
+                m.style.maxHeight = Math.min(natural, room) + "px";
+            }
+            // 水平避让：默认右对齐触发按钮，贴到视口边缘时用内联偏移夹回 8px 边距内
+            const wr = wrap.getBoundingClientRect();
+            let r = m.getBoundingClientRect();
+            if (r.left < 8) {
+                m.style.left = Math.round(8 - wr.left) + "px";
+                m.style.right = "auto";
+            }
+            r = m.getBoundingClientRect();
+            if (r.right > vw - 8) {
+                m.style.right = Math.round(8 - (vw - wr.right)) + "px";
+                m.style.left = "auto";
+            }
+        }
+        // 工具项的中文原文（i18n 切换语言后 textContent 变成译文，原文存在 _i18nText 里）
+        function toolOriginalText(btn) {
+            let s = "";
+            Array.prototype.forEach.call(btn.childNodes, function (n) {
+                if (n.nodeType === 3) {
+                    s += (typeof _i18nText !== "undefined" && _i18nText.has(n)) ? _i18nText.get(n) : n.nodeValue;
+                }
+            });
+            return s;
+        }
+        function filterToolMenu(q) {
+            const m = $("toolMenu");
+            if (!m) return;
+            const kw = String(q || "").trim().toLowerCase();
+            let total = 0;
+            Array.prototype.forEach.call(m.querySelectorAll(".tool-group"), function (g) {
+                let shown = 0;
+                Array.prototype.forEach.call(g.querySelectorAll("button"), function (b) {
+                    const hay = (toolOriginalText(b) + " " + b.textContent).toLowerCase();
+                    const hit = !kw || hay.indexOf(kw) !== -1;
+                    b.style.display = hit ? "" : "none";
+                    if (hit) shown++;
+                });
+                g.style.display = shown ? "" : "none";
+                total += shown;
+            });
+            const empty = $("toolMenuEmpty");
+            if (empty) empty.hidden = total > 0;
+        }
+        function selectFirstTool() {
+            const m = $("toolMenu");
+            if (!m) return;
+            const first = Array.prototype.filter.call(
+                m.querySelectorAll(".tool-group button"), b => b.style.display !== "none")[0];
+            if (first) first.click();
+        }
         function toggleToolMenu() {
             const m = $("toolMenu");
             if (!m) return;
-            if (m.classList.contains("open")) { m.classList.remove("open"); return; }
+            if (m.classList.contains("open")) { closeToolMenu(); return; }
             m.classList.remove("up", "left");
             m.classList.add("open");
-            try {
-                const r = m.getBoundingClientRect();
-                const vw = window.innerWidth || document.documentElement.clientWidth;
-                const vh = window.innerHeight || document.documentElement.clientHeight;
-                if (r.bottom > vh - 8) m.classList.add("up");
-                if (r.left < 8) m.classList.add("left");
-            } catch (e) {}
+            const inp = $("toolMenuSearch");
+            if (inp) inp.value = "";
+            filterToolMenu("");
+            positionToolMenu();
+            // 桌面端打开即聚焦搜索框可直接输入；手机端不自动聚焦，避免软键盘顶起遮挡菜单
+            const narrow = !!(window.matchMedia && !window.matchMedia("(min-width: 641px)").matches);
+            if (inp && !narrow) {
+                try { inp.focus(); } catch (e) {}
+            }
         }
         document.addEventListener("click", e => {
             const m = $("toolMenu"), wrap = $("toolMore");
-            if (m && wrap && !wrap.contains(e.target)) m.classList.remove("open");
+            if (!m || !wrap || !m.classList.contains("open")) return;
+            const t = e.target;
+            if (t && t.closest && t.closest("#toolMenu button")) { closeToolMenu(); return; }
+            if (!wrap.contains(t)) closeToolMenu();
         });
+        window.addEventListener("resize", function () { positionToolMenu(); });
 
         // ---- 开发者工具：打开同屏整合页（/devtools），左侧画面 + 右侧原生 DevTools ----
         // 该页是套皮壳，内部仍是 CDP 原生 DevTools，本体不改；「开发者工具」按钮与 D 键
@@ -710,6 +803,15 @@
                     const top = openMasks[openMasks.length - 1];
                     const close = MASK_CLOSE[top.id];
                     if (close) close(); else top.classList.remove("open");
+                    return;
+                }
+                // 没有弹窗时 Esc 收起工具菜单，焦点还给「工具」按钮
+                const tm = $("toolMenu");
+                if (tm && tm.classList.contains("open")) {
+                    e.preventDefault();
+                    closeToolMenu();
+                    const tb = $("toolMore") && $("toolMore").querySelector("button");
+                    if (tb) { try { tb.focus(); } catch (err) {} }
                     return;
                 }
             }

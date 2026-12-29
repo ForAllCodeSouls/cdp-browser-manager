@@ -101,6 +101,17 @@
                 if (node.getAttribute("title") !== title) node.setAttribute("title", title);
                 _i18nAttr.set(node, store);
             }
+            // 图标按钮的 aria-label 同样按显式 key 翻译（无可见文字，读屏依赖它）
+            const ariaKey = node.getAttribute("data-i18n-aria-label");
+            if (ariaKey) {
+                const store = _i18nAttr.get(node) || {};
+                const rawAria = store._explicitAria !== undefined
+                    ? store._explicitAria : node.getAttribute("aria-label");
+                store._explicitAria = rawAria;
+                const aria = currentLang === CDMP_CONST.LANG_ZH ? rawAria : (i18nLookup(ariaKey) || rawAria);
+                if (node.getAttribute("aria-label") !== aria) node.setAttribute("aria-label", aria);
+                _i18nAttr.set(node, store);
+            }
         }
         function i18nWalk(node) {
             if (!node) return;
@@ -112,7 +123,8 @@
             } else if (node.nodeType === 1) {
                 // 显式标记优先：静态项按指定 key 翻译，不再按自身文本猜字典 key。
                 if (node.hasAttribute && (node.hasAttribute("data-i18n")
-                    || node.hasAttribute("data-i18n-title"))) {
+                    || node.hasAttribute("data-i18n-title")
+                    || node.hasAttribute("data-i18n-aria-label"))) {
                     applyExplicit(node);
                     return;
                 }
@@ -121,7 +133,7 @@
                 // 容器内显式标记的静态项仍由上面的分支按需翻译。
                 if (node.hasAttribute && node.hasAttribute("data-i18n-raw")) {
                     Array.prototype.forEach.call(
-                        node.querySelectorAll("[data-i18n],[data-i18n-title]"), applyExplicit);
+                        node.querySelectorAll("[data-i18n],[data-i18n-title],[data-i18n-aria-label]"), applyExplicit);
                     return;
                 }
                 ["title", "placeholder"].forEach(function (attr) {
@@ -165,9 +177,17 @@
                 muts.forEach(function (m) {
                     if (m.type === "childList") {
                         Array.prototype.forEach.call(m.addedNodes, function (n) {
-                            const explicit = n.nodeType === 1 && n.hasAttribute
-                                && (n.hasAttribute("data-i18n") || n.hasAttribute("data-i18n-title"));
-                            if (!explicit && insideRawContainer(n)) return;
+                            // data-i18n-raw 容器内的新增节点整体不翻译（运行时数据），
+                            // 但其中带 data-i18n* 显式标记的静态项仍要按当前语言翻译。
+                            if (n.nodeType === 1 && insideRawContainer(n)) {
+                                if (n.hasAttribute("data-i18n") || n.hasAttribute("data-i18n-title")
+                                    || n.hasAttribute("data-i18n-aria-label")) {
+                                    applyExplicit(n);
+                                }
+                                Array.prototype.forEach.call(
+                                    n.querySelectorAll("[data-i18n],[data-i18n-title],[data-i18n-aria-label]"), applyExplicit);
+                                return;
+                            }
                             i18nWalk(n);
                         });
                         changed = true;

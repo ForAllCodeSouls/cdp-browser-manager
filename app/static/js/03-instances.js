@@ -638,32 +638,36 @@
         }
 
         function statusBadge(i) {
+            // 徽标文案是静态文案（非用户数据），带 data-i18n 显式标记：在 data-i18n-raw 的
+            // 实例列表容器里也能按当前语言翻译。
             if (i.status === CDMP_CONST.STATUS_RUNNING) {
-                if (i.cdp_ready === true) return '<span class="badge running">CDP 已就绪</span>';
+                if (i.cdp_ready === true) return '<span class="badge running" data-i18n="CDP 已就绪">CDP 已就绪</span>';
                 if (i.cdp_ready === false) {
                     // 刚创建的实例给 20 秒启动窗口，显示「启动中」而非「未响应」。
                     const age = i.created_at ? (Date.now() / 1000 - i.created_at) : 999;
-                    if (age < 20) return '<span class="badge pending">启动中…</span>';
-                    return '<span class="badge stopped">CDP 未响应</span>';
+                    if (age < 20) return '<span class="badge pending" data-i18n="启动中…">启动中…</span>';
+                    return '<span class="badge stopped" data-i18n="CDP 未响应">CDP 未响应</span>';
                 }
-                return '<span class="badge pending">检测中</span>';
+                return '<span class="badge pending" data-i18n="检测中">检测中</span>';
             }
-            if (i.status === "exited" || i.status === "dead") return '<span class="badge stopped">已停止</span>';
+            if (i.status === "exited" || i.status === "dead") {
+                return '<span class="badge stopped" data-i18n="已停止">已停止</span>';
+            }
             return '<span class="badge pending">' + esc(i.status || "未知") + '</span>';
         }
 
         function profileBadge(i) {
             if (i.profile_mode === "persistent") {
-                return '<span class="badge persist" title="' + esc(i.profile_name) + '">持久目录</span>';
+                return '<span class="badge persist" title="' + esc(i.profile_name) + '" data-i18n="持久目录">持久目录</span>';
             }
-            return '<span class="badge temp">临时目录</span>';
+            return '<span class="badge temp" data-i18n="临时目录">临时目录</span>';
         }
 
         function kernelBadge(i) {
             let html;
-            if (i.browser_mode === "headless") html = '<span class="badge headless">老无头</span>';
-            else if (i.browser_mode === "headless-new") html = '<span class="badge headless">新无头</span>';
-            else html = '<span class="badge full">完整内核</span>';
+            if (i.browser_mode === "headless") html = '<span class="badge headless" data-i18n="老无头">老无头</span>';
+            else if (i.browser_mode === "headless-new") html = '<span class="badge headless" data-i18n="新无头">新无头</span>';
+            else html = '<span class="badge full" data-i18n="完整内核">完整内核</span>';
             // 只有非默认启动器才多挂一个徽章：多数实例仍是 chrome 直接启动，不占视觉。
             if (i.browser_launcher === "pydoll") {
                 html += '<span class="badge pydoll" title="容器内由 pydoll 启动浏览器：' +
@@ -672,7 +676,7 @@
             // 伪装徽章与启动器无关，两种启动器开了都挂。
             if (i.browser_stealth) {
                 html += '<span class="badge stealth" title="启动层伪装：WebRTC 防泄漏 + ' +
-                    'DNT 请求头 + zh-CN 语言偏好">伪装</span>';
+                    'DNT 请求头 + zh-CN 语言偏好" data-i18n="伪装">伪装</span>';
             }
             return html;
         }

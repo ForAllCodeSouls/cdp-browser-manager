@@ -390,8 +390,8 @@
                             : esc(i.sid.slice(0, 8))) +
                     '</div>' +
                         '<label class="mon-toggle switch-wrap" title="加入/移出监控主面板"' +
-                            ' onclick="event.stopPropagation()">' +
-                            '<span>预览</span>' +
+                            ' data-i18n-title="加入/移出监控主面板" onclick="event.stopPropagation()">' +
+                            '<span data-i18n="预览">预览</span>' +
                             '<input type="checkbox"' + (monitorSids.includes(i.sid) ? ' checked' : '') +
                                 ' onchange="toggleMonitorSid(' + jsArg(i.sid) + ', this.checked)">' +
                             '<span class="switch"></span>' +
@@ -400,7 +400,9 @@
                         (cdpInfoUrl
                             ? '<button class="inst-cdp-link"' +
                                 ' title="浏览器版本、UA、WS 地址等 CDP 信息"' +
-                                ' onclick="event.stopPropagation(); openCdpInfo(' + jsArg(i.sid) + ')">CDP 信息 ↗</button>'
+                                ' data-i18n-title="浏览器版本、UA、WS 地址等 CDP 信息"' +
+                                ' onclick="event.stopPropagation(); openCdpInfo(' + jsArg(i.sid) + ')">' +
+                                '<span data-i18n="CDP 信息 ↗">CDP 信息 ↗</span></button>'
                             : '') +
                     '</div>' +
                     '<div class="meta">' + statusBadge(i) + kernelBadge(i) + profileBadge(i) +
@@ -420,16 +422,17 @@
             };
             return '<section class="inst-group' + (groupsCollapsed[key] ? ' collapsed' : '') + '"' +
                     ' id="group-' + key + '">' +
-                '<div class="group-head" onclick="toggleGroup(\'' + key + '\')" title="点击折叠/展开">' +
+                '<div class="group-head" onclick="toggleGroup(\'' + key + '\')" title="点击折叠/展开" data-i18n-title="点击折叠/展开">' +
                     '<span class="chev">▾</span>' +
-                    '<span class="gname">' + esc(name) + '</span>' +
+                    // 容器是 data-i18n-raw（防止实例名等用户数据被误翻），静态文案用 data-i18n 显式标记按语言翻译
+                    '<span class="gname" data-i18n="' + esc(name) + '">' + esc(name) + '</span>' +
                     '<span class="gcount">' + items.length + '</span>' +
                     '<span class="gspacer"></span>' +
                     actionBtn +
                 '</div>' +
                 '<div class="group-body">' +
                     (items.length ? items.map(row).join("")
-                        : '<div class="side-empty">' + esc(emptyText) + '</div>') +
+                        : '<div class="side-empty" data-i18n="' + esc(emptyText) + '">' + esc(emptyText) + '</div>') +
                 '</div>' +
             '</section>';
         }
@@ -470,15 +473,22 @@
             const persistList = list.filter(i => i.profile_mode === "persistent");
             const busyAttr = busy ? ' disabled' : '';
             // 每组都放「新建 + 停止」两个图标，且只作用于本组：临时组不碰持久实例，反之亦然。
-            const groupBtns = (key, name) =>
-                '<button class="grp-btn btn-primary" data-grp-action="create"' + busyAttr +
-                    ' aria-label="新建' + esc(name) + '" title="新建' + esc(name) + '" onclick="event.stopPropagation(); openCreate(\'' + key + '\')">' +
+            const groupBtns = (key, name) => {
+                // 图标按钮没有可见文字：aria-label / title 都要按当前语言翻译（data-i18n-* 显式标记）
+                const createLabel = "新建" + name;
+                const stopLabel = "停止" + name;
+                const stopTitle = stopLabel + "（默认全选，可勾选）";
+                return '<button class="grp-btn btn-primary" data-grp-action="create"' + busyAttr +
+                    ' aria-label="' + esc(createLabel) + '" data-i18n-aria-label="' + esc(createLabel) + '"' +
+                    ' title="' + esc(createLabel) + '" data-i18n-title="' + esc(createLabel) + '"' +
+                    ' onclick="event.stopPropagation(); openCreate(\'' + key + '\')">' +
                     '<svg class="ico"><use href="#i-plus"/></svg></button>' +
                 '<button class="grp-btn btn-danger" data-grp-action="stop"' + busyAttr +
-                    ' aria-label="停止' + esc(name) + '"' +
-                    ' title="停止' + esc(name) + '（默认全选，可勾选）"' +
+                    ' aria-label="' + esc(stopLabel) + '" data-i18n-aria-label="' + esc(stopLabel) + '"' +
+                    ' title="' + esc(stopTitle) + '" data-i18n-title="' + esc(stopTitle) + '"' +
                     ' onclick="event.stopPropagation(); openStopDialog(\'' + key + '\')">' +
                     '<svg class="ico"><use href="#i-stop"/></svg></button>';
+            };
             // 远端主机拉取失败 / 本机目录读取失败必须显式可见，不能静默少一批实例。
             const listErrors = (typeof hostErrors !== "undefined" ? hostErrors : []) || [];
             const listErrorHtml = listErrors.map(h =>
@@ -497,6 +507,9 @@
                 renderInstGroup("persist", "持久实例", persistList,
                     groupBtns("persist", "持久实例"),
                     hostFilter === "all" ? "暂无持久实例 · 点 + 新建" : "该主机暂无持久实例");
+            // #instanceList 是 data-i18n-raw 容器，observer 对新插入节点整体跳过；
+            // 这里显式走一遍，把分组标题/空态/按钮的 data-i18n* 标记按当前语言翻译。
+            if (typeof i18nWalk === "function") i18nWalk($("instanceList"));
 
             // 持久目录：本机 + 各远端主机合并展示。排序与实例一致——本机在前、
             // 远端在后，各自按创建时间倒序；同样受顶部主机筛选器约束。
@@ -524,12 +537,13 @@
                     offlineHosts.length + ' 台主机目录无法获取（离线/未授权）</div>'
                 : '';
             if (!shownProfiles.length) {
+                const emptyTxt = offlineHosts.length
+                    ? esc(offlineHosts[0].name || offlineHosts[0].id) + ' 目录无法获取（主机离线/未授权）'
+                    : (hostFilter === "all" ? "暂无持久目录" : "该主机暂无持久目录");
                 $("profileList").innerHTML =
-                    (offlineHosts.length
-                        ? '<div class="side-empty">' + esc(offlineHosts[0].name || offlineHosts[0].id) +
-                          ' 目录无法获取（主机离线/未授权）</div>'
-                        : '<div class="side-empty">' +
-                          (hostFilter === "all" ? "暂无持久目录" : "该主机暂无持久目录") + '</div>');
+                    '<div class="side-empty"' +
+                    (offlineHosts.length ? '' : ' data-i18n="' + esc(emptyTxt) + '"') + '>' +
+                    emptyTxt + '</div>';
             } else {
                 $("profileList").innerHTML = shownProfiles.map(p =>
                     '<div class="profile-item">' +
@@ -540,16 +554,18 @@
                                 esc(p.host_name || p.host) + '</span>') +
                         (p.used_by
                             ? '<span class="badge running badge-jump" title="点击定位到占用该目录的实例 ' +
-                                esc(p.used_by) + '" onclick="jumpToInstance(' + jsArg(p.used_by) + ')">使用中 ↗</span>'
+                                esc(p.used_by) + '" onclick="jumpToInstance(' + jsArg(p.used_by) + ')">' +
+                                '<span data-i18n="使用中 ↗">使用中 ↗</span></span>'
                             : '<button class="btn-danger btn-mini" onclick="deleteProfile(' +
-                                jsArg(p.name) + ', ' + jsArg(p.host) + ')">删除</button>') +
+                                jsArg(p.name) + ', ' + jsArg(p.host) + ')" data-i18n="删除">删除</button>') +
                         (p.host !== CDMP_CONST.HOST_LOCAL
                             ? '<button class="btn-mini" title="复制该目录到本机" onclick="openImportProfile(' +
-                                jsArg(p.host) + ', ' + jsArg(p.name) + ')">导入</button>'
+                                jsArg(p.host) + ', ' + jsArg(p.name) + ')" data-i18n="导入">导入</button>'
                             : '') +
                     '</div>'
                 ).join("") + offlineHint;
             }
+            if (typeof i18nWalk === "function") i18nWalk($("profileList"));
 
             const sel = selectedSid ? instances[selectedSid] : null;
             if (!sel) {
@@ -1495,6 +1511,44 @@
             render();
         }
 
+        // 日志抽屉过滤：原始日志整份保存在 logsRawText，按关键字客户端逐行筛选。
+        // 自动刷新只更新原始日志再重放过滤，不会把用户输入的关键字冲掉。
+        let logsRawText = "";
+        let logFilterText = "";
+        let logInfoBase = "全局 · manager";
+        let logMatchInfo = "";
+
+        // 把 logsRawText 按当前过滤词重绘到 #logBody，并同步「匹配 N/M 行」提示。
+        function applyLogFilter() {
+            const body = $("logBody");
+            if (!body) return;
+            const raw = logsRawText || "";
+            if (logFilterText) {
+                const lines = raw ? raw.split("\n") : [];
+                const kw = logFilterText.toLowerCase();
+                const hit = lines.filter(l => l.toLowerCase().indexOf(kw) !== -1);
+                body.textContent = hit.length ? hit.join("\n") : "没有匹配「" + logFilterText + "」的日志行";
+                logMatchInfo = raw ? hit.length + "/" + lines.length : "";
+            } else {
+                body.textContent = raw || "(无日志输出)";
+                logMatchInfo = "";
+            }
+            const info = $("logInfo");
+            if (info) {
+                info.textContent = logInfoBase + (logMatchInfo ? " · 匹配 " + logMatchInfo + " 行" : "")
+                    + " · 每 10 秒自动刷新";
+            }
+            const clr = $("logFilterClear");
+            if (clr) clr.hidden = !logFilterText;
+        }
+        // 输入框 oninput：更新过滤词并滚到最新一条匹配（最新日志在末尾）
+        function setLogFilter(v) {
+            logFilterText = String(v == null ? "" : v).trim();
+            applyLogFilter();
+            const body = $("logBody");
+            if (body) body.scrollTop = body.scrollHeight;
+        }
+
         // 只加载 manager 全局运行日志。轮询自动调用，3 秒节流；force 用于手动刷新/刚打开。
         async function loadLogs(force = false) {
             if (!logsOpen) return;
@@ -1506,7 +1560,7 @@
             try {
                 const data = await api("/api/logs/global?tail=300", {}, 15000);
                 if (!logsOpen) return; // 期间抽屉被收起，丢弃结果
-                $("logInfo").textContent = "来源: " + (data.source || "-") + " · 每 10 秒自动刷新";
+                logInfoBase = "来源: " + (data.source || "-");
                 // 静默异常计数：后端按位置键名汇总，无异常时不返回该字段。
                 const swBox = $("logSwallowed");
                 const sw = data.swallowed || null;
@@ -1521,10 +1575,12 @@
                     }
                 }
                 const atBottom = body.scrollTop + body.clientHeight >= body.scrollHeight - 40;
-                body.textContent = data.logs || "(无日志输出)";
+                logsRawText = data.logs || "";
+                applyLogFilter();
                 if (atBottom || force) body.scrollTop = body.scrollHeight;
             } catch (e) {
                 if (!logsOpen) return;
+                logsRawText = "";
                 body.textContent = "读取日志失败: " + (e.message || e);
             }
         }
@@ -1550,10 +1606,12 @@
             });
         }
 
-        // 复制日志：优先复制当前显示内容；若为占位/错误文本则重新拉取最新日志。
+        // 复制日志：优先复制屏幕上正在显示的内容（过滤中即复制筛出的行）；
+        // 若为占位/错误文本则重新拉取完整日志兜底。
         async function copyLogs() {
             let text = ($("logBody").textContent || "").trim();
-            if (!text || text.indexOf("刷新中") === 0 || text.indexOf("读取日志失败") === 0) {
+            if (!text || text.indexOf("刷新中") === 0 || text.indexOf("读取日志失败") === 0 ||
+                text.indexOf("没有匹配") === 0 || text === "(无日志输出)") {
                 try {
                     const data = await api("/api/logs/global?tail=300", {}, 15000);
                     text = (data.logs || "").trim();
