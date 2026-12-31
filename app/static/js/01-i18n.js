@@ -228,6 +228,7 @@
         let castState = null;       // {sid, targets, tid, sig} 当前展示状态
         let castHistory = null;     // {sid, tid, index, ids} 当前标签的 CDP 导航历史
         let castPreferredTid = "";  // 用户期望抓屏的标签 id；清帧时保留，避免切换被重置
+        let castActivatePending = null; // {sid, until} UI 主动 /activate 后的竞态保护窗口
         // 每个实例最近关闭的标签栈（url+title），供「恢复上次关闭」连续恢复；持久化到本地。
         const CLOSED_TABS_KEY = CDMP_CONST.STORAGE.closedTabs;
         let closedTabs = {};        // sid -> [{url, title}, ...]，末尾为最近关闭

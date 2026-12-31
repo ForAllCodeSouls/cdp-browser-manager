@@ -897,6 +897,21 @@
         }
         .frame-overlay.show { display: flex; }
         .frame-overlay.error { color: var(--danger); }
+        /* noVNC 首帧连接提示：顶部胶囊条，不遮挡 noVNC 控制栏与连接弹窗 */
+        .frame-overlay.vnc-wait {
+            inset: 14px auto auto 50%;
+            transform: translateX(-50%);
+            flex-direction: row; gap: 8px; align-items: center;
+            padding: 8px 14px; max-width: calc(100% - 28px);
+            background: var(--surface); color: var(--text);
+            border: 1px solid var(--border); border-radius: 999px;
+            box-shadow: var(--shadow-sm); pointer-events: none;
+            white-space: nowrap; font-size: 12px;
+        }
+        .frame-overlay.vnc-wait .spin {
+            width: 14px; height: 14px; border-width: 2px; flex: none;
+        }
+        .frame-overlay.vnc-wait .hint { display: none; }
         .frame-overlay .spin {
             width: 28px; height: 28px;
             border: 3px solid var(--border); border-top-color: var(--accent);

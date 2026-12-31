@@ -1,3 +1,13 @@
+        // UI 主动激活标签后短暂屏蔽「按浏览器前台校正导航条」，
+        // 避免轮询中已在途的旧 active 响应把刚切换的标签抢回去。
+        function noteCastActivate(sid) {
+            castActivatePending = { sid: sid, until: Date.now() + 3000 };
+        }
+        function castActivatePendingFor(sid) {
+            return !!castActivatePending && castActivatePending.sid === sid &&
+                Date.now() < castActivatePending.until;
+        }
+
         // 清帧重连：默认保留用户当前所在标签（castPreferredTid 注释承诺「清帧时保留」）。
         // 只有实例被销毁（新建/停止）时才传 clearTid=true 彻底清空。
         function resetFrameState(clearTid = false) {
@@ -886,9 +896,15 @@
         }
 
         // ---- 画面加载 ----
+        let vncPollTimer = null;
+        function clearVncPoll() {
+            if (vncPollTimer) { clearInterval(vncPollTimer); vncPollTimer = null; }
+        }
+
         function clearFrame() {
             // 切换实例必须清零重试次数，否则某实例耗尽 3 次后新实例永不自动重试。
             frameRetryCount = 0;
+            clearVncPoll();
             if (frameRetryTimer) { clearTimeout(frameRetryTimer); frameRetryTimer = null; }
             if (frameTimer) { clearTimeout(frameTimer); frameTimer = null; }
             if (castWs) {
@@ -916,6 +932,7 @@
         }
 
         function frameFailed(sid, msg) {
+            clearVncPoll();
             const o = $("frameOverlay");
             o.className = "frame-overlay show error";
             o.innerHTML = '<div>画面无法连接：' + esc(sid.slice(0, 8)) + '</div>' +
@@ -947,17 +964,62 @@
             }, delay);
         }
 
+        // noVNC 首帧连接判定：iframe onload 只代表 HTML 加载完成，此时 RFB 可能仍在握手。
+        // 同源代理下读取 noVNC 自身状态；跨域不可读时返回 null，降级为 onload 即撤遮罩。
+        function vncConnState(f) {
+            try {
+                const doc = f.contentDocument;
+                if (!doc || !doc.documentElement) return false;
+                if (settings.page === "vnc_lite.html") {
+                    const st = doc.getElementById("status");
+                    return !!st && /^Connected/i.test(st.textContent || "");
+                }
+                return doc.documentElement.classList.contains("noVNC_connected");
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function clearFrameOverlay() {
+            const o = $("frameOverlay");
+            o.className = "frame-overlay";
+            o.innerHTML = "";
+        }
+
         function attachIframe(sel, url, timeoutMs) {
             const f = document.createElement("iframe");
             f.id = "mainFrame";
             f.title = "浏览器画面";
             f.allow = "clipboard-read; clipboard-write";
+            clearVncPoll();
             f.onload = () => {
                 if (frameSid !== sel.sid) return;
-                if (frameTimer) { clearTimeout(frameTimer); frameTimer = null; }
-                frameRetryCount = 0;
-                $("frameOverlay").className = "frame-overlay";
-                $("frameOverlay").innerHTML = "";
+                const state = vncConnState(f);
+                if (state === null || state === true) {
+                    if (frameTimer) { clearTimeout(frameTimer); frameTimer = null; }
+                    frameRetryCount = 0;
+                    clearFrameOverlay();
+                    return;
+                }
+                // RFB 仍在连接：改为不拦截点击的顶部提示条，直到首帧真正就绪。
+                const o = $("frameOverlay");
+                o.className = "frame-overlay show vnc-wait";
+                o.innerHTML = '<div class="spin"></div><div>VNC 画面连接中…</div>' +
+                    '<div class="hint">首次连接约需 2-5 秒，可继续操作控制栏</div>';
+                const started = Date.now();
+                vncPollTimer = setInterval(() => {
+                    if (frameSid !== sel.sid || !f.isConnected) { clearVncPoll(); return; }
+                    const s = vncConnState(f);
+                    if (s === null || s === true) {
+                        clearVncPoll();
+                        if (frameTimer) { clearTimeout(frameTimer); frameTimer = null; }
+                        frameRetryCount = 0;
+                        clearFrameOverlay();
+                    } else if (Date.now() - started > 6000) {
+                        const hint = o.querySelector(".hint");
+                        if (hint) hint.textContent = "连接较慢，请稍候；超时后将自动重试";
+                    }
+                }, 250);
             };
             f.onerror = () => { if (frameSid === sel.sid) frameFailed(sel.sid); };
             f.src = url;
@@ -965,7 +1027,8 @@
             $("frameHost").appendChild(f);
             frameTimer = setTimeout(() => {
                 if (frameSid === sel.sid && $("frameOverlay").classList.contains("show")) {
-                    frameFailed(sel.sid, "连接超时，画面服务无响应");
+                    const wait = $("frameOverlay").classList.contains("vnc-wait");
+                    frameFailed(sel.sid, wait ? "VNC 画面连接超时，将自动重试" : "连接超时，画面服务无响应");
                 }
             }, timeoutMs);
         }
@@ -982,7 +1045,7 @@
             }
             // VNC 模式：iframe 显示画面，同时用同一实例的 CDP 拉取标签页，
             // 让导航条（标签切换/地址栏/新标签/刷新/关闭）和普通抓屏模式一样可用。
-            attachIframe(sel, vncUrl(sel), 12000);
+            attachIframe(sel, vncUrl(sel), 15000);
             await mountVncNav(sel, true);
         }
 
@@ -1028,6 +1091,7 @@
                 castState = { sid: sel.sid, targets: targets, tid: tid, sig: "" };
                 // 屏幕锁期间绝不激活标签：脚本执行时不能改变浏览器前台。
                 if (changed && !screenLocked) {
+                    noteCastActivate(sel.sid);
                     try {
                         await api(
                             "/api/instance/" + encodeURIComponent(sel.sid) +
@@ -1477,6 +1541,7 @@
                     castState.tid = tid;
                     renderCastBar(sel, true);
                 }
+                noteCastActivate(sel.sid);
                 try {
                     await api(
                         "/api/instance/" + encodeURIComponent(sel.sid) +

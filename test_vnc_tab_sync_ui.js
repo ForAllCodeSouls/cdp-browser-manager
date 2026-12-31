@@ -140,6 +140,47 @@ console.log("[VNC 同步] target=_blank 新标签成为前台时同步选中态�
     eq(w3.eval("castPreferredTid"), "t_hot", "同步首选标签");
     w3.close();
 
+    console.log("[VNC 同步] Chrome 原生标签栏切换与主动激活竞态");
+    {
+      const nativeSwitch = [
+        { id: "t_home", title: "百度一下，你就知道", url: "https://www.baidu.com/", active: false },
+        { id: "t_a", title: "旧热点_百度搜索", url: "https://www.baidu.com/s?wd=a", active: true },
+      ];
+      const w4 = makeDom(nativeSwitch);
+      await new Promise(r => setImmediate(r));
+      setupPoll(w4, nativeSwitch);
+      w4.eval(`settings.preview = "vnc"; castState = { sid: "s1", tid: "t_home",
+        targets: ${JSON.stringify(nativeSwitch)}, sig: "" }; setPreferredTid("t_home");`);
+      await w4.eval("pollCastTargets()");
+      eq(w4.eval("castState.tid"), "t_a", "Chrome 自带标签栏切换后导航条跟随真实前台");
+      eq(w4.eval("castPreferredTid"), "t_a", "首选标签同步，避免重挂 VNC 切回旧页");
+      eq(w4.document.querySelector("#castBar .chip.on .chip-label").textContent, "旧热点_百度搜索", "高亮标签与画面一致");
+      ok(!w4.__calls.some(x => x.indexOf("/activate") !== -1), "原生切换同步不调用 /activate");
+      w4.close();
+    }
+    {
+      // UI 刚主动 /activate 后，轮询中已在途的旧 active 响应不能把选择抢回去
+      const w5 = makeDom(old);
+      await new Promise(r => setImmediate(r));
+      setupPoll(w5, old);
+      w5.eval(`settings.preview = "vnc"; castState = { sid: "s1", tid: "t_home",
+        targets: ${JSON.stringify(old)}, sig: "" }; setPreferredTid("t_home");
+        noteCastActivate("s1");`);
+      await w5.eval("pollCastTargets()");
+      eq(w5.eval("castState.tid"), "t_home", "主动激活的 3s 保护窗口内不被旧 active 抢回");
+      w5.close();
+    }
+    {
+      const w6 = makeDom(old);
+      await new Promise(r => setImmediate(r));
+      setupPoll(w6, old);
+      w6.eval(`settings.preview = "vnc"; screenLocked = true; castState = { sid: "s1", tid: "t_home",
+        targets: ${JSON.stringify(old)}, sig: "" }; setPreferredTid("t_home");`);
+      await w6.eval("pollCastTargets()");
+      eq(w6.eval("castState.tid"), "t_home", "屏幕锁期间不因脚本切换前台而改动选中态");
+      w6.close();
+    }
+
     console.log("[后端] /api/instance/{sid}/targets 标记前台 active");
     const fn = mainPy.slice(mainPy.indexOf("async def api_targets("), mainPy.indexOf("def normalize_target_url("));
     ok(/"active": idx == 0/.test(fn), "CDP /json/list 第一个页面标记 active=True");

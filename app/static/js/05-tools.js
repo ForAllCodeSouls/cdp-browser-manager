@@ -123,6 +123,7 @@
                     castState.tid = newest;
                     if (vncMode) {
                         renderCastBar(sel, true);
+                        noteCastActivate(sel.sid);
                         try {
                             await api(
                                 "/api/instance/" + encodeURIComponent(sel.sid) +
@@ -135,6 +136,19 @@
                     }
                     return;
                 }
+                // 用户在 VNC 画面内直接点 Chrome 自带标签栏时，标签集合不变但浏览器前台
+                // active 会变化；同步导航条选中态/地址栏，避免下一次点导航条或重挂 VNC
+                // 又把画面切回旧标签。屏幕锁与刚主动 /activate 的窗口内不校正，避免竞态。
+                if (vncMode && !screenLocked && !castActivatePendingFor(sel.sid)) {
+                    const active = targets.find(t => t.active);
+                    if (active && active.id !== castState.tid) {
+                        castState.tid = active.id;
+                        setPreferredTid(active.id);
+                        updateCastHistory(sel, active.id);
+                        renderCastBar(sel, true);
+                        return;
+                    }
+                }
                 if (!targets.some(t => t.id === castState.tid)) {
                     setPreferredTid(targets[0].id);
                     castState.tid = targets[0].id;
@@ -144,6 +158,7 @@
                         // 但屏幕锁期间仍不激活，避免打断脚本。
                         renderCastBar(sel, true);
                         if (!screenLocked) {
+                            noteCastActivate(sel.sid);
                             try {
                                 await api(
                                     "/api/instance/" + encodeURIComponent(sel.sid) +
