@@ -138,6 +138,10 @@ const RAW1 = "2026-12-30 01:00:00 INFO 启动 manager\n2026-12-30 01:00:01 ERROR
     ok(/\.log-filter\s*\{[^}]*display:\s*flex/.test(css), ".log-filter 横向布局");
     ok(/\.log-filter input\s*\{[^}]*min-width:\s*0/.test(css), "输入框可收缩不撑破抽屉");
     ok(/\.log-filter button\[hidden\]\s*\{\s*display:\s*none/.test(css), "hidden 时清除按钮不可见");
+    const m = css.match(/@media \(max-width: 640px\)\s*\{([\s\S]*?)\n        \}/);
+    const mobile = m ? m[1] : "";
+    ok(/\.log-drawer\.open\s*\{[^}]*width:\s*100%[^}]*height:\s*min\(260px,\s*34vh\)/.test(mobile),
+      "手机端日志抽屉占满宽并限高，避免过窄导致按钮竖排");
   }
 
   console.log(`\n结果: ${passed} passed, ${failed} failed`);

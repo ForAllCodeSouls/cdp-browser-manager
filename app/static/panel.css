@@ -1484,6 +1484,10 @@
             .detail.mobile-compact .detail-identity .badge { flex: none; }
             .detail.mobile-compact .detail-main > .btn-danger,
             .detail.mobile-compact .detail-main > .detail-more-btn { flex: none; margin-left: 0; }
+            /* 手机端日志抽屉：占满宽并限高，避免 46vw 过窄导致按钮竖排、日志不可读 */
+            .log-drawer.open { width: 100%; margin-left: 0; height: min(260px, 34vh); }
+            .log-view-actions { flex-wrap: nowrap; }
+            .log-view-actions button { white-space: nowrap; }
             .detail.mobile-compact .detail-meta,
             .detail.mobile-compact .detail-links { display: none; }
             .detail .detail-more-btn { display: inline-flex; align-items: center; }
