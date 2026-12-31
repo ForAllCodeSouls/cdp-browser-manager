@@ -651,6 +651,7 @@ Object.assign(I18N, {
     "尝试次数过多，请稍等片刻再试": {en:"Too many attempts. Please wait a moment and try again.", ja:"試行回数が多すぎます。しばらく待ってから再試行してください。"},
     "无法连接服务，请检查网络后重试": {en:"Cannot reach the service. Check your network and try again.", ja:"サービスに接続できません。ネットワークを確認して再試行してください。"},
     // 第 13 轮体验打磨：工具菜单搜索 / 日志抽屉过滤 / 动态侧栏（实例分组、空态、徽标）
+    "例如：shop-account": {en:"e.g. shop-account", ja:"例：shop-account"},
     "搜索工具…": {en:"Search tools…", ja:"ツールを検索…"},
     "搜索工具": {en:"Search tools", ja:"ツールを検索"},
     "没有匹配的工具": {en:"No matching tools", ja:"一致するツールがありません"},

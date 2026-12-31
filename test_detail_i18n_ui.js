@@ -215,6 +215,23 @@ function renderEn(w, sid) {
     w.close();
   }
 
+  console.log("[补齐] 新建弹窗输入框 placeholder 与工具搜索 aria-label");
+  {
+    const w = makeDom();
+    const name = w.document.getElementById("createName");
+    const search = w.document.getElementById("toolMenuSearch");
+    w.eval("applyLang('en');");
+    eq(name.getAttribute("placeholder"), "e.g. shop-account", "新建名称 placeholder 英译");
+    eq(search.getAttribute("aria-label"), "Search tools", "工具搜索 aria-label 英译");
+    w.eval("applyLang('ja');");
+    eq(name.getAttribute("placeholder"), "例：shop-account", "新建名称 placeholder 日译");
+    eq(search.getAttribute("aria-label"), "ツールを検索", "工具搜索 aria-label 日译");
+    w.eval("applyLang('zh');");
+    eq(name.getAttribute("placeholder"), "例如：shop-account", "切回中文恢复原文");
+    eq(search.getAttribute("aria-label"), "搜索工具", "工具搜索 aria-label 恢复中文");
+    w.close();
+  }
+
   console.log("[样式] 手机端工具菜单放宽宽度");
   {
     const m = css.match(/@media \(max-width: 640px\)\s*\{([\s\S]*?)\n        \}/);
