@@ -1475,7 +1475,15 @@
             .detail.mobile-compact .detail-main > :not(.detail-identity):not(.btn-danger):not(.detail-more-btn) {
                 display: none;
             }
-            .detail.mobile-compact .detail-main > .btn-danger { margin-left: auto; }
+            /* 身份区徽标较多时不裁切：徽标在身份区内折行，操作按钮固定在右侧同行 */
+            .detail.mobile-compact .detail-main { flex-wrap: nowrap; gap: 6px; }
+            .detail.mobile-compact .detail-identity {
+                flex: 1 1 auto; min-width: 0; flex-wrap: wrap;
+                align-content: center; row-gap: 4px; column-gap: 6px;
+            }
+            .detail.mobile-compact .detail-identity .badge { flex: none; }
+            .detail.mobile-compact .detail-main > .btn-danger,
+            .detail.mobile-compact .detail-main > .detail-more-btn { flex: none; margin-left: 0; }
             .detail.mobile-compact .detail-meta,
             .detail.mobile-compact .detail-links { display: none; }
             .detail .detail-more-btn { display: inline-flex; align-items: center; }

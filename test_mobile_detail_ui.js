@@ -117,6 +117,10 @@ const FAKE = {
     ok(/\.detail\.mobile-compact \.detail-meta[^{]*\{[^}]*display:\s*none/.test(block), "手机端收起 .detail-meta");
     ok(/\.detail\.mobile-compact \.detail-main > :not\(\.detail-identity\)/.test(block), "收起态只留身份/停止/展开按钮（隐藏 CDP 地址与画质控件）");
     ok(/\.detail \.detail-more-btn\s*\{[^}]*display:\s*inline-flex/.test(block), "手机端显示展开按钮");
+    ok(/\.detail\.mobile-compact \.detail-identity\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;[^}]*flex-wrap:\s*wrap/.test(block),
+      "手机端身份区占剩余宽度且徽标可折行，避免右侧徽标被裁切");
+    ok(/\.detail\.mobile-compact \.detail-main > \.btn-danger,[^}]*\}/.test(block),
+      "手机端停止/展开按钮不发生挤压");
   }
 
   console.log(`\n结果: ${passed} passed, ${failed} failed`);
