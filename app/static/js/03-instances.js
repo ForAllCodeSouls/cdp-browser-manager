@@ -1015,9 +1015,16 @@
                     if (!targets.length) return;
                     setPreferredTid(tid);
                 }
-                const tid = pickTid(targets, sel);
-                const changed = !castState || castState.sid !== sel.sid ||
-                    castState.tid !== tid;
+                const firstMount = !castState || castState.sid !== sel.sid;
+                let tid = pickTid(targets, sel);
+                // 首次为该实例挂载 VNC 导航条时，以浏览器真实前台标签为准，
+                // 避免上次视图记住的旧 tid 把用户刚点开的新标签激活回后台。
+                const active = targets.find(t => t.active);
+                if (firstMount && active && active.id !== tid) {
+                    tid = active.id;
+                    setPreferredTid(tid);
+                }
+                const changed = firstMount || castState.tid !== tid;
                 castState = { sid: sel.sid, targets: targets, tid: tid, sig: "" };
                 // 屏幕锁期间绝不激活标签：脚本执行时不能改变浏览器前台。
                 if (changed && !screenLocked) {

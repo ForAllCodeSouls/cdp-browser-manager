@@ -7,6 +7,7 @@
     pip install -r requirements.txt httpx
     python test_multihost.py
 """
+import asyncio
 import json
 import os
 import socket
@@ -1345,10 +1346,11 @@ class PanelEcoAndShareTests(unittest.TestCase):
     def test_background_eco_disconnect_and_instant_restore(self):
         for token in ("let bgEcoMode = false;", "function enterBgEco()", "function leaveBgEco()",
                       'document.addEventListener("visibilitychange"',
-                      'window.addEventListener("blur", enterBgEco)',
                       'window.addEventListener("focus"',
                       "!document.hidden && !bgEcoMode", "state.connect = connect;"):
             self.assertIn(token, self.src)
+        # 焦点进入 VNC/cast iframe 会让父窗口 blur，不能据此移除画面、停轮询。
+        self.assertNotIn('window.addEventListener("blur", enterBgEco)', self.src)
         i = self.src.index("function enterBgEco()")
         seg = self.src[i:i + 3200]
         self.assertIn("castWs.close()", seg)
@@ -1520,7 +1522,7 @@ class PanelEcoAndShareTests(unittest.TestCase):
     def test_new_tab_auto_switch_and_restore_button(self):
         # 新标签（含脚本弹出）自动切到最新打开的；VNC 同步激活。
         i = self.src.index("async function pollCastTargets(")
-        seg = self.src[i:i + 2600]
+        seg = self.src[i:self.src.index("function retryFrame()")]
         self.assertIn("const added = targets.filter(t => !knownIds.has(t.id));", seg)
         self.assertIn("const newest = added[added.length - 1].id;", seg)
         self.assertIn("setPreferredTid(newest)", seg)
@@ -1569,7 +1571,7 @@ class PanelEcoAndShareTests(unittest.TestCase):
 
         # 新标签分支必须受开关约束，且只在 VNC 模式生效。
         i = self.src.index("async function pollCastTargets(")
-        seg = self.src[i:i + 3000]
+        seg = self.src[i:self.src.index("function retryFrame()")]
         self.assertIn("if (vncMode && !autoSwitchEnabled())", seg)
         self.assertIn("renderCastBar(sel, true);", seg)
         # 当前标签被外部关掉的兜底激活：屏幕锁期间也跳过。
@@ -1878,7 +1880,7 @@ class PanelEcoAndShareTests(unittest.TestCase):
         self.assertIn("setInterval(() => { if (!document.hidden && !bgEcoMode) loadRemoteProfiles(); }, 60000)", s)
         self.assertIn("function startBgPollTimers()", s)
         self.assertIn("window.addEventListener(\"beforeunload\", stopBgPollTimers)", s)
-        # 隐藏（blur/visibilitychange）时暂停定时轮询，保留原本「后台不空转」意图。
+        # 隐藏（visibilitychange）时暂停定时轮询，保留原本「后台不空转」意图。
         i = s.index("function enterBgEco()")
         self.assertIn("stopBgPollTimers();", s[i:i + 400])
         # 「复用已有持久目录」下拉跟随目标主机：本机列 profiles，远端列那台主机的
@@ -2142,6 +2144,25 @@ class TabOrderTests(unittest.TestCase):
             # 关闭一个后其余相对顺序不变
             got = main.sort_targets_by_open_order(sid, [p("d"), p("c"), p("b")])
             self.assertEqual([t["id"] for t in got], ["b", "c", "d"])
+
+    def test_api_targets_marks_browser_active_page(self):
+        """CDP /json/list 首项是浏览器前台标签，返回给前端用于同步导航条选中态。"""
+        sid = "test-tab-active"
+        main.TAB_ORDER[sid] = ["home", "old"]
+        raw = [
+            {"id": "hot", "title": "热点_百度搜索", "url": "https://www.baidu.com/s?wd=hot", "type": "page"},
+            {"id": "home", "title": "百度一下", "url": "https://www.baidu.com/", "type": "page"},
+            {"id": "old", "title": "旧页", "url": "https://example.test/", "type": "page"},
+            {"id": "devtools", "title": "devtools", "url": "", "type": "other"},
+            "garbage", None,
+        ]
+        with patch.object(main, "cdp_http", return_value=raw) as m, \
+             patch.object(main, "save_tab_order", return_value=True):
+            res = asyncio.run(main.api_targets(sid))
+        m.assert_called_once()
+        self.assertEqual([t["id"] for t in res["targets"]], ["home", "old", "hot"])
+        self.assertEqual([t.get("active") for t in res["targets"]], [False, False, True])
+        self.assertEqual([t["id"] for t in res["targets"] if t.get("active")], ["hot"])
 
 
 class ExtendedFeaturesTests(unittest.TestCase):

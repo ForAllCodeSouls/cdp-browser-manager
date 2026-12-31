@@ -4437,17 +4437,24 @@ async def api_targets(sid: str):
         raise
     except Exception as e:
         raise _map_unexpected(e, 502)
+    # CDP /json/list 按最近焦点排序：首个页面即浏览器当前前台标签。
+    # 标记 active 供前端 VNC 模式在「自动切:关」时跟随用户点击弹出的新标签，
+    # 同时不主动激活脚本在后台打开的新页（不抢焦点）。
+    valid_raw = [
+        t for t in (raw if isinstance(raw, list) else [])
+        # 列表元素必须是对象：CDP 正常返回对象，但代理层/被改写的响应可能出现
+        # 字符串或 null，裸 t.get() 会 AttributeError → 500。
+        if isinstance(t, dict) and t.get("type") == "page" and t.get("id")
+    ]
     pages = [
         {
             "id": t.get("id", ""),
             "title": t.get("title", ""),
             "url": t.get("url", ""),
             "type": t.get("type", ""),
+            "active": idx == 0,
         }
-        for t in (raw if isinstance(raw, list) else [])
-        # 列表元素必须是对象：CDP 正常返回对象，但代理层/被改写的响应可能出现
-        # 字符串或 null，裸 t.get() 会 AttributeError → 500。
-        if isinstance(t, dict) and t.get("type") == "page" and t.get("id")
+        for idx, t in enumerate(valid_raw)
     ]
     return {"targets": sort_targets_by_open_order(sid, pages)}
 

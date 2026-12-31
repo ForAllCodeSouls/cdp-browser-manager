@@ -59,10 +59,13 @@
             }
             load(true);
         }
+        // 只在浏览器标签真正隐藏时进入后台省流。不能用 window blur：
+        // 点击 VNC / 抓屏 iframe 内的画面会让父窗口触发 blur，若据此移除
+        // iframe 并停掉轮询，用户点百度热搜等 target=_blank 链接后画面会
+        // 直接消失、标签轮询停止，看起来就像「没有打开对应的 tab」。
         document.addEventListener("visibilitychange", () => {
             if (document.hidden) enterBgEco(); else leaveBgEco();
         });
-        window.addEventListener("blur", enterBgEco);
         window.addEventListener("focus", () => { if (!document.hidden) leaveBgEco(); });
 
         async function pollCastTargets() {
@@ -97,8 +100,21 @@
                 const added = targets.filter(t => !knownIds.has(t.id));
                 castState.targets = targets;
                 if (added.length) {
-                    // 开关关闭或屏幕锁挂起：只把新标签加入导航条，画面和前台都不动。
+                    // 开关关闭或屏幕锁挂起：绝不主动激活后台新标签、不抢焦点。
+                    // 但 VNC 下用户点百度热搜这类 target=_blank 链接时，Chrome 已经
+                    // 把新标签切到前台；此时导航条选中态/地址栏必须跟着浏览器真实前台
+                    // （active）走，否则画面显示新页、导航条却停在旧页，重挂 VNC 时
+                    // 还会把旧标签激活回来，表现为「热点点了却没打开对应 tab」。
                     if (vncMode && !autoSwitchEnabled()) {
+                        const active = targets.find(t => t.active);
+                        // 只有「新打开的标签」同时成为浏览器前台，才认定是用户点击
+                        // 画面里的链接弹出的页；active 仍在旧标签说明只是后台脚本弹窗。
+                        if (active && added.some(t => t.id === active.id) &&
+                            castState.tid !== active.id) {
+                            castState.tid = active.id;
+                            setPreferredTid(active.id);
+                            updateCastHistory(sel, active.id);
+                        }
                         renderCastBar(sel, true);
                         return;
                     }
