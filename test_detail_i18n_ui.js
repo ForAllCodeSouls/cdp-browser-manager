@@ -196,9 +196,11 @@ function renderEn(w, sid) {
     eq(lock.title, "Lock view input to prevent accidental clicks during scripts", "未锁定时 title 英译");
     eq(lock.querySelector("span").textContent, "Screen Lock", "屏幕锁文字英译");
     eq(d.getElementById("logFilter").getAttribute("aria-label"), "Filter logs", "日志过滤框 aria-label 英译");
+    eq(d.getElementById("logFilter").getAttribute("placeholder"), "Filter logs: type a keyword", "日志过滤框 placeholder 英译");
     w.eval("applyLang('ja');");
     eq(lock.title, "画面入力をロックし、スクリプト実行中の誤クリックを防ぎます", "未锁定时 title 日译");
     eq(d.getElementById("logFilter").getAttribute("aria-label"), "ログを絞り込む", "日志过滤框 aria-label 日译");
+    eq(d.getElementById("logFilter").getAttribute("placeholder"), "ログを絞り込み：キーワードを入力", "日志过滤框 placeholder 日译");
     // 锁定后：标题换成另一条译文、文字为「已锁定」译文，切换语言仍跟随
     w.eval("screenLocked = true; applyScreenLock();");
     eq(lock.title, "画面入力がロックされています。クリックして解除", "锁定后 title 日译");

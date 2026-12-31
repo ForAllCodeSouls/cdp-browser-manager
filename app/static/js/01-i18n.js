@@ -121,21 +121,24 @@
                 const translated = currentLang === CDMP_CONST.LANG_ZH ? raw : (i18nLookup(raw) || raw);
                 if (node.nodeValue !== translated) node.nodeValue = translated;
             } else if (node.nodeType === 1) {
+                const explicitText = !!(node.hasAttribute && node.hasAttribute("data-i18n"));
+                const explicitTitle = !!(node.hasAttribute && node.hasAttribute("data-i18n-title"));
+                const explicitAria = !!(node.hasAttribute && node.hasAttribute("data-i18n-aria-label"));
                 // 显式标记优先：静态项按指定 key 翻译，不再按自身文本猜字典 key。
-                if (node.hasAttribute && (node.hasAttribute("data-i18n")
-                    || node.hasAttribute("data-i18n-title")
-                    || node.hasAttribute("data-i18n-aria-label"))) {
+                if (explicitText || explicitTitle || explicitAria) {
                     applyExplicit(node);
                     // data-i18n 会整体替换 textContent；仅属性标记（title / aria）时
                     // 仍要处理内部显式标记的后代（如按钮里的 <span data-i18n>），
                     // 但未标记的子文本不自动翻，避免把其中的运行时数据误翻。
-                    if (!node.hasAttribute("data-i18n")) {
+                    if (!explicitText) {
                         Array.prototype.forEach.call(
                             node.querySelectorAll("[data-i18n],[data-i18n-title],[data-i18n-aria-label]"),
                             applyExplicit);
                     }
-                    return;
                 }
+                // 文本整体显式替换完了就不必再走子节点；仅属性标记的节点
+                // （如带 data-i18n-aria-label 的输入框）仍要处理 placeholder 等其余属性。
+                if (explicitText) return;
                 // M-08/R3-06 防误翻：标记容器内的文本是运行时数据（实例名、日志、
                 // 远端主机名、持久目录名等），即使恰好与字典 key 相同也不翻译；
                 // 容器内显式标记的静态项仍由上面的分支按需翻译。
@@ -145,6 +148,7 @@
                     return;
                 }
                 ["title", "placeholder"].forEach(function (attr) {
+                    if (attr === "title" && explicitTitle) return; // 已按显式 key 翻译，避免被通用规则覆盖
                     if (!node.hasAttribute(attr)) return;
                     const key = "_" + attr;
                     const raw = _i18nAttr.has(node) && _i18nAttr.get(node)[key] !== undefined
