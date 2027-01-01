@@ -1362,15 +1362,20 @@ app.add_middleware(RequestBodyLimitMiddleware)
 class SecurityHeadersMiddleware:
     """给所有 HTTP 响应补基础安全响应头（纯 ASGI）。
 
-    只加这三项，CSP 有意不加：原生 DevTools frontend 重度依赖 inline script /
-    eval，任何可用 CSP 都会让 inspector.html 白屏（历史踩坑，见 devtools_core
-    里对 <meta http-equiv=CSP> 的剥离）。三项对现有页面均兼容：
+    对自有页面补 CSP 与 Permissions-Policy；原生 DevTools frontend 与端口/远端
+    代理页面（/<port>/...、/remote/...）不注入 CSP —— DevTools frontend 重度依赖
+    inline script / eval，注入会让 inspector.html 白屏（历史踩坑，见 devtools_core
+    里对 <meta http-equiv=CSP> 的剥离）；noVNC 等透传页面的脚本形态不受本项目管理。
+    各项对现有页面均兼容：
 
     - X-Frame-Options: SAMEORIGIN —— /devtools 同屏页与抓屏页的同源 iframe 正常，
       但第三方站点无法把管理面板 / 分享页 frame 进去做点击劫持。
     - X-Content-Type-Options: nosniff —— 阻止浏览器把响应当成声明之外的 MIME 执行。
     - Referrer-Policy: strict-origin-when-cross-origin —— 跨域只带 origin，
       避免把带 ticket 的完整 URL 泄漏给外部资源；同源保留完整路径。
+    - Content-Security-Policy（仅自有页面）—— 资源收敛到同源 + ws/wss，
+      面板内联事件处理器保留 'unsafe-inline'。
+    - Permissions-Policy —— 关闭相机、麦克风、定位等面板不需要的浏览器能力。
 
     放在中间件栈最外层，连 401 / 413 / 429 这类中间件直接生成的响应也覆盖到。
     端点若已显式给出同名头则不覆盖（保留代理响应自带的策略）。
@@ -1380,7 +1385,45 @@ class SecurityHeadersMiddleware:
         (b"x-content-type-options", b"nosniff"),
         (b"referrer-policy", b"strict-origin-when-cross-origin"),
         (b"x-frame-options", b"SAMEORIGIN"),
+        (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
     )
+
+    # 自有管理页面的 CSP。面板前端大量使用内联 onclick/onchange 与内联 style，
+    # 所以 script-src/style-src 必须保留 'unsafe-inline'；其余全部收敛到同源，
+    # object-src 禁止插件内容，base-uri/form-action 防止注入改写基底与表单外发。
+    # 资源全部同源（VNC/DevTools 都走同源代理），图片与抓屏帧用 data:/blob:。
+    _CSP = (
+        b"default-src 'self'; "
+        b"script-src 'self' 'unsafe-inline'; "
+        b"style-src 'self' 'unsafe-inline'; "
+        b"img-src 'self' data: blob:; "
+        b"font-src 'self' data:; "
+        b"connect-src 'self' ws: wss:; "
+        b"frame-src 'self' blob:; "
+        b"media-src 'self' blob:; "
+        b"object-src 'none'; "
+        b"base-uri 'self'; "
+        b"form-action 'self'; "
+        b"frame-ancestors 'self'"
+    )
+
+    @staticmethod
+    def _csp_exempt(path: str) -> bool:
+        """这些路径不注入 CSP：DevTools 前端、端口代理与远端代理页面。
+
+        - 原生 DevTools frontend 重度依赖 inline script / eval，任何可用 CSP
+          都会让 inspector.html 白屏（见类注释与 devtools_core 的 meta 剥离）。
+        - /<port>/... 与 /remote/<host>/... 是透传的容器页面（noVNC 等），
+          其脚本/worker 形态不受本项目管理，注入后可能直接打不开画面。
+        """
+        segs = [s for s in path.split("/") if s]
+        if "devtools" in segs:
+            return True
+        if segs and segs[0].isdigit():
+            return True
+        if len(segs) >= 1 and segs[0] == "remote":
+            return True
+        return False
 
     def __init__(self, app):
         self.app = app
@@ -1388,6 +1431,7 @@ class SecurityHeadersMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+        path = scope.get("path", "") or ""
 
         async def send_with_headers(message):
             if message.get("type") == "http.response.start":
@@ -1396,6 +1440,8 @@ class SecurityHeadersMiddleware:
                 for key, value in self._HEADERS:
                     if key not in present:
                         headers.append((key, value))
+                if b"content-security-policy" not in present and not self._csp_exempt(path):
+                    headers.append((b"content-security-policy", self._CSP))
                 message = dict(message, headers=headers)
             await send(message)
 

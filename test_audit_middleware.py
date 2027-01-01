@@ -144,12 +144,27 @@ class AuditMiddlewareTests(unittest.TestCase):
                 self.assertEqual(resp.headers.get("x-content-type-options"), "nosniff")
                 self.assertEqual(resp.headers.get("referrer-policy"),
                                  "strict-origin-when-cross-origin")
+                self.assertEqual(resp.headers.get("permissions-policy"),
+                                 "camera=(), microphone=(), geolocation=()")
+                csp = resp.headers.get("content-security-policy", "")
+                self.assertIn("default-src 'self'", csp)
+                self.assertIn("script-src 'self' 'unsafe-inline'", csp)
+                self.assertIn("frame-ancestors 'self'", csp)
+                self.assertIn("object-src 'none'", csp)
         # DevTools 同屏页仍可正常返回（同源 iframe 不被 SAMEORIGIN 拦），
-        # 且后端剥离 <meta CSP> 的注入逻辑不受新增响应头影响。
+        # 且后端剥离 <meta CSP> 的注入逻辑不受新增响应头影响；
+        # 原生 DevTools frontend 依赖 inline/eval，故 /devtools 不注入 CSP。
         with TestClient(self.appmain.app, raise_server_exceptions=False) as c:
             resp = c.get("/devtools")
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(resp.headers.get("x-frame-options"), "SAMEORIGIN")
+            self.assertIsNone(resp.headers.get("content-security-policy"))
+            # 端口/远端代理页面（noVNC 等透传容器页面）同样不注入 CSP。
+            for p in ("/7901/vnc_lite.html", "/remote/h1/7901/vnc.html",
+                      "/9222/devtools/inspector.html"):
+                self.assertTrue(self.appmain.SecurityHeadersMiddleware._csp_exempt(p), p)
+            for p in ("/", "/share", "/cast", "/api/list", "/static/panel.css"):
+                self.assertFalse(self.appmain.SecurityHeadersMiddleware._csp_exempt(p), p)
 
 
 if __name__ == "__main__":
