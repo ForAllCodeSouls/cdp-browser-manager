@@ -142,8 +142,7 @@ class AuditMiddlewareTests(unittest.TestCase):
             for resp in (c.get("/"), c.get("/nonexistent-xyz")):
                 self.assertEqual(resp.headers.get("x-frame-options"), "SAMEORIGIN")
                 self.assertEqual(resp.headers.get("x-content-type-options"), "nosniff")
-                self.assertEqual(resp.headers.get("referrer-policy"),
-                                 "strict-origin-when-cross-origin")
+                self.assertEqual(resp.headers.get("referrer-policy"), "no-referrer")
                 self.assertEqual(resp.headers.get("permissions-policy"),
                                  "camera=(), microphone=(), geolocation=()")
                 csp = resp.headers.get("content-security-policy", "")

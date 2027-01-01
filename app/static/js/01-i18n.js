@@ -71,7 +71,12 @@
             "主题": {en:"Theme", ja:"テーマ"}
         };
         let currentLang = CDMP_CONST.LANG_ZH;
-        try { currentLang = localStorage.getItem(CDMP_CONST.STORAGE.lang) || CDMP_CONST.LANG_ZH; } catch (e) {}
+        try {
+            const saved = localStorage.getItem(CDMP_CONST.STORAGE.lang);
+            if ([CDMP_CONST.LANG_ZH, CDMP_CONST.LANG_EN, CDMP_CONST.LANG_JA].includes(saved)) {
+                currentLang = saved;
+            }
+        } catch (e) {}
         const _i18nText = new WeakMap();
         const _i18nAttr = new WeakMap();
         let _i18nApplying = false;
@@ -98,7 +103,10 @@
                     ? store._explicitTitle : node.getAttribute("title");
                 store._explicitTitle = rawTitle;
                 const title = currentLang === CDMP_CONST.LANG_ZH ? rawTitle : (i18nLookup(titleKey) || rawTitle);
-                if (node.getAttribute("title") !== title) node.setAttribute("title", title);
+                if (node.getAttribute("title") !== title) {
+                    if (title === null) node.removeAttribute("title");
+                    else node.setAttribute("title", title);
+                }
                 _i18nAttr.set(node, store);
             }
             // 图标按钮的 aria-label 同样按显式 key 翻译（无可见文字，读屏依赖它）
@@ -109,7 +117,10 @@
                     ? store._explicitAria : node.getAttribute("aria-label");
                 store._explicitAria = rawAria;
                 const aria = currentLang === CDMP_CONST.LANG_ZH ? rawAria : (i18nLookup(ariaKey) || rawAria);
-                if (node.getAttribute("aria-label") !== aria) node.setAttribute("aria-label", aria);
+                if (node.getAttribute("aria-label") !== aria) {
+                    if (aria === null) node.removeAttribute("aria-label");
+                    else node.setAttribute("aria-label", aria);
+                }
                 _i18nAttr.set(node, store);
             }
         }

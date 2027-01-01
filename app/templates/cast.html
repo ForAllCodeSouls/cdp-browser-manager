@@ -116,7 +116,8 @@
     const SETTINGS_KEY = CDMP_CONST.STORAGE.settings;
     let apiKey = QS.get("key") || "";
     try { if (!apiKey) apiKey = localStorage.getItem(KEY_STORAGE) || ""; } catch (e) {}
-    if (QS.get("key")) { try { localStorage.setItem(KEY_STORAGE, apiKey); } catch (e) {} }
+    // URL key 仅验证通过后才持久化，避免错误链接覆盖已保存的有效密钥。
+    if (QS.get("key")) { void CDMP_SHARED.verifyAndPersistKey(apiKey, KEY_STORAGE); }
 
     let settings = {};
     try { settings = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}") || {}; } catch (e) {}

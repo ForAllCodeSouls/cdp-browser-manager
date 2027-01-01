@@ -102,6 +102,8 @@
     } catch (e) {}
     try {
         window.addEventListener("storage", function (e) {
+            // 只跟随 localStorage；忽略同源 iframe 的 sessionStorage 改动，避免误同步主题。
+            if (e.storageArea && e.storageArea !== window.localStorage) return;
             // localStorage.clear() 的 storage 事件 key 为 null，也要同步回退默认主题。
             if (e.key === "uiTheme") apply(e.newValue || "dark", false);
             else if (!e.key) apply(readTheme(), false);

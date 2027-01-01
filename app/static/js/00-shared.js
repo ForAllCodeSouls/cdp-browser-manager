@@ -85,7 +85,25 @@ window.CDMP_SHARED = (function () {
         if (ticketValid(ticket)) { k = "ticket"; v = ticket.v; }
         else if (apiKey) { k = "key"; v = apiKey; }
         else return url;
-        return url + (url.includes("?") ? "&" : "?") + k + "=" + encodeURIComponent(v);
+        // R17：URL 可能带 #fragment，凭据必须插在片段之前才会发给服务端。
+        const i = url.indexOf("#");
+        const base = i < 0 ? url : url.slice(0, i);
+        return base + (base.includes("?") ? "&" : "?") + k + "=" + encodeURIComponent(v) +
+            (i < 0 ? "" : url.slice(i));
+    }
+    // 独立页从 URL 拿到 key 时先验证再持久化，避免错误 key 覆盖已保存的有效密钥。
+    async function verifyAndPersistKey(key, storageKey) {
+        if (!key) return false;
+        try {
+            const res = await fetch("/api/list", {
+                headers: authHeaders(key), cache: "no-store", redirect: "error",
+            });
+            if (res.status !== 200) return false;
+            localStorage.setItem(storageKey, key);
+            return true;
+        } catch (e) {
+            return false;
+        }
     }
     // 换票：requester 由页面提供（面板走 api()，独立页走 fetch 包装），
     // 便于测试继续用既有 mock，同时把 in-flight 守卫/字段写入/TTL 计算集中在共享层。
@@ -412,7 +430,7 @@ window.CDMP_SHARED = (function () {
 
     return {
         esc: esc, jsArg: jsArg, authHeaders: authHeaders, errText: errText,
-        ticketValid: ticketValid, keyQuery: keyQuery,
+        ticketValid: ticketValid, keyQuery: keyQuery, verifyAndPersistKey: verifyAndPersistKey,
         refreshTicket: refreshTicket, scheduleRenewal: scheduleRenewal,
         requestJson: requestJson,
         registerTimer: registerTimer, clearTimers: clearTimers,

@@ -1445,8 +1445,8 @@ class SecurityHeadersMiddleware:
     - X-Frame-Options: SAMEORIGIN —— /devtools 同屏页与抓屏页的同源 iframe 正常，
       但第三方站点无法把管理面板 / 分享页 frame 进去做点击劫持。
     - X-Content-Type-Options: nosniff —— 阻止浏览器把响应当成声明之外的 MIME 执行。
-    - Referrer-Policy: strict-origin-when-cross-origin —— 跨域只带 origin，
-      避免把带 ticket 的完整 URL 泄漏给外部资源；同源保留完整路径。
+    - Referrer-Policy: no-referrer —— 独立页面 URL 可能带短期票据或密钥，
+      不向任何资源请求发送 Referer，避免凭据落入访问日志（R17 收紧）。
     - Content-Security-Policy（仅自有页面）—— 资源收敛到同源 + ws/wss，
       面板内联事件处理器保留 'unsafe-inline'。
     - Permissions-Policy —— 关闭相机、麦克风、定位等面板不需要的浏览器能力。
@@ -1457,7 +1457,7 @@ class SecurityHeadersMiddleware:
 
     _HEADERS = (
         (b"x-content-type-options", b"nosniff"),
-        (b"referrer-policy", b"strict-origin-when-cross-origin"),
+        (b"referrer-policy", b"no-referrer"),
         (b"x-frame-options", b"SAMEORIGIN"),
         (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
     )

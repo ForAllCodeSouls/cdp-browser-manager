@@ -149,7 +149,8 @@
         if (saved === "zh" || saved === "en" || saved === "ja") uiLang = saved;
     } catch (e) {}
     try { if (!apiKey) apiKey = localStorage.getItem(KEY_STORAGE) || ""; } catch (e) {}
-    if (QS.get("key")) { try { localStorage.setItem(KEY_STORAGE, apiKey); } catch (e) {} }
+    // URL key 仅验证通过后才持久化，避免错误链接覆盖已保存的有效密钥。
+    if (QS.get("key")) { void CDMP_SHARED.verifyAndPersistKey(apiKey, KEY_STORAGE); }
 
     /* 短期票据：与 cast.html / 02-core.js 同策略。URL 里的 ticket 由本机 manager
        签发（06-boot.js 只在本机场景传 ticket，远端传 key），签发时刻未知，先按
