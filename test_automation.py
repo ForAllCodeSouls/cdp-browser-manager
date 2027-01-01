@@ -290,7 +290,11 @@ class StoreExtTests(_Base):
         self.assertNotIn("delay", span[1])
         self.assertEqual(st._clean_delay(-3), None)
         self.assertEqual(st._clean_delay(float("nan")), None)
+        self.assertEqual(st._clean_delay(float("inf")), None)
+        self.assertEqual(st._clean_delay(float("-inf")), None)
         self.assertEqual(st._clean_delay(999999), 60000)
+        # 无穷值坐标不得让录制事件入库抛 OverflowError
+        self.assertEqual(st._clean_rec_events([{"t": "click", "x": float("inf"), "delay": float("inf")}])[0]["x"], 0)
 
     def test_41_recordings_route_and_length_cap(self):
         from app import store_core as st

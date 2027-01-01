@@ -628,6 +628,16 @@ class LinkTokenRevokeTests(_PatchedMainTest):
         self._call(self._req(body={}, headers=self._auth()))
         self.assertEqual(APPMain.LINK_TOKENS, {})
 
+    def test_bad_json_does_not_revoke_all(self):
+        req = self._req(headers=self._auth())
+        async def _bad_json():
+            raise ValueError("malformed json")
+        req.json = _bad_json
+        with self.assertRaises(Exception) as ctx:
+            self._call(req)
+        self.assertEqual(getattr(ctx.exception, "status_code", None), 400)
+        self.assertIn("tok-2", APPMain.LINK_TOKENS)
+
 
 # ---------------------------------------------------------------- 小项
 class SmallItemsTests(_PatchedMainTest):

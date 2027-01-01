@@ -271,10 +271,11 @@ async def api_link_token_revoke(request: Request, token: str = ""):
     if not token:
         try:
             body = await request.json()
-            if isinstance(body, dict):
-                token = str(body.get("token") or "").strip()
-        except Exception:
-            token = ""
+        except Exception as exc:
+            # 坏 JSON 不能退化为「吊销全部」，否则畸形请求会误删所有接入令牌。
+            raise HTTPException(status_code=400, detail="请求体 JSON 无效") from exc
+        if isinstance(body, dict):
+            token = str(body.get("token") or "").strip()
     with _m()._STORE_LOCK:
         if token:
             if token not in _m().LINK_TOKENS:

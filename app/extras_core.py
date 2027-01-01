@@ -602,7 +602,8 @@ async def api_vault_secrets_delete(request: Request):
         if isinstance(secrets, dict):
             secrets.pop(name, None)
             vault["secrets"] = secrets
-            _vault_save(vault)
+            if not _vault_save(vault):
+                raise HTTPException(status_code=500, detail="保存保险库失败")
     _m().audit("vault.secret_del", detail=name[:40])
     return {"ok": True}
 

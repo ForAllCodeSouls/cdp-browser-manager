@@ -327,7 +327,7 @@ def _clean_delay(v):
         d = float(v)
     except (TypeError, ValueError):
         return None
-    if d != d or d < 0:  # NaN / 负数
+    if not 0 <= d < float("inf"):  # NaN / 负数 / 无穷值（无穷值转 int 会抛 OverflowError）
         return None
     return min(60000, int(d))
 
@@ -350,7 +350,7 @@ def _clean_rec_events(events) -> list:
             for k, hi in (("x", 100000), ("y", 100000), ("vw", 100000), ("vh", 100000)):
                 try:
                     item[k] = max(0, min(hi, int(round(float(ev.get(k) or 0)))))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     item[k] = 0
             for k in ("nx", "ny"):
                 try:
