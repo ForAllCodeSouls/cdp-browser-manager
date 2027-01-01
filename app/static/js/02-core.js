@@ -163,24 +163,31 @@
             if (remotePollTimer) { clearInterval(remotePollTimer); remotePollTimer = null; }
         }
 
+        let remoteRefreshBusy = false;  // 3s 轮询在途守卫，避免慢请求叠加覆盖
         async function refreshRemotePanel() {
+            if (remoteRefreshBusy) return;
+            remoteRefreshBusy = true;
             try {
-                const res = await fetch("/api/hosts", { headers: authHeaders() });
-                const data = await res.json();
-                renderRemoteHosts((data && data.hosts) || []);
-            } catch (e) {
-                $("remoteHostList").textContent = "主机列表加载失败：" + e.message;
-            }
-            try {
-                const res = await fetch("/api/link/token", { headers: authHeaders() });
-                if (res.status === 401) {
-                    $("linkTokenList").textContent = "本机启用了密钥，请先在「密钥」里输入后再管理令牌。";
-                    return;
+                try {
+                    const res = await fetch("/api/hosts", { headers: authHeaders() });
+                    const data = await res.json();
+                    renderRemoteHosts((data && data.hosts) || []);
+                } catch (e) {
+                    $("remoteHostList").textContent = "主机列表加载失败：" + e.message;
                 }
-                const data = await res.json();
-                renderLinkTokens((data && data.tokens) || []);
-            } catch (e) {
-                $("linkTokenList").textContent = "令牌信息加载失败：" + e.message;
+                try {
+                    const res = await fetch("/api/link/token", { headers: authHeaders() });
+                    if (res.status === 401) {
+                        $("linkTokenList").textContent = "本机启用了密钥，请先在「密钥」里输入后再管理令牌。";
+                        return;
+                    }
+                    const data = await res.json();
+                    renderLinkTokens((data && data.tokens) || []);
+                } catch (e) {
+                    $("linkTokenList").textContent = "令牌信息加载失败：" + e.message;
+                }
+            } finally {
+                remoteRefreshBusy = false;
             }
         }
 

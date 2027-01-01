@@ -263,7 +263,13 @@
         }
         // 连本机 /ws/state：任一台 manager 清单写入后立即收到，无需等 5 秒轮询。
         // M-52：断线重连指数退避 1s→2s→4s→8s…（上限 30s），连上后重置。
+        // M-52：断线重连指数退避 1s→2s→4s→8s…（上限 30s），连接稳定 5 秒后才重置。
         let stateWsRetryDelay = 1000;
+        let stateWsBackoffResetTimer = null;
+        function clearStateWsBackoffResetTimer() {
+            clearTimeout(stateWsBackoffResetTimer);
+            stateWsBackoffResetTimer = null;
+        }
         function connectStateWs() {
             if (stateWs && (stateWs.readyState === 0 || stateWs.readyState === 1)) return;
             if (authRequired && !apiKey) return;
@@ -274,7 +280,15 @@
             let ws;
             try { ws = new WebSocket(url); } catch (e) { scheduleStateWsRetry(); return; }
             stateWs = ws;
-            ws.onopen = () => { stateWsRetryDelay = 1000; };  // 连上后回到最短退避
+            ws.onopen = () => {
+                clearStateWsBackoffResetTimer();
+                stateWsBackoffResetTimer = setTimeout(() => {
+                    stateWsBackoffResetTimer = null;
+                    if (stateWs === ws && ws.readyState === WebSocket.OPEN) {
+                        stateWsRetryDelay = 1000;
+                    }
+                }, 5000);
+            };
             ws.onmessage = ev => {
                 let msg;
                 try { msg = JSON.parse(ev.data); } catch (e) { return; }
@@ -297,6 +311,7 @@
             ws.onerror = () => { try { ws.close(); } catch (e) {} };
         }
         function scheduleStateWsRetry() {
+            clearStateWsBackoffResetTimer();
             if (stateWsManualClose || stateWsRetry) return;
             const delay = stateWsRetryDelay;
             stateWsRetryDelay = Math.min(30000, delay * 2);

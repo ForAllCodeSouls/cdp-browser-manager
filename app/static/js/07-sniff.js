@@ -111,7 +111,7 @@
     }
 
     function applySnapshot(snap) {
-        allRows = Array.isArray(snap.rows) ? snap.rows.slice() : [];
+        allRows = Array.isArray(snap.rows) ? snap.rows.slice(0, limit + 400) : [];
         hiddenSeqs.clear(); // 快照行已由服务端按规则过滤，实时计数基线重置
         statsNow = { total: snap.total || 0, filtered: snap.filtered || 0, matched: snap.matched || 0 };
         buildFilterOptions();
@@ -535,7 +535,7 @@
         try {
             const d = await api("/api/sniff/rows?" + qs.toString(), {}, 15000);
             lastSnapshot = d;
-            allRows = Array.isArray(d.rows) ? d.rows.slice() : [];
+            allRows = Array.isArray(d.rows) ? d.rows.slice(0, limit + 400) : [];
             hiddenSeqs.clear(); // 以服务端数据为新基线，实时计数重新累积
             statsNow = { total: d.total || 0, filtered: d.filtered || 0, matched: d.matched || 0 };
             serverMatched = d.matched || 0;
