@@ -13,3 +13,7 @@ dist_slim/
 build_slim/
 .tmp_mem_base/
 *.log
+
+# product-iteration-loop 本机绑定（含本机路径与技能版本，不入库）
+.pil-state.json
+AGENTS.md
