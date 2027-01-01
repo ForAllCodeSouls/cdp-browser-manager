@@ -185,7 +185,6 @@
         try {
             const _i18nObserver = new MutationObserver(function (muts) {
                 if (_i18nApplying) return;
-                let changed = false;
                 muts.forEach(function (m) {
                     if (m.type === "childList") {
                         Array.prototype.forEach.call(m.addedNodes, function (n) {
@@ -202,10 +201,8 @@
                             }
                             i18nWalk(n);
                         });
-                        changed = true;
                     }
                 });
-                if (changed && currentLang !== CDMP_CONST.LANG_ZH) { /* 文本节点改动由 addedNodes 的 walk 处理 */ }
             });
             _i18nObserver.observe(document.body, { childList: true, subtree: true });
         } catch (e) {}

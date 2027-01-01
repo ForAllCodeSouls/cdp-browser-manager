@@ -266,7 +266,7 @@
             const d = new Date(n * 1000);
             return isNaN(d.getTime()) ? "" : d.toLocaleString("zh-CN", { hour12: false });
         }
-        function searchHitHtml(h, limit) {
+        function searchHitHtml(h) {
             const type = h.type || "";
             const title = String(h.title || h.id || "");
             const sub = String(h.sub || "");
@@ -304,8 +304,7 @@
             let total = 0;
             SEARCH_GROUP_META.forEach(function (pair) { total += Number(counts[pair[0]] || 0); });
             if (meta) {
-                meta.textContent = "共命中 " + total + " 条（每类最多显示 " + limit + " 条）" +
-                    (data.types && data.types !== "all" ? "" : "");
+                meta.textContent = "共命中 " + total + " 条（每类最多显示 " + limit + " 条）";
             }
             if (!total) {
                 box.innerHTML = '<div class="dev-empty">没有找到与「' + esc(String(data.q || "")) +
@@ -322,7 +321,7 @@
                 html += '<div class="search-group" data-search-group="' + esc(key) + '">' +
                     '<div class="search-group-head"><span data-i18n="' + esc(label) + '">' + esc(label) + '</span>' +
                     '<span class="search-count">' + cnt + (cnt > shown.length ? '（显示前 ' + shown.length + ' 条）' : '') + '</span></div>' +
-                    (shown.length ? shown.map(function (h) { return searchHitHtml(h, limit); }).join("")
+                    (shown.length ? shown.map(function (h) { return searchHitHtml(h); }).join("")
                         : '<div class="dev-empty">该类暂无更多结果</div>') +
                 '</div>';
             });

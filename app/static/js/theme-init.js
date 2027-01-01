@@ -71,7 +71,7 @@
         return IDS.indexOf(t) >= 0 ? t : "dark";
     }
     function isLight(theme) { return theme === "light" || theme === "mint"; }
-    // 页面顶部的「一键深/浅」按钮：同步 aria-pressed 与提示文字。
+    // 页面顶部的「一键深/浅」按钮：同步 aria-pressed 状态。
     function syncToggleButtons(t) {
         try {
             var list = document.querySelectorAll("[data-theme-toggle]");
@@ -97,9 +97,8 @@
     try {
         if (document.readyState === "loading") {
             document.addEventListener("DOMContentLoaded", function () { syncToggleButtons(current()); });
-        } else {
-            syncToggleButtons(current());
         }
+        // DOM 已就绪时上方 apply() 已同步过按钮，无需重复调用。
     } catch (e) {}
     try {
         window.addEventListener("storage", function (e) {

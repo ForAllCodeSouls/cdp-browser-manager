@@ -223,11 +223,7 @@ window.CDMP_SHARED = (function () {
     const _TIMERS = Object.create(null);
     function registerTimer(id, handle) {
         const key = String(id);
-        const prev = _TIMERS[key];
-        if (prev && prev.handle) clearInterval(prev.handle);
-        if (prev && prev.visHandler && typeof document !== "undefined") {
-            document.removeEventListener("visibilitychange", prev.visHandler);
-        }
+        clearTimers(key); // 复用统一清理，避免与 clearTimers 重复维护句柄/监听器
         _TIMERS[key] = { handle: handle, visHandler: null };
         return handle;
     }

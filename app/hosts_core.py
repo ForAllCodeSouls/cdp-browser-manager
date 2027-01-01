@@ -260,9 +260,9 @@ async def api_link_token_create(request: Request):
 async def api_link_token_revoke(request: Request, token: str = ""):
     """吊销接入令牌：token 为空时吊销全部。吊销后旧连接串立即失效。
 
-    token 的取值优先级（M-50）：query `?token=`（旧前端兼容）< `X-Token` 头
-    < body JSON `{"token": ...}`——body/header 不进访问日志，是前端迁移的
-    目标形态；三者同时出现时以后者为准。
+    token 的取值优先级（M-50）：query `?token=`（旧前端兼容）> `X-Token` 头
+    > body JSON `{"token": ...}`——按此顺序取第一个非空值；body/header 不进
+    访问日志，是前端迁移的目标形态。
     """
     if not _m().long_lived_key_ok(_m().request_credential(request)):
         raise HTTPException(status_code=401, detail="API 密钥无效或缺失")

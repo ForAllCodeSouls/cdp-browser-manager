@@ -5,7 +5,7 @@
   命名空间与拆分前完全一致，外部调用 `main.store_load(...)` 不受影响。
 - 对 main 全局的依赖用 `_m()` 运行时访问而非 import 快照，保证测试
   `patch.object(main, "_load_json", ...)` 等打桩仍然生效。
-- `app` 对象在模块 import 时绑定一次；它本身不会被替换，路由装饰器正常注册。
+- 路由通过模块末尾的 `register(app)` 统一注册到 FastAPI 实例（不在 import 时绑定）。
 """
 
 import os
