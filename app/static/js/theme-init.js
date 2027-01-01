@@ -17,11 +17,11 @@
     // 每个主题 favicon 的窗口底色 / 描边强调色 / 标签圆点色
     var PALETTE = {
         dark:     { bg: "#1a1d27", accent: "#5b8cff", dot: "#f7b955" },
-        light:    { bg: "#f4f6fb", accent: "#3b6fe0", dot: "#c47f10" },
+        light:    { bg: "#f4f6fb", accent: "#2f5fc8", dot: "#965e08" },
         sakura:   { bg: "#170f1f", accent: "#ff7eb6", dot: "#ffc56b" },
         nocturne: { bg: "#070d1e", accent: "#4fc8ff", dot: "#ffd166" },
         crimson:  { bg: "#120a0e", accent: "#e2495c", dot: "#e8b45c" },
-        mint:     { bg: "#eefaf6", accent: "#16a88a", dot: "#c47f10" }
+        mint:     { bg: "#eefaf6", accent: "#09735e", dot: "#965e08" }
     };
     function readTheme() {
         var t = "dark";
