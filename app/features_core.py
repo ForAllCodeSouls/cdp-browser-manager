@@ -140,6 +140,13 @@ _notify_last: dict = {}
 _notify_lock = threading.Lock()
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Webhook 不允许被重定向到其它地址，避免凭据/ payload 被转交第三方。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _post_webhook(url: str, payload: dict) -> None:
     """在后台线程里 POST JSON；任何失败只记日志，绝不影响主流程。"""
     try:
@@ -148,7 +155,8 @@ def _post_webhook(url: str, payload: dict) -> None:
             url, data=data, method="POST",
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        with opener.open(req, timeout=5) as resp:
             resp.read(1024)
     except Exception as e:
         _m().log.warning("异常通知推送失败: %s", e)
@@ -202,15 +210,25 @@ async def api_config_export():
         "exported_at": time.time(),
         "data": {},
     }
+    missing = object()
+    failed = []
     for key in BACKUP_KEYS:
         path = files.get(key)
         if not path:
             continue
         try:
-            payload["data"][key] = _m()._load_json(path, None)
-        except Exception:
-            payload["data"][key] = None
-    _m().audit("config.export", detail=f"{len(payload['data'])} kinds")
+            value = _m()._load_json(path, missing)
+        except Exception as e:
+            value = missing
+            _m().log.warning("配置备份读取失败 (%s): %s", key, e)
+        if value is missing:
+            failed.append(key)
+            continue
+        payload["data"][key] = value
+    detail = f"{len(payload['data'])} kinds"
+    if failed:
+        detail += ", 读取失败 " + ",".join(failed)
+    _m().audit("config.export", detail=detail)
     return JSONResponse(payload)
 
 
@@ -226,10 +244,14 @@ async def api_config_import(request: Request):
     data = body.get("data")
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="备份 data 必须是对象")
-    files = _m().STORE_FILES
     # 只恢复白名单键，且只接受该键原本的 JSON 类型（list/dict），
     # 杜绝导入畸形数据把 GET 接口再打回 500（第 15 轮脏列表教训）。
+    # 错型键沿用既定「跳过并返回 200」契约，同时在响应中显式列出，
+    # 避免用户误以为该类配置已恢复。
+    files = _m().STORE_FILES
     restored = []
+    skipped = []
+    failed = []
     with _m()._STORE_LOCK:
         for key in BACKUP_KEYS:
             if key not in data or key not in files:
@@ -238,12 +260,23 @@ async def api_config_import(request: Request):
             if value is None:
                 continue
             if not isinstance(value, (list, dict)):
+                skipped.append(key)
                 continue
-            if not _m()._save_json(files[key], value):
-                raise HTTPException(status_code=500, detail="数据目录不可写，恢复中断")
-            restored.append(key)
-    _m().audit("config.import", detail=f"{len(restored)} kinds")
-    return {"ok": True, "restored": restored}
+            try:
+                saved = _m()._save_json(files[key], value)
+            except Exception as e:
+                _m().log.warning("配置恢复写入失败 (%s): %s", key, e)
+                saved = False
+            (restored if saved else failed).append(key)
+    if failed:
+        raise HTTPException(
+            status_code=500,
+            detail="配置恢复部分失败（已恢复 " + ",".join(restored or ["无"]) +
+                   "，失败 " + ",".join(failed) + "）",
+        )
+    _m().audit("config.import", detail=f"{len(restored)} kinds" +
+               (", 跳过 " + ",".join(skipped) if skipped else ""))
+    return {"ok": True, "restored": restored, "skipped": skipped}
 
 
 def register(app):

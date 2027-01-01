@@ -6237,6 +6237,7 @@ async def api_batch_exec(request: Request):
             params.pop("referrer")
     results = []
     deadline = time.monotonic() + BATCH_EXEC_TIMEOUT
+    truncated = len(targets) > 100
     selected = list(targets[:100])
 
     def _sid_of(item) -> str:
@@ -6287,7 +6288,7 @@ async def api_batch_exec(request: Request):
                               detail=f"{len(results)} 个目标 · {method}")
     except Exception:
         pass
-    return {"results": results}
+    return {"results": results, "truncated": truncated}
 
 
 # ---- 资源监控：逐实例容器 CPU/内存/网络 ----

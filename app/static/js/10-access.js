@@ -235,9 +235,12 @@
             data.groups.instances = Array.isArray(data.groups.instances) ? data.groups.instances : [];
             data.counts = data.counts || {};
             const seen = {};
-            data.groups.instances.forEach(function (h) { seen[String(h.sid || h.id)] = true; });
-            let added = 0;
+            data.groups.instances.forEach(function (h) {
+                if (!h || typeof h !== "object") return;
+                seen[String(h.sid || h.id)] = true;
+            });
             for (const inst of Object.values(instances || {})) {
+                if (!inst || typeof inst !== "object") continue;
                 const host = inst.host || CDMP_CONST.HOST_LOCAL;
                 if (host === CDMP_CONST.HOST_LOCAL) continue; // 本机实例由服务端搜索覆盖
                 if (seen[String(inst.sid)]) continue;
@@ -256,9 +259,7 @@
                     status: inst.status || "", tags: tags, note: inst.note || "",
                 });
                 data.counts.instances = (Number(data.counts.instances) || 0) + 1;
-                added++;
             }
-            if (added) data.truncated = true;
         }
         function fmtSearchTime(ts) {
             const n = Number(ts);
@@ -306,9 +307,12 @@
             if (meta) {
                 meta.textContent = "共命中 " + total + " 条（每类最多显示 " + limit + " 条）";
             }
+            const errorHint = Array.isArray(data.errors) && data.errors.length
+                ? '<div class="res-hint topo-err">部分数据源读取失败：' + esc(data.errors.join("；")) + '</div>'
+                : "";
             if (!total) {
                 box.innerHTML = '<div class="dev-empty">没有找到与「' + esc(String(data.q || "")) +
-                    '」匹配的主机、实例、抓包、审计或片段。</div>';
+                    '」匹配的主机、实例、抓包、审计或片段。</div>' + errorHint;
                 return;
             }
             let html = "";
@@ -325,10 +329,7 @@
                         : '<div class="dev-empty">该类暂无更多结果</div>') +
                 '</div>';
             });
-            if (Array.isArray(data.errors) && data.errors.length) {
-                html += '<div class="res-hint topo-err">部分数据源读取失败：' + esc(data.errors.join("；")) + '</div>';
-            }
-            box.innerHTML = html;
+            box.innerHTML = html + errorHint;
         }
         async function runGlobalSearch() {
             const qEl = $("searchInput");

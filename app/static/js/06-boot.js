@@ -291,7 +291,8 @@
         // 收集当前已打开画面的实例标签作为批量目标（批量执行 / 批量打开网址共用）。
         function collectBatchTargets() {
             const targets = [];
-            for (const i of Object.values(instances)) {
+            for (const i of Object.values(instances || {})) {
+                if (!i || typeof i !== "object") continue;
                 let tids = [];
                 try { tids = JSON.parse(sessionStorage.getItem("tabs_" + i.sid) || "[]"); } catch (e) {}
                 const tid = (tids[0] || {}).id;
@@ -335,9 +336,14 @@
                     params: { url: url } })
             }).then(d => {
                 const results = d.results || [];
+                if (!results.length) {
+                    $("batchUrlResult").textContent = "未返回执行结果";
+                    toast("批量打开未返回结果", "warn");
+                    return;
+                }
                 const okCount = results.filter(r => r.ok).length;
                 $("batchUrlResult").textContent = results.map(r =>
-                    (r.ok ? "✓ " : "✗ ") + r.sid.slice(0, 8) + " " +
+                    (r.ok ? "✓ " : "✗ ") + String(r.sid || "").slice(0, 8) + " " +
                     (r.ok ? "已跳转" : (r.error || "失败"))
                 ).join("\n");
                 toast("批量打开完成：" + okCount + "/" + results.length + " 成功", okCount === results.length ? "ok" : "error");
@@ -980,12 +986,25 @@
         function replayRecording(id) {
             // 屏幕锁期间禁止回放：与画面输入拦截同一语义，防止误触发自动化操作。
             if (screenLocked) { toast("屏幕锁定期间禁止回放，请先解锁"); return; }
+            // R11：固定本次回放的实例与标签；中途切换实例或上锁立即中止，
+            // 避免旧标签事件落到新实例上。
+            const sid = selectedSid;
+            if (!sid) { toast("请先选中一个实例"); return; }
+            let tids = []; try { tids = JSON.parse(sessionStorage.getItem("tabs_" + sid) || "[]"); } catch (e) {}
+            const tid = (tids[0] || {}).id || castPreferredTid || (castState && castState.tid);
+            if (!tid) { toast("未获取到当前标签"); return; }
+            const instUrl = "/api/instance/" + encodeURIComponent(sid);
+            const aborted = {};
+            const checkReplay = () => {
+                if (screenLocked || selectedSid !== sid) {
+                    toast(screenLocked ? "屏幕已锁定，回放已中止" : "选中的实例已切换，回放已中止", "warn");
+                    throw aborted;
+                }
+            };
             api("/api/recordings").then(d => {
+                checkReplay();
                 const r = (d.recordings || []).find(x => x.id === id);
-                if (!r || !selectedSid) { toast("请先选中一个实例"); return; }
-                let tids = []; try { tids = JSON.parse(sessionStorage.getItem("tabs_" + selectedSid) || "[]"); } catch (e) {}
-                const tid = (tids[0] || {}).id || castPreferredTid || (castState && castState.tid);
-                if (!tid) { toast("未获取到当前标签"); return; }
+                if (!r) { toast("未找到该录制", "error"); return; }
                 const keyEvents = (r.events || []).filter(e => e && e.t === "key");
                 const soloV = keyEvents.length === 1 && keyEvents[0].key === "v";
                 let skippedKeys = 0;
@@ -993,6 +1012,7 @@
                 let chain = Promise.resolve();
                 (r.events || []).forEach(ev => {
                     chain = chain.then(() => {
+                        checkReplay();
                         if (ev.t === "click") {
                             // R3-12：按当前画面容器尺寸把归一化比例换回像素；
                             // 老数据没有 nx/ny，或容器尺寸读不到时退回原始像素坐标。
@@ -1001,10 +1021,11 @@
                                 ? Math.round(ev.nx * box.width) : Math.round(ev.x);
                             const py = (typeof ev.ny === "number" && box.height)
                                 ? Math.round(ev.ny * box.height) : Math.round(ev.y);
-                            return api("/api/instance/" + encodeURIComponent(selectedSid) + "/targets/" +
-                                encodeURIComponent(tid) + "/activate", { method: "POST" }).then(() => {
+                            return api(instUrl + "/targets/" + encodeURIComponent(tid) + "/activate",
+                                { method: "POST" }).then(() => {
+                                checkReplay();
                                 // 用 Runtime.evaluate 在坐标处派发点击（浏览器内 DOM 坐标近似）
-                                return api("/api/instance/" + encodeURIComponent(selectedSid) + "/cmd", {
+                                return api(instUrl + "/cmd", {
                                     method: "POST", headers: { "Content-Type": "application/json" },
                                     body: JSON.stringify({ target_id: tid, method: "Runtime.evaluate",
                                         params: { expression:
@@ -1020,7 +1041,7 @@
                             const skip = unreplayableKey(ev, prevKey, soloV);
                             prevKey = ev.key;
                             if (skip) { skippedKeys++; return Promise.resolve(); }
-                            const send = (params) => api("/api/instance/" + encodeURIComponent(selectedSid) + "/cmd", {
+                            const send = (params) => api(instUrl + "/cmd", {
                                 method: "POST", headers: { "Content-Type": "application/json" },
                                 body: JSON.stringify({ target_id: tid, method: "Input.dispatchKeyEvent", params: params })
                             });
@@ -1036,7 +1057,9 @@
                 return chain.then(() => skippedKeys);
             }).then(skipped => toast(skipped
                 ? "回放完成，已跳过 " + skipped + " 个无法回放的按键"
-                : "回放完成", "ok")).catch(e => toast("回放失败: " + e.message, "error"));
+                : "回放完成", "ok")).catch(e => {
+                if (e !== aborted) toast("回放失败: " + e.message, "error");
+            });
         }
         async function deleteRecording(id) {
             if (!await ask("确定删除这段录制？删除后无法回放。", { title: "删除录制", okText: "删除", danger: true })) return;
@@ -1426,7 +1449,10 @@
                 msg.textContent = "正在导入…";
                 api("/api/config/import", { method: "POST", headers: { "Content-Type": "application/json" },
                     body: JSON.stringify(parsed) }).then(r => {
-                    msg.textContent = "导入完成，已恢复: " + ((r.restored || []).join(", ") || "无") + "（刷新页面生效）";
+                    const skipped = (r && r.skipped) || [];
+                    msg.textContent = "导入完成，已恢复: " + ((r.restored || []).join(", ") || "无") +
+                        (skipped.length ? "；已跳过格式异常项: " + skipped.join(", ") : "") +
+                        "（刷新页面生效）";
                     toast("配置已恢复，请刷新页面", "ok");
                 }).catch(e => { msg.textContent = "导入失败: " + e.message; });
             };
@@ -1436,10 +1462,13 @@
         }
 
         // ---- 异常主动通知配置 ----
+        let notifyCfgSeq = 0;
         function openNotifyCfg() {
             $("toolMenu").classList.remove("open");
             $("notifyMask").classList.add("open");
+            const seq = ++notifyCfgSeq;
             api("/api/notify/config").then(cfg => {
+                if (seq !== notifyCfgSeq) return; // 弹窗已重开/关闭，丢弃迟到响应
                 $("notifyEnabled").checked = !!(cfg && cfg.enabled);
                 $("notifyUrl").value = (cfg && cfg.url) || "";
                 const evs = (cfg && cfg.events) || [];
@@ -1448,7 +1477,7 @@
                 $("notifyOffline").checked = evs.indexOf("offline") >= 0;
             }).catch(e => toast("读取通知配置失败: " + e.message, "error"));
         }
-        function closeNotifyCfg() { $("notifyMask").classList.remove("open"); }
+        function closeNotifyCfg() { notifyCfgSeq++; $("notifyMask").classList.remove("open"); }
         function saveNotifyCfg() {
             const events = [];
             if ($("notifyOom").checked) events.push("oom");
