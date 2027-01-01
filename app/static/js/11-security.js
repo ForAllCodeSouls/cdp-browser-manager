@@ -328,7 +328,7 @@ async function testInterceptDraft() {
         else if (r.action === "header") desc = "改写请求头：" + JSON.stringify(r.headers || {});
         else if (r.action === "delay") desc = "延迟 " + (r.delay_ms || 0) + " 毫秒后放行";
         else if (r.action === "block") desc = "直接拦截（BlockedByClient）";
-        if (out) out.textContent = "命中规则：" + esc(desc) + "。";
+        if (out) out.textContent = "命中规则：" + desc + "。";
     } catch (e) {
         if (out) out.textContent = "试运行失败：" + secErr(e);
         toast("试运行失败：" + secErr(e), "error");
@@ -575,7 +575,7 @@ function renderAuditVerify(d) {
     if (!box) return;
     d = d || {};
     const state = d.anchor_state || "";
-    let badge = "锚点一致";
+    let badge = d.anchor_ok === true ? "锚点一致" : "校验结果未知";
     let cls = "sev-low";
     if (d.anchor_ok === false) { badge = "锚点不一致（可能被篡改或截断）"; cls = "sev-high"; }
     else if (state === "initialized") { badge = "首次校验，已写入锚点"; cls = ""; }

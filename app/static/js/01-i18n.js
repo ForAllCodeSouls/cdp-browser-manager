@@ -6,7 +6,7 @@
         // 切回中文时从 WeakMap 恢复原文。字典未收录的中文保持原样，不影响功能。
         const I18N = {
             "CDP Browser Manager": {en:"CDP Browser Manager", ja:"CDP ブラウザマネージャー"},
-            "完整 / 无头双内核 · VNC / CDP 抓屏可切换 · 用户目录可临时/持久": {en:"Full / headless dual engine · switchable VNC / CDP capture · temporary or persistent profiles", ja:"フル/ヘッドレス双眼 · VNC/CDP 画面切替可 · プロファイル一時/永続"},
+            "完整 / 无头双内核 · VNC / CDP 抓屏可切换 · 用户目录可临时/持久": {en:"Full / headless dual engine · switchable VNC / CDP capture · temporary or persistent profiles", ja:"フル/ヘッドレスデュアルエンジン · VNC/CDP 画面切替可 · プロファイル一時/永続"},
             "仅限合法授权的自动化测试与内网使用，禁止用于任何非法用途": {en:"For authorized automation and internal use only. Illegal use is prohibited.", ja:"正規に許可された自動テストと社内利用のみ。不正利用は禁止です。"},
             "运行日志": {en:"Logs", ja:"ログ"},
             "开发者工具": {en:"Dev Tools", ja:"開発ツール"},

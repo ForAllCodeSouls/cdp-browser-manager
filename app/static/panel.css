@@ -448,7 +448,8 @@
             border: 1px solid rgba(240,163,94,.28); border-radius: 6px;
             white-space: normal; line-height: 1.5; cursor: help;
         }
-        html[data-theme="light"] .side-empty.host-error { color: #a15b12; background: rgba(240,163,94,.12); }
+        html[data-theme="light"] .side-empty.host-error,
+        html[data-theme="mint"] .side-empty.host-error { color: #a15b12; background: rgba(240,163,94,.12); }
 
         /* 实例列表按「临时实例 / 持久实例」分组：标题可折叠，右侧各有新建 + 停止图标 */
         .inst-group { border-bottom: 1px solid var(--border); }
