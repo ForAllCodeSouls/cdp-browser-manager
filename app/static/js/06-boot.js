@@ -376,7 +376,7 @@
                     $("snipCode").value = s.code; $("snipName").value = s.name;
                     const g = $("snipGroup"); if (g) g.value = s.group || "";
                 }
-            });
+            }).catch(e => toast("加载片段失败: " + e.message, "error"));
         }
         async function deleteSnippet(id) {
             if (!await ask("确定删除这个脚本片段？删除后无法恢复。", { title: "删除片段", okText: "删除", danger: true })) return;
@@ -441,7 +441,7 @@
                     $("createTimezone").value = String(c.timezone || "").trim();
                 }
                 toast("模板已应用到新建弹窗", "ok");
-            });
+            }).catch(e => toast("应用模板失败: " + e.message, "error"));
         }
         async function deleteTpl(id) {
             if (!await ask("确定删除这个实例配置模板？删除后无法恢复。", { title: "删除模板", okText: "删除", danger: true })) return;

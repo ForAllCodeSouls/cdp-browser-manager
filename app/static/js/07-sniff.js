@@ -81,6 +81,8 @@
         try { ws = new WebSocket(url); } catch (e) { scheduleReconnect(); return; }
         ws.onmessage = function (ev) {
             let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+            // 服务端可能发送 null 或非对象帧，直接读 m.type 会抛 TypeError 中断消息处理。
+            if (m === null || typeof m !== "object") return;
             if (m.type === "snapshot") {
                 lastSnapshot = m.data || {};
                 filters = lastSnapshot.filters || filters;

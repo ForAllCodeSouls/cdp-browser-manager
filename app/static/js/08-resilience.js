@@ -78,7 +78,24 @@ async function loadResilience(silent) {
             '<button class="btn-mini btn-danger" onclick="resilienceDrain()">排空空闲实例</button></div></div>';
         html += '<div class="res-hint">上次巡检：' + (d.last_check ? new Date(d.last_check * 1000).toLocaleTimeString() : "尚未执行") +
             ' · ' + esc(d.last_action || "无需处理") + '</div>';
+        // 轮询刷新前记住正在编辑的输入框，避免整块重绘清空用户未保存的设置。
+        const active = document.activeElement;
+        const edit = active instanceof HTMLInputElement && active.id && body.contains(active)
+            ? { id: active.id, value: active.value, checked: active.checked,
+                start: active.selectionStart, end: active.selectionEnd }
+            : null;
         body.innerHTML = html;
+        if (edit) {
+            const input = document.getElementById(edit.id);
+            if (input instanceof HTMLInputElement && body.contains(input)) {
+                input.value = edit.value;
+                input.checked = edit.checked;
+                input.focus({ preventScroll: true });
+                if (edit.start !== null && edit.end !== null) {
+                    try { input.setSelectionRange(edit.start, edit.end); } catch (e) {}
+                }
+            }
+        }
         const list = body.querySelector(".res-list");
         if (list) list.addEventListener("click", function (e) {
             const btn = e.target.closest("[data-res-probe]");
