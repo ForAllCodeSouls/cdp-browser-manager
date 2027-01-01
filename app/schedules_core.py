@@ -140,7 +140,8 @@ def schedule_run(job: dict) -> None:
             for t in targets:
                 if time.time() >= deadline:
                     _m().log.warning("定时任务 eval 超时，提前结束: %s", name)
-                    break
+                    raise RuntimeError(
+                        "eval 任务超时，仅下发 %d/%d 个目标" % (sent, len(targets)))
                 _m().cdp_command(t.get("sid", ""), t.get("tid", ""), "Runtime.evaluate",
                             {"expression": job.get("expression", ""), "returnByValue": True})
                 sent += 1
@@ -174,7 +175,11 @@ def schedule_run(job: dict) -> None:
     if error:
         _set_job_status(jid, "error", error)
     else:
-        _m().audit("schedule.run", detail=name)
+        # 审计失败不得阻断执行结果回写（否则面板一直看不到本轮状态）。
+        try:
+            _m().audit("schedule.run", detail=name)
+        except Exception as ae:
+            _m().log.debug("定时任务审计写入失败: %s", ae)
         _set_job_status(jid, "ok")
         # 成功仅按采样率保留轻量样本（默认 0，不增加磁盘占用）
         try:
@@ -272,47 +277,65 @@ def _next_run_for(job: dict, now: float) -> float:
 
 
 def schedule_tick() -> None:
-    now = time.time()
-    with SCHEDULE_LOCK:
-        jobs = _load_jobs()
-    # R4-07：逐条健壮判定，单条坏数据不得让整轮 tick 抛错停摆。
-    due = [j for j in jobs
-           if isinstance(j, dict) and _job_enabled(j) and _job_next_run(j) <= now]
+    """领取到期任务并回写调度字段；到期判定与占位在同一临界区，防并发重复执行。"""
+    pending = []
     submitted = []
-    for job in due:
-        jid = job.get("id")
-        # R3-09：同一 job 仍在跑则跳过本轮（防重叠）；并发达标时本轮不提交，
-        # 下一轮 tick 重试（其 next_run 未回写，仍为 due）。并发峰值受
-        # SCHEDULE_MAX_WORKERS 限制。
+
+    def rollback():
         with _running_lock:
-            if jid in _running_ids or _ACTIVE["count"] >= SCHEDULE_MAX_WORKERS:
-                continue
-            _running_ids.add(jid)
-            _ACTIVE["count"] += 1
-            _ACTIVE["peak"] = max(_ACTIVE["peak"], _ACTIVE["count"])
-        submitted.append(job)
-    if submitted:
-        # 本轮所有已提交任务的 next_run 合并为一次 load+save（R2-01）：消除
-        # N 个任务 × 全文件读写的 O(N) 放大，也把「用户编辑被 tick 旧快照
-        # 覆盖」的丢失更新窗口缩到单次原子写。被跳过的（running）不回写，
-        # 下一轮 tick 仍会被判定为 due 并重新尝试。
-        # 必须先写调度字段再启动线程：否则线程写回的 last_status/last_error
-        # 会被这里的旧快照盖掉，面板又变回「一切正常」。
+            for jid in pending:
+                if jid in _running_ids:
+                    _running_ids.remove(jid)
+                    _ACTIVE["count"] -= 1
+            pending.clear()
+
+    try:
         with SCHEDULE_LOCK:
-            current = _load_jobs()
-            sub_ids = {j.get("id") for j in submitted}
-            for j in current:
-                # 存量 schedules.json 可能混有非 dict 元素，回写阶段同样要跳过。
-                if not isinstance(j, dict) or j.get("id") not in sub_ids:
+            now = time.time()
+            jobs = _load_jobs()
+            # R4-07：逐条健壮判定，单条坏数据不得让整轮 tick 抛错停摆。
+            due = [j for j in jobs
+                   if isinstance(j, dict) and _job_enabled(j) and _job_next_run(j) <= now]
+            for job in due:
+                jid = job.get("id")
+                # 不可哈希的脏 id 直接跳过，避免 _running_ids.add 抛错中断整轮。
+                if isinstance(jid, bool) or not isinstance(jid, (str, int)):
                     continue
-                j["next_run"] = _next_run_for(j, now)
-                j["last_run"] = now
-            if not _m().store_save("schedules", current):
+                # R3-09：同一 job 仍在跑则跳过本轮（防重叠）；并发达标时本轮不提交，
+                # 下一轮 tick 重试。锁内复核 next_run，避免并发 tick 拿到旧到期快照后重复执行。
+                with _running_lock:
+                    if (jid in _running_ids
+                            or _ACTIVE["count"] >= SCHEDULE_MAX_WORKERS
+                            or _job_next_run(job) > now):
+                        continue
+                    _running_ids.add(jid)
+                    _ACTIVE["count"] += 1
+                    _ACTIVE["peak"] = max(_ACTIVE["peak"], _ACTIVE["count"])
+                pending.append(jid)
+                submitted.append(job)
+                job["next_run"] = _next_run_for(job, now)
+                job["last_run"] = now
+            if submitted and not _m().store_save("schedules", jobs):
                 _m().log.warning("定时任务调度字段回写失败：数据目录不可写")
-    for job in submitted:
-        # 用 threading.Thread 保留测试 patch 后的同步执行语义。
-        threading.Thread(target=_schedule_run_tracked, args=(job,),
-                         daemon=True, name=f"sched-job-{job.get('id')}").start()
+        for job in submitted:
+            # 用 threading.Thread 保留测试 patch 后的同步执行语义。
+            jid = job.get("id")
+            try:
+                threading.Thread(target=_schedule_run_tracked, args=(job,),
+                                 daemon=True, name=f"sched-job-{jid}").start()
+            except Exception:
+                with _running_lock:
+                    if jid in _running_ids:
+                        _running_ids.remove(jid)
+                        _ACTIVE["count"] -= 1
+                    if jid in pending:
+                        pending.remove(jid)
+                raise
+            if jid in pending:
+                pending.remove(jid)
+    except Exception:
+        rollback()
+        raise
 
 
 def schedule_loop() -> None:
@@ -353,6 +376,8 @@ def _parse_enabled(value) -> bool:
 
 def _parse_interval(value) -> int:
     try:
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError
         interval = int(value if value not in (None, "") else 3600)
     except (TypeError, ValueError, OverflowError):
         # JSON 里 1e400 会被 json.loads 解析成 inf（非标准但默认接受），
@@ -361,6 +386,8 @@ def _parse_interval(value) -> int:
         raise HTTPException(status_code=400, detail="interval_sec 必须是 ≥60 的整数")
     if interval < 60:
         raise HTTPException(status_code=400, detail="interval_sec 必须 ≥60 秒")
+    if interval > 86400 * 30:
+        raise HTTPException(status_code=400, detail="interval_sec 必须 ≤2592000 秒")
     return interval
 
 
@@ -422,9 +449,15 @@ async def api_schedules_save(request: Request):
         }
         if idx >= 0:
             # 编辑任务时保留上次执行结果，别把它清成「从未运行」。
-            for key in ("last_status", "last_error", "last_attempt", "fail_count", "next_run"):
-                if key in items[idx]:
-                    item[key] = items[idx][key]
+            old = items[idx]
+            for key in ("last_run", "last_status", "last_error", "last_attempt", "fail_count"):
+                if key in old:
+                    item[key] = old[key]
+            # 周期未变才沿用旧 next_run；改了 cron/interval 需按新配置重算，
+            # 否则用户调短周期后仍要等旧的下次执行时间。
+            if ("next_run" in old and old.get("cron") == item.get("cron")
+                    and old.get("interval_sec") == item.get("interval_sec")):
+                item["next_run"] = old["next_run"]
             items[idx] = item
         else:
             items.append(item)
@@ -462,8 +495,15 @@ async def api_schedule_run_now(job_id: str):
             raise HTTPException(status_code=409, detail="任务正在执行中，请稍候")
         _running_ids.add(job_id)
         _ACTIVE["count"] += 1
-    threading.Thread(target=_schedule_run_tracked, args=(dict(job),), daemon=True,
-                     name=f"sched-run-{job_id}").start()
+    try:
+        threading.Thread(target=_schedule_run_tracked, args=(dict(job),), daemon=True,
+                         name=f"sched-run-{job_id}").start()
+    except Exception:
+        with _running_lock:
+            if job_id in _running_ids:
+                _running_ids.remove(job_id)
+                _ACTIVE["count"] -= 1
+        raise
     return {"ok": True, "started": True}
 
 

@@ -90,7 +90,7 @@ def save_ui_prefs() -> bool:
 
 def ui_prefs_payload() -> dict:
     with _m()._STORE_LOCK:
-        return {"prefs": dict(UI_PREFS_STATE["prefs"]), "rev": int(UI_PREFS_STATE["rev"])}
+        return {"prefs": dict(UI_PREFS_STATE["prefs"]), "rev": _safe_rev(UI_PREFS_STATE["rev"])}
 
 
 def load_monitor_sids():
@@ -134,7 +134,8 @@ def save_monitor_sids() -> bool:
 
 def monitor_sids_payload() -> dict:
     with _m()._STORE_LOCK:
-        return {"sids": list(MONITOR_SIDS_STATE["sids"]), "rev": int(MONITOR_SIDS_STATE["rev"])}
+        return {"sids": list(MONITOR_SIDS_STATE["sids"]),
+                "rev": _safe_rev(MONITOR_SIDS_STATE["rev"])}
 
 
 # 独立 import 本模块（无 main）时跳过加载：状态保持空，工具/边界测试可用。
@@ -159,6 +160,30 @@ def _ws_send_lock(ws):
     if lock is None:
         lock = _m()._WS_SEND_LOCKS[ws] = asyncio.Lock()
     return lock
+
+
+_MAX_SAFE_REV = (1 << 53) - 1
+
+
+def _safe_rev(value) -> int:
+    """容错解析逻辑时钟，钳制到非负安全整数，杜绝脏值 500。"""
+    try:
+        n = int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return min(max(n, 0), _MAX_SAFE_REV)
+
+
+def _next_rev(current: int, incoming_rev: int) -> int:
+    return min(max(current, incoming_rev) + 1, _MAX_SAFE_REV)
+
+
+async def _ws_send_text(ws, payload: str):
+    """单连接发送锁 + 超时覆盖等锁与发送，防止慢连接拖死广播。"""
+    async def send_locked():
+        async with _ws_send_lock(ws):
+            await ws.send_text(payload)
+    await asyncio.wait_for(send_locked(), timeout=_m().STATE_WS_SEND_TIMEOUT)
 STATE_WS_LOCK = asyncio.Lock()
 # 心跳：服务端每 HEARTBEAT 秒发一次应用层 ping，前端回 pong。客户端静默断连
 # （网络切换/系统休眠）时 TCP 不会立刻报错，靠 receive 超时计数探测，连续
@@ -192,14 +217,16 @@ async def broadcast_state_event():
     if not clients:
         return
     payload = json.dumps(state_event_payload(), ensure_ascii=False)
-    dead = []
-    for ws in clients:
+
+    async def send_one(ws):
         try:
-            lock = _ws_send_lock(ws)
-            async with lock:
-                await asyncio.wait_for(ws.send_text(payload), _m().STATE_WS_SEND_TIMEOUT)
+            await _ws_send_text(ws, payload)
         except Exception:
-            dead.append(ws)
+            return ws
+        return None
+
+    dead = [ws for ws in await asyncio.gather(*(send_one(ws) for ws in clients))
+            if ws is not None]
     if dead:
         async with _m().STATE_WS_LOCK:
             for ws in dead:
@@ -217,7 +244,7 @@ async def ws_state(websocket: WebSocket):
         _m().STATE_WS_CLIENTS.add(websocket)
     try:
         # 连上后立即补发一份当前状态，避免"连接建立到首次广播之间"的空窗。
-        await websocket.send_text(json.dumps(state_event_payload(), ensure_ascii=False))
+        await _ws_send_text(websocket, json.dumps(state_event_payload(), ensure_ascii=False))
         missed = 0
         while True:
             try:
@@ -241,7 +268,7 @@ async def ws_state(websocket: WebSocket):
                     _m().log.info("状态通道心跳超时，清理僵尸连接")
                     break
                 try:
-                    await websocket.send_text(_m().STATE_WS_PING)
+                    await _ws_send_text(websocket, _m().STATE_WS_PING)
                 except Exception as e:
                     _note_swallowed("ws_state.ping_send", e)
                     break
@@ -284,15 +311,22 @@ def _prefs_commit_sync(clean: dict, incoming_rev: int) -> dict:
     （main.py 定义处有说明）重入无害，但依赖这个前提是隐患，故显式内联。
     """
     with _m()._STORE_LOCK:
-        current = int(UI_PREFS_STATE["rev"])
+        old_prefs = UI_PREFS_STATE["prefs"]
+        old_rev = UI_PREFS_STATE["rev"]
+        current = _safe_rev(old_rev)
         if incoming_rev < current:
             # 旧写入被拒，返回当前状态让调用方收敛时钟。
             return {"accepted": False, "saved": True,
-                    "payload": {"prefs": dict(UI_PREFS_STATE["prefs"]),
-                                "rev": int(current)}}
-        UI_PREFS_STATE["prefs"] = clean
-        UI_PREFS_STATE["rev"] = max(current, incoming_rev) + 1
-        saved = save_ui_prefs()
+                    "payload": {"prefs": dict(old_prefs), "rev": current}}
+        saved = False
+        try:
+            UI_PREFS_STATE["prefs"] = clean
+            UI_PREFS_STATE["rev"] = _next_rev(current, incoming_rev)
+            saved = save_ui_prefs()
+        finally:
+            if not saved:
+                UI_PREFS_STATE["prefs"] = old_prefs
+                UI_PREFS_STATE["rev"] = old_rev
         return {"accepted": True, "saved": saved,
                 "payload": {"prefs": dict(UI_PREFS_STATE["prefs"]),
                             "rev": int(UI_PREFS_STATE["rev"])}}
@@ -350,10 +384,7 @@ async def api_ui_prefs_set(request: Request):
             clean[k] = hp
         else:
             clean[k] = str(v)[:120]
-    try:
-        incoming_rev = int(body.get("rev") or 0)
-    except Exception:
-        incoming_rev = 0
+    incoming_rev = _safe_rev(body.get("rev"))
     result = await _m().run_in_threadpool(_prefs_commit_sync, clean, incoming_rev)
     if not result["accepted"]:
         return result["payload"]
@@ -398,36 +429,49 @@ def _monitor_sids_commit_sync(op: str, sid: str, incoming_rev: int, sids) -> dic
         return {"sids": list(MONITOR_SIDS_STATE["sids"]),
                 "rev": int(MONITOR_SIDS_STATE["rev"])}
     with _m()._STORE_LOCK:
-        current = int(MONITOR_SIDS_STATE["rev"])
+        old_rev = MONITOR_SIDS_STATE["rev"]
+        old_sids = list(MONITOR_SIDS_STATE["sids"])
+        had_ops = "ops" in MONITOR_SIDS_STATE
+        old_ops = MONITOR_SIDS_STATE.get("ops")
+        current = _safe_rev(old_rev)
         if incoming_rev < current:
             # 全局时钟更旧：整清单写入直接拒绝。细粒度操作还要看 sid 级时钟，
             # 因为另一台主机的全局时钟可能更高，但没操作过这个 sid。
             if op not in ("add", "remove"):
                 return {"accepted": False, "saved": True, "payload": _payload()}
-        ops = MONITOR_SIDS_STATE.setdefault("ops", {})
-        new_rev = max(current, incoming_rev) + 1
+        ops = dict(old_ops or {})
+        new_rev = _next_rev(current, incoming_rev)
         if op == "add" or op == "remove":
-            sid_rev = int(ops.get(sid) or 0)
+            sid_rev = _safe_rev(ops.get(sid) or 0)
             # sid 级时钟更旧说明是迟到的操作，忽略，避免取消勾选被旧勾选复活。
             if incoming_rev < sid_rev:
                 return {"accepted": False, "saved": True, "payload": _payload()}
             ops[sid] = new_rev
-            cur = list(MONITOR_SIDS_STATE["sids"])
+            cur = list(old_sids)
             if op == "add" and sid not in cur:
                 cur.append(sid)
             elif op == "remove" and sid in cur:
                 cur.remove(sid)
-            MONITOR_SIDS_STATE["sids"] = cur
         else:
-            # 整清单写入（首启种子/兼容旧客户端）：作为权威快照覆盖。
-            MONITOR_SIDS_STATE["sids"] = sids
-            for old_sid in list(ops.keys()):
-                if old_sid not in sids:
-                    ops[old_sid] = new_rev
-            for new_sid in sids:
-                ops.setdefault(new_sid, new_rev)
-        MONITOR_SIDS_STATE["rev"] = new_rev
-        saved = save_monitor_sids()
+            # 整清单写入（首启种子/兼容旧客户端）：去重覆盖，并刷新所有已知 sid
+            # 的时钟，避免另一台主机的旧细粒度操作撤销这份新快照。
+            cur = list(dict.fromkeys(sids))[:1000]
+            for known_sid in set(ops).union(old_sids, cur):
+                ops[known_sid] = new_rev
+        saved = False
+        try:
+            MONITOR_SIDS_STATE["sids"] = cur
+            MONITOR_SIDS_STATE["ops"] = ops
+            MONITOR_SIDS_STATE["rev"] = new_rev
+            saved = save_monitor_sids()
+        finally:
+            if not saved:
+                MONITOR_SIDS_STATE["sids"] = old_sids
+                MONITOR_SIDS_STATE["rev"] = old_rev
+                if had_ops:
+                    MONITOR_SIDS_STATE["ops"] = old_ops
+                else:
+                    MONITOR_SIDS_STATE.pop("ops", None)
         return {"accepted": True, "saved": saved, "payload": _payload()}
 
 
@@ -440,10 +484,7 @@ async def api_monitor_sids_set(request: Request):
     """
     _m().require_manager_key(request)
     body = await _m().parse_json_body(request)
-    try:
-        incoming_rev = int(body.get("rev") or 0)
-    except Exception:
-        incoming_rev = 0
+    incoming_rev = _safe_rev(body.get("rev"))
     # 细粒度操作：{op:"add"|"remove", sid:"...", rev:N}。按 sid 独立版本合并，
     # 两人同时勾选不同 sid 时互不覆盖（旧版整清单 LWW 会丢掉先写的那个）。
     op = body.get("op")
