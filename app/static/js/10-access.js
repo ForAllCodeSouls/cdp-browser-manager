@@ -394,6 +394,11 @@
             return '<div class="topo-metric"><span class="hint">' + esc(label) + '</span><b>' + value + '</b></div>';
         }
         function renderTopo(d) {
+            function fmt(v, unit) {
+                if (v == null || v === "") return "—";
+                const n = Number(v);
+                return Number.isFinite(n) ? n.toFixed(1) + unit : "—";
+            }
             const box = $("topoBody");
             if (!box) return;
             const rows = Array.isArray(d && d.hosts) ? d.hosts : [];
@@ -406,10 +411,10 @@
                 const online = local || !!h.online;
                 const stateCls = online ? "ok" : "err";
                 const stateTxt = local ? "本机" : (h.online ? "在线" : "离线");
-                const rtt = (h.rtt_ms == null) ? "—" : (Number(h.rtt_ms).toFixed(1) + " ms");
-                const avg = (h.avg_rtt_ms == null) ? "—" : (Number(h.avg_rtt_ms).toFixed(1) + " ms");
-                const max = (h.max_rtt_ms == null) ? "—" : (Number(h.max_rtt_ms).toFixed(1) + " ms");
-                const rate = (h.online_rate == null) ? "—" : (Number(h.online_rate).toFixed(1) + "%");
+                const rtt = fmt(h.rtt_ms, " ms");
+                const avg = fmt(h.avg_rtt_ms, " ms");
+                const max = fmt(h.max_rtt_ms, " ms");
+                const rate = fmt(h.online_rate, "%");
                 const samples = Number(h.samples || 0);
                 const dist = (h.running == null && h.instances == null) ? "—"
                     : (Number(h.running || 0) + " / " + (h.instances == null ? "?" : Number(h.instances)));

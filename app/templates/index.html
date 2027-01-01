@@ -574,7 +574,7 @@
             <div class="row">
                 <label for="keyInput">本机访问密钥</label>
                 <input id="keyInput" type="password" autocomplete="off" placeholder="输入 manager 的 API_KEY"
-                       onkeydown="if(event.key==='Enter'){event.preventDefault();saveKey();}">
+                       onkeydown="if(event.key==='Enter'&&!event.isComposing&&!document.getElementById('btnSaveKey')?.disabled){event.preventDefault();saveKey();}">
                 <div class="hint" id="keyHint">服务端设置了 API_KEY 时，所有管理请求都需要它。密钥只保存在当前浏览器，远端主机的密钥由服务端配置，不会显示在这里。</div>
                 <div class="hint error" id="keyError" role="alert" style="display:none"></div>
             </div>

@@ -453,7 +453,7 @@ function renderLockouts(d) {
             "<b>" + esc(host) + "</b>" +
             '<span class="hint">窗口内失败 ' + (r.fails || 0) + " 次" +
             (r.locked ? " · 剩余 " + (r.retry_after || 0) + " 秒" : "") + "</span></div>" +
-            '<button class="btn-mini" onclick="unlockClient(' + jsArg(host) + ')">解锁</button></div>';
+            (r.locked ? '<button class="btn-mini" onclick="unlockClient(' + jsArg(host) + ')">解锁</button>' : "") + "</div>";
     }).join("");
 }
 

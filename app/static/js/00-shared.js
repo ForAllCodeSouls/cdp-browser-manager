@@ -320,9 +320,9 @@ window.CDMP_SHARED = (function () {
         if (!el) {
             el = document.createElement("div");
             el.id = "cdmpSharedToast";
-            el.setAttribute("aria-live", "polite");
             document.body.appendChild(el);
         }
+        el.setAttribute("aria-live", (t === "error" || t === "warn") ? "assertive" : "polite");
         el.textContent = errText(msg == null ? "" : msg);
         el.className = "cdmp-toast show" + (t ? " " + t : "");
         // error / warn 用 alert 让读屏软件立即播报；成功等回落 polite status。

@@ -529,7 +529,9 @@
             t.textContent = CDMP_SHARED.errText(msg);
             t.className = "toast show " + type;
             // R4-04：error / warn 语气用 alert 让读屏软件立即播报，其它语气回落 status。
+            // 同时切换 aria-live，避免模板上的固定 polite 覆盖 alert 的即时播报语义。
             t.setAttribute("role", (type === "error" || type === "warn") ? "alert" : "status");
+            t.setAttribute("aria-live", (type === "error" || type === "warn") ? "assertive" : "polite");
             clearTimeout(t._timer);
             // 停留时长：成功短、警告中、错误最长，留足阅读时间（与独立页共享 Toast 一致）。
             t._timer = setTimeout(() => t.className = "toast", type === "error" ? 4600 : type === "warn" ? 3600 : 2600);
