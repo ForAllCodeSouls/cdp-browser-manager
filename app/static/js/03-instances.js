@@ -902,6 +902,8 @@
         }
 
         function clearFrame() {
+            // 递增挂载代次，确保已移除 iframe 的迟到 onload/error 不会污染新画面。
+            frameGen += 1;
             // 切换实例必须清零重试次数，否则某实例耗尽 3 次后新实例永不自动重试。
             frameRetryCount = 0;
             clearVncPoll();
@@ -969,7 +971,10 @@
         function vncConnState(f) {
             try {
                 const doc = f.contentDocument;
-                if (!doc || !doc.documentElement) return false;
+                // contentDocument 为 null 表示跨域不可读，返回 null 让 onload 降级撤遮罩；
+                // 同源但文档尚未就绪时返回 false 继续等待。
+                if (!doc) return null;
+                if (!doc.documentElement) return false;
                 if (settings.page === "vnc_lite.html") {
                     const st = doc.getElementById("status");
                     return !!st && /^Connected/i.test(st.textContent || "");
@@ -987,13 +992,15 @@
         }
 
         function attachIframe(sel, url, timeoutMs) {
+            const gen = ++frameGen;
             const f = document.createElement("iframe");
             f.id = "mainFrame";
             f.title = "浏览器画面";
             f.allow = "clipboard-read; clipboard-write";
             clearVncPoll();
             f.onload = () => {
-                if (frameSid !== sel.sid) return;
+                if (gen !== frameGen || frameSid !== sel.sid) return;
+                clearVncPoll();
                 const state = vncConnState(f);
                 if (state === null || state === true) {
                     if (frameTimer) { clearTimeout(frameTimer); frameTimer = null; }
@@ -1008,6 +1015,7 @@
                     '<div class="hint">首次连接约需 2-5 秒，可继续操作控制栏</div>';
                 const started = Date.now();
                 vncPollTimer = setInterval(() => {
+                    if (gen !== frameGen) { clearVncPoll(); return; }
                     if (frameSid !== sel.sid || !f.isConnected) { clearVncPoll(); return; }
                     const s = vncConnState(f);
                     if (s === null || s === true) {
@@ -1021,12 +1029,14 @@
                     }
                 }, 250);
             };
-            f.onerror = () => { if (frameSid === sel.sid) frameFailed(sel.sid); };
+            f.onerror = () => {
+                if (gen === frameGen && frameSid === sel.sid) frameFailed(sel.sid);
+            };
             f.src = url;
             currentFrameUrl = url;
             $("frameHost").appendChild(f);
             frameTimer = setTimeout(() => {
-                if (frameSid === sel.sid && $("frameOverlay").classList.contains("show")) {
+                if (gen === frameGen && frameSid === sel.sid && $("frameOverlay").classList.contains("show")) {
                     const wait = $("frameOverlay").classList.contains("vnc-wait");
                     frameFailed(sel.sid, wait ? "VNC 画面连接超时，将自动重试" : "连接超时，画面服务无响应");
                 }

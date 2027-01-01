@@ -181,6 +181,23 @@ console.log("[VNC 同步] target=_blank 新标签成为前台时同步选中态�
       w6.close();
     }
 
+    {
+      const w7 = makeDom(addedActive);
+      await new Promise(r => setImmediate(r));
+      setupPoll(w7, addedActive);
+      const origFetch = w7.fetch;
+      w7.fetch = async (...a) => {
+        const r = await origFetch(...a);
+        // 模拟 fetchTargets 在途期间用户切换实例
+        w7.eval('selectedSid = "s2"; castState = { sid: "s2", tid: "s2_tab", targets: [], sig: "" };');
+        return r;
+      };
+      await w7.eval("pollCastTargets()");
+      eq(w7.eval("castState.sid"), "s2", "轮询 await 后切换实例，旧响应不覆盖新会话 sid");
+      eq(w7.eval("castState.tid"), "s2_tab", "轮询 await 后切换实例，旧响应不覆盖新会话标签");
+      w7.close();
+    }
+
     console.log("[后端] /api/instance/{sid}/targets 标记前台 active");
     const fn = mainPy.slice(mainPy.indexOf("async def api_targets("), mainPy.indexOf("def normalize_target_url("));
     ok(/"active": idx == 0/.test(fn), "CDP /json/list 第一个页面标记 active=True");

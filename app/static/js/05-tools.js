@@ -72,15 +72,19 @@
             if (monitorViewOpen) return;  // 监控面板打开时不维护普通视图的抓屏通道
             const sel = currentSel();
             if (!sel || !castState || castState.sid !== sel.sid) return;
+            // 异步等待期间用户可能切换实例；旧轮询响应必须丢弃，避免覆盖新会话状态。
+            const isSameSession = () =>
+                currentSel()?.sid === sel.sid && castState?.sid === sel.sid;
             const vncMode = effectiveMode(sel) === CDMP_CONST.PREVIEW_VNC;
             try {
                 let targets = await fetchTargets(sel);
+                if (!isSameSession()) return;
                 if (!targets.length) {
                     // 标签被外部关光时自动补一个空白页，避免画面断连（与 VNC 行为一致）。
                     const tid = await ensureBlankTarget(sel);
-                    if (!tid) return;
+                    if (!isSameSession() || !tid) return;
                     targets = await fetchTargets(sel);
-                    if (!targets.length) return;
+                    if (!isSameSession() || !targets.length) return;
                     setPreferredTid(tid);
                     castState.targets = targets;
                     castState.tid = tid;
@@ -88,6 +92,7 @@
                         renderCastBar(sel, true);
                     } else {
                         await remountCurrent();
+                        if (!isSameSession()) return;
                     }
                     return;
                 }
@@ -122,6 +127,7 @@
                     setPreferredTid(newest);
                     castState.tid = newest;
                     if (vncMode) {
+                        if (!isSameSession()) return;
                         renderCastBar(sel, true);
                         noteCastActivate(sel.sid);
                         try {
@@ -133,6 +139,7 @@
                         } catch (e) {}
                     } else {
                         await remountCurrent();
+                        if (!isSameSession()) return;
                     }
                     return;
                 }
@@ -157,6 +164,7 @@
                         // 当前标签被外部关掉属于必要兜底，不受自动切换开关限制；
                         // 但屏幕锁期间仍不激活，避免打断脚本。
                         renderCastBar(sel, true);
+                        if (!isSameSession()) return;
                         if (!screenLocked) {
                             noteCastActivate(sel.sid);
                             try {
@@ -169,6 +177,7 @@
                         }
                     } else {
                         await remountCurrent();
+                        if (!isSameSession()) return;
                     }
                     return;
                 }

@@ -152,5 +152,33 @@ console.log("[VNC 首帧] 就绪后 onload、超时、跨域与 lite 页");
   eq(w.document.getElementById("frameHost").childNodes.length, 0, "clearFrame 移除 iframe");
 }
 
+{
+  const w = makeDom();
+  const f = startVnc(w);
+  setDoc(f, null);
+  f.onload();
+  eq(w.document.getElementById("frameOverlay").className, "frame-overlay", "contentDocument 为 null 时降级撤遮罩");
+  eq(countTimer(w, "interval", 250), 0, "contentDocument 为 null 时不启动轮询");
+}
+{
+  // 同 SID 重新挂载后，旧 iframe 的迟到 onload/error 不得污染新挂载
+  const w = makeDom();
+  const old = startVnc(w);
+  setDoc(old, fakeDoc(false));
+  old.onload();
+  eq(countTimer(w, "interval", 250), 1, "旧挂载启动首帧轮询");
+  w.eval('frameLoading("s1"); attachIframe({ sid: "s1" }, "https://example.test/6080/vnc.html?autoconnect=1", 15000);');
+  const fresh = w.document.querySelectorAll("#mainFrame")[1];
+  setDoc(fresh, fakeDoc(false));
+  fresh.onload();
+  eq(countTimer(w, "interval", 250), 1, "新挂载 onload 先清旧轮询，不泄漏 interval");
+  eq(w.document.getElementById("frameOverlay").className, "frame-overlay show vnc-wait", "新挂载显示等待提示");
+  setDoc(old, fakeDoc(true));
+  old.onload();
+  old.onerror();
+  eq(w.document.getElementById("frameOverlay").className, "frame-overlay show vnc-wait", "旧 iframe 迟到事件不撤新挂载遮罩");
+  eq(countTimer(w, "interval", 250), 1, "旧 iframe 迟到事件不新增轮询");
+}
+
 console.log(`\n结果: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

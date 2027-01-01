@@ -223,6 +223,7 @@
         // 手机端详情栏「端点与工具」是否展开（≤640px 默认收起次要信息，桌面端始终全展开）
         let detailMoreOpen = false;
         let frameSid = null;        // 当前 iframe 加载的实例 sid
+        let frameGen = 0;           // iframe 挂载代次，作废旧挂载的迟到回调
         let frameTimer = null;
         let currentFrameUrl = "";
         let castState = null;       // {sid, targets, tid, sig} 当前展示状态
