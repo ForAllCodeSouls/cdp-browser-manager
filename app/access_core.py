@@ -265,6 +265,11 @@ async def api_host_meta_put(host_id: str, request: Request):
 # 28. 分级角色权限
 # ---------------------------------------------------------------------------
 
+def _const_eq(a, b) -> bool:
+    """常量时间字符串比较：按 UTF-8 字节比较，避免非 ASCII 凭据触发 TypeError(500)。"""
+    return hmac.compare_digest(str(a or "").encode("utf-8"), str(b or "").encode("utf-8"))
+
+
 def _role_from_key(supplied: str):
     """按凭据解析 (role, kind)；无效返回 (None, "")。"""
     supplied = str(supplied or "")
@@ -272,13 +277,13 @@ def _role_from_key(supplied: str):
         return "admin", "open"
     if not supplied:
         return None, ""
-    if hmac.compare_digest(supplied, _m().API_KEY):
+    if _const_eq(supplied, _m().API_KEY):
         return "admin", "api_key"
     for k in tuple(getattr(_m(), "OPERATOR_KEYS", ()) or ()):
-        if k and hmac.compare_digest(supplied, k):
+        if k and _const_eq(supplied, k):
             return "operator", "operator_key"
     for k in tuple(getattr(_m(), "VIEWER_KEYS", ()) or ()):
-        if k and hmac.compare_digest(supplied, k):
+        if k and _const_eq(supplied, k):
             return "viewer", "viewer_key"
     try:
         with _m()._STORE_LOCK:
@@ -286,7 +291,7 @@ def _role_from_key(supplied: str):
     except Exception:
         items = []
     for tok, meta in items:
-        if hmac.compare_digest(supplied, str(tok)):
+        if _const_eq(supplied, str(tok)):
             role = meta.get("role") if isinstance(meta, dict) else ""
             if role not in ROLES:
                 role = "admin"
@@ -422,7 +427,8 @@ def create_approval(action, target="", role: str = "", kind: str = "") -> dict:
         _prune_approvals(now)
         _APPROVALS[aid] = {
             "id": aid, "code_hash": _code_hash(code), "action": action,
-            "target": target, "expires": now + PROOF_TTL, "tries": 0, "role": role,
+            "target": target, "expires": now + PROOF_TTL, "tries": 0,
+            "role": role, "kind": kind,
         }
     try:
         _m().log.info("签发高危操作审批码: %s target=%s by=%s", action, target or "-", role or kind or "-")
@@ -455,6 +461,7 @@ def require_approval(request, action: str, target: str = "") -> None:
         raise ApprovalRequired(action, label, "", target)
     now = time.time()
     target = str(target or "").strip()[:200]
+    req_role, req_kind = _role_from_key(_cred_from_request(request))
     err = ""
     with _approval_lock:
         _prune_approvals(now)
@@ -463,7 +470,11 @@ def require_approval(request, action: str, target: str = "") -> None:
             err = "审批码不存在或已过期，请重新获取"
         elif rec.get("action") != action:
             err = "审批码与当前操作不匹配，请重新获取"
-        elif rec.get("target") and target and rec.get("target") != target:
+        elif rec.get("role") and rec.get("role") != req_role:
+            err = "审批码与当前凭据角色不匹配，请重新获取"
+        elif rec.get("kind") and rec.get("kind") != req_kind:
+            err = "审批码与当前凭据类型不匹配，请重新获取"
+        elif str(rec.get("target") or "") != target:
             err = "审批码与操作目标不匹配，请重新获取"
         else:
             rec["tries"] = int(rec.get("tries", 0)) + 1

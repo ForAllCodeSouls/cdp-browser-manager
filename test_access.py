@@ -499,8 +499,12 @@ class ApprovalTests(_Base):
         p2 = self._code("instances.stop_all", "本机全部实例")
         bad = ac._APPROVALS[p2["id"]]
         self.assertEqual(bad["target"], "本机全部实例")
-        p3 = self._code("audit.clear", "")  # 不绑定目标：任何目标都可用
+        p3 = self._code("audit.clear", "")  # 空目标审批码不得用于带目标操作
         r = self.client.delete("/api/audit", headers=self._hdrs(p3))
+        self.assertEqual(r.status_code, 428, r.text)
+        self.assertIn("目标不匹配", r.json()["detail"])
+        p3b = self._code("audit.clear", "审计日志")  # 目标一致时正常消费
+        r = self.client.delete("/api/audit", headers=self._hdrs(p3b))
         self.assertEqual(r.status_code, 200, r.text)
         # 明确目标不同 → 拒绝
         self.client.post("/api/risk-policy", json={"require": ["hosts.delete"]})

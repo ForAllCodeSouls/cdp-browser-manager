@@ -158,6 +158,11 @@ VIEWER_KEYS = tuple(
 )
 
 
+def _const_eq(a, b) -> bool:
+    """常量时间字符串比较：按 UTF-8 字节比较，避免非 ASCII 凭据触发 TypeError(500)。"""
+    return hmac.compare_digest(str(a or "").encode("utf-8"), str(b or "").encode("utf-8"))
+
+
 def long_lived_key_ok(supplied: str) -> bool:
     """只接受长期凭据（API_KEY 或面板接入令牌），**不接受短期票据**。
 
@@ -170,17 +175,17 @@ def long_lived_key_ok(supplied: str) -> bool:
     supplied = str(supplied or "")
     if not supplied:
         return False
-    if hmac.compare_digest(supplied, API_KEY):
+    if _const_eq(supplied, API_KEY):
         return True
     # 分级角色静态密钥（操作员 / 观察员）同样是长期凭据，可换票、可访问只读接口。
     for rk in OPERATOR_KEYS + VIEWER_KEYS:
-        if rk and hmac.compare_digest(supplied, rk):
+        if rk and _const_eq(supplied, rk):
             return True
     # 面板生成的接入令牌同样可用：远端主机的面板拿连接串里的令牌调用本机。
     with _STORE_LOCK:
         tokens = list(LINK_TOKENS)
     for tok in tokens:
-        if hmac.compare_digest(supplied, tok):
+        if _const_eq(supplied, tok):
             return True
     return False
 
@@ -886,7 +891,7 @@ def save_share() -> bool:
 def share_active(token: str) -> bool:
     token = str(token or "")
     with _STORE_LOCK:
-        return bool(token) and hmac.compare_digest(token, SHARE_STATE["token"]) and SHARE_STATE["expires"] > time.time()
+        return bool(token) and _const_eq(token, SHARE_STATE["token"]) and SHARE_STATE["expires"] > time.time()
 
 
 def share_allows(token: str, sid: str) -> bool:
@@ -1305,6 +1310,10 @@ class RateLimitMiddleware:
 app.add_middleware(RateLimitMiddleware)
 
 
+class _BodyTooLarge(Exception):
+    """chunked 请求体超限时由 limited_receive 抛出，中断端点处理。"""
+
+
 class RequestBodyLimitMiddleware:
     """入站请求体大小上限（纯 ASGI）：超限 413，绝不把整份 body 读进内存。
 
@@ -1338,22 +1347,46 @@ class RequestBodyLimitMiddleware:
 
         total = 0
         truncated = False
+        replaced = False
+
+        async def _too_large_response():
+            return JSONResponse(
+                status_code=413,
+                content={"detail": f"请求体过大（上限 {limit} 字节）"},
+                headers={"Connection": "close"},
+            )
 
         async def limited_receive():
             nonlocal total, truncated
             message = await receive()
             if message.get("type") == "http.request":
                 if truncated:
-                    return {"type": "http.request", "body": b"", "more_body": False}
+                    raise _BodyTooLarge()
                 chunk = message.get("body") or b""
                 total += len(chunk)
                 if total > limit:
-                    # 丢掉越界的分片并结束 body：端点侧会得到不完整 JSON → 400。
+                    # 立即中断端点读取，避免合法 JSON 前缀（如 "{}"）触发写操作。
                     truncated = True
-                    return {"type": "http.request", "body": b"", "more_body": False}
+                    raise _BodyTooLarge()
             return message
 
-        return await self.app(scope, limited_receive, send)
+        async def send_with_limit(message):
+            nonlocal replaced
+            if replaced:
+                return
+            # 端点吞掉异常并自行返回 2xx 时，仍在响应头发出前改判 413。
+            if truncated and message.get("type") == "http.response.start" and message.get("status", 200) < 400:
+                replaced = True
+                await (await _too_large_response())(scope, receive, send)
+                return
+            await send(message)
+
+        try:
+            return await self.app(scope, limited_receive, send_with_limit)
+        except _BodyTooLarge:
+            if not replaced:
+                replaced = True
+                await (await _too_large_response())(scope, receive, send)
 
 
 app.add_middleware(RequestBodyLimitMiddleware)
@@ -1411,17 +1444,16 @@ class SecurityHeadersMiddleware:
     def _csp_exempt(path: str) -> bool:
         """这些路径不注入 CSP：DevTools 前端、端口代理与远端代理页面。
 
-        - 原生 DevTools frontend 重度依赖 inline script / eval，任何可用 CSP
-          都会让 inspector.html 白屏（见类注释与 devtools_core 的 meta 剥离）。
+        - /<port>/devtools/...（原生 DevTools frontend）重度依赖 inline script /
+          eval，任何可用 CSP 都会让 inspector.html 白屏（见 devtools_core 的 meta 剥离）。
         - /<port>/... 与 /remote/<host>/... 是透传的容器页面（noVNC 等），
           其脚本/worker 形态不受本项目管理，注入后可能直接打不开画面。
+        注意：面板自有 /devtools 同屏页不是代理页，必须正常下发 CSP。
         """
         segs = [s for s in path.split("/") if s]
-        if "devtools" in segs:
-            return True
         if segs and segs[0].isdigit():
             return True
-        if len(segs) >= 1 and segs[0] == "remote":
+        if segs and segs[0] == "remote":
             return True
         return False
 

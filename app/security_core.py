@@ -166,8 +166,14 @@ def auth_fail(host: str) -> dict:
         retry = AUTH_LOCK_SECONDS if locked_now else 0
         fails = len(rec["fails"])
         if len(_AUTH_FAILS) > AUTH_LOCK_MAX:
-            for k in list(_AUTH_FAILS)[:AUTH_LOCK_MAX // 2]:
-                if k != host:
+            # 优先淘汰未锁定或锁定已到期的记录，避免把生效中的锁定裁掉造成绕过。
+            quota = max(AUTH_LOCK_MAX // 2, len(_AUTH_FAILS) - AUTH_LOCK_MAX)
+            idle = [k for k, v in _AUTH_FAILS.items()
+                    if k != host and float(v.get("locked_until") or 0) <= now]
+            for k in idle[:quota]:
+                _AUTH_FAILS.pop(k, None)
+            if len(_AUTH_FAILS) > AUTH_LOCK_MAX:
+                for k in [k for k in _AUTH_FAILS if k != host][:len(_AUTH_FAILS) - AUTH_LOCK_MAX]:
                     _AUTH_FAILS.pop(k, None)
     if locked_now:
         try:

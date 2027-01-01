@@ -24,6 +24,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -143,11 +144,19 @@ def install_zip(zip_path, mode, out_dir, version, expected_sha256="", platform="
         raise FileNotFoundError("zip 不存在: " + str(zip_path))
     if mode not in MODE_KEYS:
         raise ValueError("mode 必须是 full 或 headless")
+    # version 可能来自 HTTP 请求体：必须是单一安全路径段，禁止绝对路径与 .. 穿越。
+    version = str(version or "").strip()
+    if not version or version in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", version):
+        raise ValueError("版本号不合法：仅允许字母、数字、点、下划线与连字符")
     if expected_sha256 and sha256_file(zip_path) != expected_sha256.lower():
         raise ValueError("SHA256 校验失败：文件与期望值不一致")
 
     out_root = Path(out_dir)
     target = out_root / mode / version
+    # 纵深防御：解析后必须仍落在 <out_dir>/<mode> 之内，避免越界删除已有目录。
+    mode_root = (out_root / mode).resolve()
+    if target.resolve().parent != mode_root:
+        raise ValueError("安装目标越界")
     out_root.mkdir(parents=True, exist_ok=True)
     # 已安装则视为幂等成功（校验可执行文件存在）。
     exe_rel = MODE_KEYS[mode]["exe"]
@@ -189,6 +198,15 @@ def install_zip(zip_path, mode, out_dir, version, expected_sha256="", platform="
             shutil.rmtree(str(tmp), ignore_errors=True)
 
 
+class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    """禁止 HTTPS 源重定向到 http://，避免降级后下载未被校验的二进制。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not str(newurl).lower().startswith("https://"):
+            raise ValueError("仅允许 https:// 重定向源: " + str(newurl))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def download_zip(url, dest, timeout=60, progress=None):
     """流式下载到 dest（写到 dest.part 再 rename），可选进度回调 (downloaded, total)。"""
     if not url.lower().startswith("https://"):
@@ -197,8 +215,9 @@ def download_zip(url, dest, timeout=60, progress=None):
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": "cdp-browser-manager-fetch/1.0"})
+    opener = urllib.request.build_opener(_HttpsOnlyRedirect())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp, open(str(part), "wb") as f:
+        with opener.open(req, timeout=timeout) as resp, open(str(part), "wb") as f:
             total = int(resp.headers.get("Content-Length") or 0)
             done = 0
             while True:
