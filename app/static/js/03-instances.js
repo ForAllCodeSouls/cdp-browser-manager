@@ -569,9 +569,13 @@
         // 危险确认不再响应 Enter，除非调用方显式声明 allowEnter。
         document.addEventListener("keydown", e => {
             if (!askResolver || !$("askMask").classList.contains("open")) return;
-            if (e.key === "Escape") { e.preventDefault(); resolveAsk(false); }
+            if (e.key === "Escape") {
+                // 共享弹窗或上层已消费 Esc 时不关闭下层确认框（R18）。
+                if (e.defaultPrevented || document.querySelector(".cdmp-dlg-mask")) return;
+                e.preventDefault(); resolveAsk(false);
+            }
             else if (e.key === "Enter") {
-                if (askDanger && !askAllowEnter) return;
+                if (e.isComposing || e.keyCode === 229 || (askDanger && !askAllowEnter)) return;
                 e.preventDefault(); resolveAsk(true);
             }
         });

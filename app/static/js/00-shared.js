@@ -348,10 +348,15 @@ window.CDMP_SHARED = (function () {
     }
     // 统一确认 / 输入弹窗。opts: {title, message, input, defaultValue, placeholder,
     // okText, cancelText, danger}；返回 Promise，取消时输入类得 null、确认类得 false。
+    // R18：共享弹窗键盘栈，保证叠开时只有栈顶响应 Esc/Enter/Tab。
+    const askStack = [];
+    let askTitleSeq = 0;
+
     function ask(opts) {
         opts = opts || {};
         return new Promise(function (resolve) {
             if (typeof document === "undefined") { resolve(null); return; }
+            const prevFocus = document.activeElement;
             ensureUiStyle();
             const isInput = !!opts.input;
             const mask = document.createElement("div");
@@ -362,6 +367,9 @@ window.CDMP_SHARED = (function () {
             box.className = "cdmp-dlg";
             const h = document.createElement("h4");
             h.textContent = opts.title || "请确认";
+            do { h.id = "cdmp-dlg-title-" + (++askTitleSeq); }
+            while (document.getElementById(h.id));
+            mask.setAttribute("aria-labelledby", h.id);
             box.appendChild(h);
             if (opts.message) {
                 const p = document.createElement("p");
@@ -397,14 +405,25 @@ window.CDMP_SHARED = (function () {
                 if (done) return;
                 done = true;
                 document.removeEventListener("keydown", onKey, true);
+                const si = askStack.indexOf(onKey);
+                if (si >= 0) askStack.splice(si, 1);
                 if (mask.parentNode) mask.parentNode.removeChild(mask);
+                // 还原打开前的焦点，键盘用户不会丢失上下文。
+                if (prevFocus && prevFocus.isConnected && prevFocus.focus) {
+                    try { prevFocus.focus(); } catch (e) {}
+                }
                 resolve(val);
             }
             function submit() { finish(isInput ? input.value : true); }
             function cancelFn() { finish(isInput ? null : false); }
             // Esc 取消；Enter 确认（危险确认默认聚焦取消键，回车不会误执行删除）。
             function onKey(e) {
-                if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancelFn(); return; }
+                // 只在栈顶响应；输入法组字期不误确认；阻止同层其它捕获监听叠加处理。
+                if (askStack[askStack.length - 1] !== onKey ||
+                    e.isComposing || e.keyCode === 229) return;
+                if (e.key !== "Escape" && e.key !== "Enter" && e.key !== "Tab") return;
+                e.stopImmediatePropagation();
+                if (e.key === "Escape") { e.preventDefault(); cancelFn(); return; }
                 if (e.key === "Enter") {
                     // 焦点在取消键时回车取消（危险确认默认聚焦取消，避免误操作）
                     e.preventDefault();
@@ -414,13 +433,16 @@ window.CDMP_SHARED = (function () {
                 if (e.key === "Tab") {
                     const list = input ? [input, cancel, ok] : [cancel, ok];
                     const i = list.indexOf(document.activeElement);
+                    const n = list.length;
                     e.preventDefault();
-                    list[(i + (e.shiftKey ? -1 : 1) + list.length) % list.length].focus();
+                    list[i < 0 ? (e.shiftKey ? n - 1 : 0)
+                        : (i + (e.shiftKey ? -1 : 1) + n) % n].focus();
                 }
             }
             cancel.onclick = cancelFn;
             ok.onclick = submit;
             mask.addEventListener("mousedown", function (e) { if (e.target === mask) cancelFn(); });
+            askStack.push(onKey);
             document.addEventListener("keydown", onKey, true);
             document.body.appendChild(mask);
             try { (input || (opts.danger ? cancel : ok)).focus(); } catch (e) {}

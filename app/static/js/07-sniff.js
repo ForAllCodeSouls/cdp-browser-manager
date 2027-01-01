@@ -1399,7 +1399,10 @@
                 if (e.target === $("forensicsBox")) closeForensics();
             });
             document.addEventListener("keydown", function (e) {
-                if (e.key === "Escape" && $("forensicsBox").style.display !== "none") closeForensics();
+                // 共享弹窗显示或上层已消费 Esc 时不关闭下层取证框（R18）。
+                if (e.key !== "Escape" || e.defaultPrevented ||
+                    document.querySelector(".cdmp-dlg-mask")) return;
+                if ($("forensicsBox").style.display !== "none") closeForensics();
             });
         }
     }
