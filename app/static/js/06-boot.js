@@ -625,7 +625,7 @@
                         ? _resFmtBytes(n) : Math.round((Number(n) || 0) / 1048576) + " MB";
                 };
                 el.innerHTML = (d.metrics || []).length ? d.metrics.map(m =>
-                    '<div class="dev-card"><div class="t">' + esc(m.sid.slice(0, 8)) + '</div>' +
+                    '<div class="dev-card"><div class="t">' + esc(String(m.sid || "").slice(0, 8)) + '</div>' +
                     '<div class="m">CPU ' + m.cpu_pct + '% · 内存 ' +
                     fmtMem(m.mem_used) + '/' + fmtMem(m.mem_limit) + '</div>' +
                     '<div class="dev-meter"><i style="width:' + Math.min(100, m.mem_pct) + '%"></i></div></div>'

@@ -102,7 +102,9 @@
     } catch (e) {}
     try {
         window.addEventListener("storage", function (e) {
+            // localStorage.clear() 的 storage 事件 key 为 null，也要同步回退默认主题。
             if (e.key === "uiTheme") apply(e.newValue || "dark", false);
+            else if (!e.key) apply(readTheme(), false);
         });
     } catch (e) {}
 }());

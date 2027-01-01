@@ -862,7 +862,9 @@
             const text = kind === "direct"
                 ? (sel.cdp_http || "")
                 : (sel.cdp_http_proxy || (location.origin + "/" + sel.debug_port));
-            if (!text) return;
+            if (!text || (!sel.cdp_http_proxy && !sel.debug_port)) {
+                toast("该实例暂无可用连接地址", "error"); return;
+            }
             const label = kind === "direct" ? "CDP 直连地址" : "CDP 域名地址";
             try {
                 await navigator.clipboard.writeText(text);

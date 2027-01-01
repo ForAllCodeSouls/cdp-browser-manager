@@ -141,6 +141,43 @@ class R7MainGuardTests(unittest.TestCase):
         body = b"".join(x.get("body", b"") for x in sent if x["type"] == "http.response.body")
         self.assertIn("请求体过大（上限 64 字节）", json.loads(body.decode("utf-8"))["detail"])
 
+    def test_chunked_overflow_downstream_400_still_413(self):
+        """下游把超限异常转成 400 时中间件仍统一返回 413。"""
+        m = self.appmain
+        limit = 32
+
+        class _SwallowApp:
+            async def __call__(self, scope, receive, send):
+                try:
+                    while True:
+                        msg = await receive()
+                        if not msg.get("more_body"):
+                            break
+                except m._BodyTooLarge:
+                    await send({"type": "http.response.start", "status": 400, "headers": []})
+                    await send({"type": "http.response.body", "body": b'{"detail":"bad"}'})
+                    return
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                await send({"type": "http.response.body", "body": b"{}"})
+
+        mw = m.RequestBodyLimitMiddleware(_SwallowApp())
+        chunks = [
+            {"type": "http.request", "body": b"{}", "more_body": True},
+            {"type": "http.request", "body": b"x" * (limit + 10), "more_body": False},
+        ]
+        sent = []
+
+        async def receive():
+            return chunks.pop(0) if chunks else {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {"type": "http", "headers": [], "method": "POST", "path": "/api/test"}
+        with mock.patch.object(m, "MAX_REQUEST_BODY_BYTES", limit):
+            asyncio.run(mw(scope, receive, send))
+        self.assertEqual(sent[0]["status"], 413)
+
     def test_csp_exempt_only_for_proxied_paths(self):
         """面板 /devtools 有 CSP；/<port>/devtools 与 /remote/... 豁免。"""
         fn = self.appmain.SecurityHeadersMiddleware._csp_exempt

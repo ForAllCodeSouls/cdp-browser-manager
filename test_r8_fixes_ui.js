@@ -60,6 +60,25 @@ ok(/fmtMem\(m\.mem_used\) \+ '\/' \+ fmtMem\(m\.mem_limit\)/.test(boot) &&
   const text = w.document.getElementById("resList").textContent;
   ok(text.indexOf("1.0 MB/2.00 GB") >= 0, "内存按 KB/MB/GB 自动换算：" + text.trim());
 
+  // 第 10 轮残留收口
+  toasts.length = 0;
+  w.eval('instances = { "no-port": { sid: "no-port" } }; selectedSid = "no-port";');
+  await w.copyCdp("domain");
+  ok(toasts.some(t => t.type === "error" && t.msg.indexOf("暂无可用连接地址") >= 0),
+    "无调试端口时不复制 /undefined 地址");
+
+  w.api = () => Promise.resolve({ metrics: [
+    { sid: null, cpu_pct: 0, mem_used: 0, mem_limit: 0, mem_pct: 0 },
+    { sid: "abcdef123456", cpu_pct: 1.2, mem_used: 1048576, mem_limit: 2147483648, mem_pct: 0.05 }
+  ] });
+  await w.loadMetrics();
+  ok(w.document.getElementById("resList").textContent.indexOf("abcdef12") >= 0,
+    "sid 为 null 不影响其余监控卡片渲染");
+
+  const themeInit = read("app/static/js/theme-init.js");
+  ok(/e\.key === "uiTheme"\) apply\(e\.newValue \|\| "dark", false\);\s*else if \(!e\.key\) apply\(readTheme\(\), false\)/.test(themeInit),
+    "localStorage.clear() 时主题回退默认且 uiTheme 事件仍用 newValue");
+
   console.log(`\n结果: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 })();

@@ -76,10 +76,26 @@ if __package__:  # app.main 与顶层 main 各自使用独立 core 副本，避�
 else:
     from deps import bind_core_deps
 
+_LOG_FMT = "%(asctime)s %(levelname)s [%(threadName)s] %(message)s"
+
+
+class _TzFormatter(logging.Formatter):
+    """本地时间附带时区偏移，跨主机日志可按绝对时间对齐。"""
+
+    def formatTime(self, record, datefmt=None):
+        return super().formatTime(record, datefmt) + " " + time.strftime(
+            "%z", time.localtime(record.created))
+
+
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s %(levelname)s [%(threadName)s] %(message)s",
+    format=_LOG_FMT,
 )
+# basicConfig 创建的 stderr 处理器最终进入 docker logs（日志抽屉读它），
+# 同步换成带时区的 formatter，否则只有内存 LOG_BUFFER 带时区、界面看不到。
+for _h in logging.getLogger().handlers:
+    if isinstance(_h.formatter, logging.Formatter) and _h.formatter._fmt == _LOG_FMT:
+        _h.setFormatter(_TzFormatter(_LOG_FMT))
 log = logging.getLogger("cdp-manager")
 
 
@@ -137,18 +153,8 @@ class _BufferHandler(logging.Handler):
             pass
 
 
-class _TzFormatter(logging.Formatter):
-    """本地时间附带时区偏移，跨主机日志可按绝对时间对齐。"""
-
-    def formatTime(self, record, datefmt=None):
-        return super().formatTime(record, datefmt) + " " + time.strftime(
-            "%z", time.localtime(record.created))
-
-
 _buffer_handler = _BufferHandler(level=logging.NOTSET)
-_buffer_handler.setFormatter(
-    _TzFormatter("%(asctime)s %(levelname)s [%(threadName)s] %(message)s")
-)
+_buffer_handler.setFormatter(_TzFormatter(_LOG_FMT))
 logging.getLogger().addHandler(_buffer_handler)
 
 # ---------- 可选 API 密钥鉴权（多主机统一操控） ----------
@@ -1356,6 +1362,7 @@ class RequestBodyLimitMiddleware:
         total = 0
         truncated = False
         replaced = False
+        started = False
 
         async def _too_large_response():
             return JSONResponse(
@@ -1366,10 +1373,11 @@ class RequestBodyLimitMiddleware:
 
         async def limited_receive():
             nonlocal total, truncated
+            # 先查超限标志再等待下一条消息，避免下游捕获异常后重读时挂起。
+            if truncated:
+                raise _BodyTooLarge()
             message = await receive()
             if message.get("type") == "http.request":
-                if truncated:
-                    raise _BodyTooLarge()
                 chunk = message.get("body") or b""
                 total += len(chunk)
                 if total > limit:
@@ -1379,20 +1387,21 @@ class RequestBodyLimitMiddleware:
             return message
 
         async def send_with_limit(message):
-            nonlocal replaced
+            nonlocal replaced, started
             if replaced:
                 return
-            # 端点吞掉异常并自行返回 2xx 时，仍在响应头发出前改判 413。
-            if truncated and message.get("type") == "http.response.start" and message.get("status", 200) < 400:
+            # 端点吞掉异常并自行返回 2xx/4xx 时，仍在响应头发出前改判 413。
+            if truncated and message.get("type") == "http.response.start" and not started:
                 replaced = True
                 await (await _too_large_response())(scope, receive, send)
                 return
+            started = True
             await send(message)
 
         try:
             return await self.app(scope, limited_receive, send_with_limit)
         except _BodyTooLarge:
-            if not replaced:
+            if not replaced and not started:
                 replaced = True
                 await (await _too_large_response())(scope, receive, send)
 

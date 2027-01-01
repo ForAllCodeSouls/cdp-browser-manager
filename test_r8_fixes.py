@@ -34,6 +34,11 @@ class R8LogFormatTests(unittest.TestCase):
         out = appmain._TzFormatter("%(asctime)s %(message)s").format(rec)
         offset = time.strftime("%z", time.localtime(rec.created))
         self.assertTrue(out.endswith(" " + offset + " hello"), out)
+        # 日志抽屉读 docker logs（basicConfig 的 stderr 处理器），同样必须带时区
+        stderr_fmt = [type(h.formatter).__name__ for h in logging.getLogger().handlers
+                      if isinstance(h.formatter, logging.Formatter)
+                      and getattr(h.formatter, "_fmt", "") == appmain._LOG_FMT]
+        self.assertTrue(stderr_fmt and all(x == "_TzFormatter" for x in stderr_fmt), stderr_fmt)
 
 
 class R8ForensicsTests(unittest.TestCase):
