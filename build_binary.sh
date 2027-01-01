@@ -70,7 +70,7 @@ mkdir -p "$BUNDLE"
 cp -a dist/cdp-manager/. "$BUNDLE"/
 
 echo "[3/4] 放置辅助脚本与内核工具"
-cp -f browser_fetch.py pydoll_start.py chrome_stealth.py start.sh "$BUNDLE/" 2>/dev/null || true
+cp -f browser_fetch.py pydoll_start.py chrome_stealth.py start.sh "$BUNDLE/"
 mkdir -p "$BUNDLE/browsers"
 
 # --- 可选：把浏览器内核一起打进包 ---

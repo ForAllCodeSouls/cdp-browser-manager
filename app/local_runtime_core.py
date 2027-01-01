@@ -31,6 +31,7 @@ LOCAL_LOOPBACK_BASE 改成其它本机地址段（如 127.0.1.0），需系统�
 import os
 import sys
 import json
+import re
 import time
 import socket
 import threading
@@ -114,6 +115,9 @@ LOOPBACK_END = 254
 #   "ip", "real_debug_port", "procs":[Popen], "forwarders":[Forwarder], "profile_dir" }
 _RUNTIME = {}
 _RUNTIME_LOCK = threading.Lock()
+# 启动中对 IP/端口的临时预留，避免并发启动选到同一资源（成功落盘或异常后释放）
+_PENDING_IPS = set()
+_PENDING_PORTS = set()
 
 
 def is_local():
@@ -286,11 +290,44 @@ def pid_alive(pid):
 
 
 def _kill_process_group(proc):
+    """终止整个进程组并限时回收，避免僵尸进程与忽略 SIGTERM 的残留。"""
+    import signal
+    from subprocess import TimeoutExpired
+
     try:
-        os.killpg(os.getpgid(proc.pid), 15)
-    except (ProcessLookupError, OSError, AttributeError):
+        pgid = os.getpgid(proc.pid)
+        if pgid == os.getpgrp():
+            raise OSError("refusing to signal current process group")
+        os.killpg(pgid, signal.SIGTERM)
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                proc.poll()
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                try:
+                    os.killpg(pgid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                except ProcessLookupError:
+                    pass
+                break
+            time.sleep(min(0.05, remaining))
+        try:
+            proc.wait(timeout=1.0)
+        except TimeoutExpired:
+            pass
+    except (OSError, AttributeError):
         try:
             proc.terminate()
+            proc.wait(timeout=2.0)
+        except TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except (OSError, TimeoutExpired):
+                pass
         except Exception:
             pass
 
@@ -433,8 +470,9 @@ def start_local_instance(sid, *, profile_mode="ephemeral", profile_name="",
         )
 
     state = _load_state()
-    # 分配回环 IP（避开已被本地实例占用的）。
-    used_ips = {v.get("local_ip") for v in state.values()}
+    # 分配回环 IP（避开已被本地实例占用与其他并发启动预留的）。
+    with _RUNTIME_LOCK:
+        used_ips = {v.get("local_ip") for v in state.values()} | set(_PENDING_IPS)
     loop_ip = ""
     for n in range(LOOPBACK_START, LOOPBACK_END + 1):
         candidate = f"{LOOPBACK_PREFIX}.{n}"
@@ -444,8 +482,12 @@ def start_local_instance(sid, *, profile_mode="ephemeral", profile_name="",
     if not loop_ip:
         raise RuntimeError("本地回环 IP 池耗尽（%s.%d-%d）" % (LOOPBACK_PREFIX, LOOPBACK_START, LOOPBACK_END))
 
-    with m.LOCK:
+    with m.LOCK, _RUNTIME_LOCK:
         used = m.collect_used_ports()
+        for p in _PENDING_PORTS:
+            used["debug"].add(p)
+            used["vnc"].add(p)
+            used["novnc"].add(p)
         # 把本地实例已占用的端口也加入避让（collect_used_ports 只看 Docker 容器）。
         for v in state.values():
             for k in ("debug_port", "vnc_port", "novnc_port"):
@@ -464,14 +506,21 @@ def start_local_instance(sid, *, profile_mode="ephemeral", profile_name="",
             novnc_port = m.find_free(m.PORT_NOVNC_START, m.PORT_NOVNC_END, used["novnc"])
         real_debug_port = _pick_internal_port()
 
-    profile_dir, is_temp = _prepare_profile(profile_mode, profile_name, sid)
+    # 日志目录先于临时 profile 创建，避免 profile 已建而日志目录失败时残留。
     ldir = log_dir()
     ldir.mkdir(parents=True, exist_ok=True)
     log_path = str(ldir / f"{sid[:12]}.log")
+    profile_dir, is_temp = _prepare_profile(profile_mode, profile_name, sid)
 
     procs = []
     forwarders = []
+    reserved = False
+    reserved_ports = [p for p in (debug_port, vnc_port, novnc_port, real_debug_port) if p]
     try:
+        with _RUNTIME_LOCK:
+            _PENDING_IPS.add(loop_ip)
+            _PENDING_PORTS.update(reserved_ports)
+        reserved = True
         # 伪装偏好写入（chrome 路径）：复用 chrome_stealth.apply()。
         if stealth:
             try:
@@ -573,6 +622,12 @@ def start_local_instance(sid, *, profile_mode="ephemeral", profile_name="",
         except Exception:
             pass
         raise
+    finally:
+        if reserved:
+            with _RUNTIME_LOCK:
+                _PENDING_IPS.discard(loop_ip)
+                for p in reserved_ports:
+                    _PENDING_PORTS.discard(p)
 
 
 def _ip_available(ip):
@@ -594,9 +649,9 @@ def stop_local_instance(sid):
     """停止本地实例及其进程组 / 转发器；清理临时 profile。返回是否成功。"""
     m = _m()
     log = m.log
-    state = _load_state()
-    info = state.get(sid)
     with _RUNTIME_LOCK:
+        state = _load_state()
+        info = state.get(sid)
         rt = _RUNTIME.pop(sid, None)
     if rt:
         for fw in rt.get("forwarders", []):
@@ -606,13 +661,22 @@ def stop_local_instance(sid):
         if rt.get("is_temp") and rt.get("profile_dir"):
             shutil.rmtree(rt["profile_dir"], ignore_errors=True)
     elif info and info.get("pid"):
-        # manager 重启后的运行态丢失：按 pid 兜底 kill。
-        try:
-            os.kill(info["pid"], 15)
-        except (OSError, ProcessLookupError):
-            pass
-    state.pop(sid, None)
-    _save_state(state)
+        # manager 重启后的运行态丢失：核验进程命令行确属本实例再兜底 kill，
+        # 避免 PID 复用误杀无关进程。
+        pid = info.get("pid")
+        port = info.get("real_debug_port")
+        if type(pid) is int and pid > 1 and port:
+            try:
+                with open("/proc/%d/cmdline" % pid, "rb") as f:
+                    args = f.read().rstrip(b"\0").split(b"\0")
+                if ("--remote-debugging-port=%s" % port).encode() in args:
+                    os.kill(pid, 15)
+            except OSError:
+                pass
+    with _RUNTIME_LOCK:
+        state = _load_state()
+        state.pop(sid, None)
+        _save_state(state)
     log.info("本地实例停止 %s", sid[:8])
     return True
 
@@ -793,9 +857,13 @@ async def api_browser_install(request: Request):
                     if version:
                         meta = fetch_cftt_meta(CFTT_VERSIONS)
                     version, url = select_download(meta, mode, pf)
+                plat = str(body.get("platform") or "auto")
+                for name, value in (("version", version), ("platform", plat)):
+                    if not re.fullmatch(r"[A-Za-z0-9._-]+", value) or ".." in value:
+                        raise ValueError("%s 含非法字符" % name)
                 cache = Path(out) / ".cache"
                 cache.mkdir(parents=True, exist_ok=True)
-                zpath = cache / f"{mode}-{version}-{body.get('platform') or 'auto'}.zip"
+                zpath = cache / f"{mode}-{version}-{plat}.zip"
                 download_zip(url, str(zpath))
                 if sha and sha256_file(zpath) != sha.lower():
                     raise ValueError("SHA256 校验失败")
