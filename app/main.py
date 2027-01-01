@@ -227,17 +227,25 @@ _TICKETS_LOCK = threading.Lock()
 
 
 def ticket_create(role: str = "admin") -> str:
-    """签发一张新票据（带角色），顺手清理过期与超量。"""
-    tok = secrets.token_urlsafe(24)
+    """签发一张新票据（带角色），顺手清理过期与超量。
+
+    R15-02：非法角色直接拒绝，不回落为管理员；R15-04：低权限换票优先淘汰
+    最旧的非管理员票据，避免把仍在用的管理员票据挤掉。
+    """
     if role not in ("admin", "operator", "viewer"):
-        role = "admin"
-    now = time.monotonic()
+        raise ValueError("invalid ticket role")
+    tok = secrets.token_urlsafe(24)
     with _TICKETS_LOCK:
+        now = time.monotonic()
         for k in [k for k, exp in _TICKETS.items() if exp <= now]:
             _TICKETS.pop(k, None)
             _TICKET_ROLES.pop(k, None)
         while len(_TICKETS) >= UI_TICKET_MAX:
-            old = next(iter(_TICKETS))
+            old = next((k for k in _TICKETS if _TICKET_ROLES.get(k) != "admin"), None)
+            if old is None:
+                if role != "admin":
+                    raise OverflowError("ticket pool full")
+                old = next(iter(_TICKETS))
             _TICKETS.pop(old, None)
             _TICKET_ROLES.pop(old, None)
         _TICKETS[tok] = now + UI_TICKET_TTL
@@ -250,8 +258,8 @@ def ticket_ok(supplied: str) -> bool:
     supplied = str(supplied or "")
     if not supplied:
         return False
-    now = time.monotonic()
     with _TICKETS_LOCK:
+        now = time.monotonic()
         exp = _TICKETS.get(supplied)
         if exp is None:
             return False
@@ -263,16 +271,20 @@ def ticket_ok(supplied: str) -> bool:
 
 
 def ticket_role(supplied: str) -> str:
-    """票据对应角色；无效票据返回空串。旧票据未登记角色时按管理员兼容。"""
+    """票据对应角色；无效/过期/缺角色记录一律返回空串（失败关闭）。"""
     supplied = str(supplied or "")
     if not supplied:
         return ""
-    now = time.monotonic()
     with _TICKETS_LOCK:
+        now = time.monotonic()
         exp = _TICKETS.get(supplied)
-        if exp is None or exp <= now:
+        if exp is None:
             return ""
-        return _TICKET_ROLES.get(supplied, "admin")
+        if exp <= now:
+            _TICKETS.pop(supplied, None)
+            _TICKET_ROLES.pop(supplied, None)
+            return ""
+        return _TICKET_ROLES.get(supplied, "")
 
 
 def query_key_ok(query_params) -> bool:
@@ -909,10 +921,16 @@ def share_active(token: str) -> bool:
 
 
 def share_allows(token: str, sid: str) -> bool:
-    if not share_active(token):
+    """同一次加锁校验令牌、有效期与实例白名单，避免校验间隙轮换令牌放行旧链接。"""
+    token = str(token or "")
+    if not token:
         return False
     with _STORE_LOCK:
-        return str(sid) in SHARE_STATE["sids"]
+        return (
+            _const_eq(token, SHARE_STATE["token"])
+            and SHARE_STATE["expires"] > time.time()
+            and str(sid) in SHARE_STATE["sids"]
+        )
 
 
 load_share()
@@ -1145,7 +1163,13 @@ async def api_ticket_create(request: Request):
     if not long_lived_key_ok(request_credential(request)):
         raise HTTPException(status_code=401, detail="API 密钥无效或缺失（票据不能换票据）")
     role, _kind = _access().role_for(request_credential(request))
-    return {"ticket": ticket_create(role or "admin"), "ttl": UI_TICKET_TTL}
+    if role not in ("admin", "operator", "viewer"):
+        raise HTTPException(status_code=403, detail="无法确定凭据角色，拒绝换票")
+    try:
+        ticket = ticket_create(role)
+    except OverflowError:
+        raise HTTPException(status_code=429, detail="票据池已满，请稍后重试") from None
+    return {"ticket": ticket, "ttl": UI_TICKET_TTL}
 
 
 # 写操作统一审计：所有 POST/PUT/DELETE 由中间件自动落一条（http.<method> +

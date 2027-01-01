@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
 <title>浏览器只读分享</title>
 <link rel="stylesheet" href="/static/theme-vars.css">
 <style>
@@ -116,7 +117,15 @@
 <script src="/static/js/theme-init.js"></script>
 <script src="/static/js/00-shared.js"></script>
 <script>
+    // 令牌只在内存中留存：读完后从地址栏移除，避免进入浏览历史与 Referer。
     const token = new URLSearchParams(location.search).get("token") || "";
+    if (token) {
+        try {
+            const clean = new URL(location.href);
+            clean.searchParams.delete("token");
+            history.replaceState(history.state, "", clean.href);
+        } catch (e) {}
+    }
     const grid = document.getElementById("grid");
     const large = document.getElementById("large");
     const largeCanvas = document.getElementById("largeCanvas");
@@ -128,8 +137,11 @@
     let expired = false;
 
     function wsUrl(inst, quality) {
+        // 只接受站内绝对路径，避免空实例/缺失路径时把 WS 连到站点根路径。
+        const tpl0 = inst && inst.cast_ws;
+        if (typeof tpl0 !== "string" || !/^\/(?!\/)/.test(tpl0) || /[\\\t\r\n#]/.test(tpl0)) return "";
         const proto = location.protocol === "https:" ? "wss:" : "ws:";
-        let tpl = String(inst.cast_ws || "").replace("{tid}", encodeURIComponent(inst.tid || ""));
+        let tpl = tpl0.replace("{tid}", encodeURIComponent(inst.tid || ""));
         tpl += (tpl.includes("?") ? "&" : "?") +
             "quality=" + quality + "&mode=cast&share=" + encodeURIComponent(token);
         return proto + "//" + location.host + tpl;
@@ -173,10 +185,16 @@
     }
 
     function connectCard(inst) {
+        if (!inst || !inst.sid) return;
         const canvas = document.getElementById("c-" + inst.sid);
         if (!canvas || !inst.tid) return;
         const stateEl = document.getElementById("s-" + inst.sid);
-        const ws = new WebSocket(wsUrl(inst, "monitor"));
+        const url = wsUrl(inst, "monitor");
+        if (!url) {
+            if (stateEl) stateEl.textContent = "画面不可用";
+            return;
+        }
+        const ws = new WebSocket(url);
         cardWs[inst.sid] = ws;
         ws.onmessage = (ev) => {
             let msg;
@@ -198,7 +216,7 @@
     }
 
     function render() {
-        const list = Object.values(shared);
+        const list = Object.values(shared).filter(i => i && i.sid);
         if (!list.length) {
             grid.innerHTML = '<div class="empty">该分享暂未包含浏览器画面</div>';
             return;
@@ -207,7 +225,7 @@
             // M-49：sid 来自服务端分享配置，内联事件与 id 都必须先转义。
             '<div class="card" onclick="openLarge(' + jsArg(i.sid) + ')">' +
                 '<div class="card-head">' +
-                    '<span class="sid">' + esc(i.sid.slice(0, 8)) + '</span>' +
+                    '<span class="sid">' + esc(String(i.sid).slice(0, 8)) + '</span>' +
                     '<span class="host">' + esc(i.host_name) + '</span>' +
                     '<span class="state" id="s-' + esc(i.sid) + '">连接中…</span>' +
                 '</div>' +
@@ -227,12 +245,18 @@
     function openLarge(sid) {
         const inst = shared[sid];
         if (!inst || !inst.tid || expired) return;
+        const url = wsUrl(inst, "low");
+        if (!url) {
+            const stateEl = document.getElementById("s-" + sid);
+            if (stateEl) stateEl.textContent = "画面不可用";
+            return;
+        }
         largeSid = sid;
-        document.getElementById("largeSid").textContent = inst.sid.slice(0, 8) +
-            " · " + inst.host_name + " · 点击画面无操作，仅观看";
+        document.getElementById("largeSid").textContent = String(inst.sid).slice(0, 8) +
+            " · " + (inst.host_name || "") + " · 点击画面无操作，仅观看";
         large.classList.add("show");
         if (largeWs) { try { largeWs.close(); } catch (e) {} }
-        largeWs = new WebSocket(wsUrl(inst, "low"));
+        largeWs = new WebSocket(url);
         largeWs.onmessage = (ev) => {
             let msg;
             try { msg = JSON.parse(ev.data); } catch (e) { return; }

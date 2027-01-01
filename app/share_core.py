@@ -64,10 +64,14 @@ async def api_share_update(request: Request):
         raise HTTPException(status_code=400, detail="请求体不是合法 JSON")
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
-    sids = body.get("sids") or []
-    if not isinstance(sids, list):
-        raise HTTPException(status_code=400, detail="sids 必须是数组")
-    sids = [str(x) for x in sids if x][:100]
+    has_sids = "sids" in body
+    if has_sids:
+        raw_sids = body.get("sids")
+        if not isinstance(raw_sids, list):
+            raise HTTPException(status_code=400, detail="sids 必须是数组")
+        sids = [str(x) for x in raw_sids if x][:100]
+    else:
+        sids = None  # 省略 sids 时保留原白名单；显式 [] 仍可清空
     try:
         ttl = int(body.get("ttl") or 86400)
     except Exception:
@@ -75,15 +79,26 @@ async def api_share_update(request: Request):
     if ttl not in _m().SHARE_TTLS:
         raise HTTPException(status_code=400, detail="有效期只能是 1 小时 / 6 小时 / 24 小时 / 7 天")
     with _m()._STORE_LOCK:
-        _m().SHARE_STATE["sids"] = sids
-        _m().SHARE_STATE["ttl"] = ttl
-        _m().SHARE_STATE["expires"] = int(time.time()) + ttl
-        if not _m().SHARE_STATE["token"]:
-            _m().SHARE_STATE["token"] = secrets.token_hex(24)
+        state = _m().SHARE_STATE
+        before = dict(state)
+        before["sids"] = list(state["sids"])
+        now = time.time()
+        # 已过期的旧链接不静默复活：续期时也换发新令牌。
+        if not state["token"] or state["expires"] <= now:
+            state["token"] = secrets.token_hex(24)
+        if sids is not None:
+            state["sids"] = sids
+        state["ttl"] = ttl
+        state["expires"] = int(now) + ttl
         saved = _m().save_share()
+        if not saved:
+            # 落盘失败不得让内存先生效，否则返回 500 后配置却已变更。
+            state.clear()
+            state.update(before)
+        count = len(state["sids"])
     if not saved:
         raise HTTPException(status_code=500, detail="分享配置保存失败（数据目录不可写）")
-    _m().log.info("更新分享配置：%d 个实例，有效期 %d 秒", len(sids), ttl)
+    _m().log.info("更新分享配置：%d 个实例，有效期 %d 秒", count, ttl)
     return share_payload(request)
 
 
@@ -91,9 +106,15 @@ async def api_share_renew(request: Request):
     """重置分享令牌：旧链接立即失效，生成新链接。"""
     require_manager_key(request)
     with _m()._STORE_LOCK:
-        _m().SHARE_STATE["token"] = secrets.token_hex(24)
-        _m().SHARE_STATE["expires"] = int(time.time()) + _m().SHARE_STATE["ttl"]
+        state = _m().SHARE_STATE
+        before = dict(state)
+        before["sids"] = list(state["sids"])
+        state["token"] = secrets.token_hex(24)
+        state["expires"] = int(time.time()) + state["ttl"]
         saved = _m().save_share()
+        if not saved:
+            state.clear()
+            state.update(before)
     if not saved:
         raise HTTPException(status_code=500, detail="分享配置保存失败（数据目录不可写）")
     return share_payload(request)
