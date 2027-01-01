@@ -305,8 +305,8 @@ def _inline_bodies(records: list, raw_by_seq: dict) -> dict:
             limit = min(BODY_MAX_CHARS, budget)
             text = text[:limit]
             truncated = True
-        rec["_body"] = {"text": text, "truncated": truncated}
         budget -= len(text)
+        rec["_body"] = {"text": _mask_text(text), "truncated": truncated}
         out["chars"] += len(text)
         out["inlined"] += 1
     return out
@@ -369,6 +369,10 @@ def _collect_console(now: float, window: float, tids: list) -> list:
     if not cache:
         return []
     out = []
+    # CDP 的 params.timestamp 是 time.monotonic() 时钟秒数，而非 Unix epoch；
+    # 统一折算为 epoch 秒并按窗口过滤，避免导出包里出现 1970 年或旧事件混入。
+    mono_now = time.monotonic()
+    min_ts = now - window
     try:
         with (lock if lock else _NULL_LOCK):
             for key, frames in list(cache.items()):
@@ -387,6 +391,10 @@ def _collect_console(now: float, window: float, tids: list) -> list:
                         ts = float(ts) if ts is not None else now
                     except (TypeError, ValueError):
                         ts = now
+                    if ts < 1e9:
+                        ts = now - (mono_now - ts)
+                    if ts < min_ts:
+                        continue
                     out.append({
                         "ts": ts,
                         "method": msg["method"],
@@ -586,5 +594,7 @@ def register(app):
         existed = await run_in_threadpool(get_pack, fid)
         if not existed:
             raise HTTPException(status_code=404, detail="取证包不存在")
-        await run_in_threadpool(delete_pack, fid)
+        ok = await run_in_threadpool(delete_pack, fid)
+        if not ok:
+            raise HTTPException(status_code=500, detail="删除取证包失败")
         return {"ok": True}

@@ -619,10 +619,15 @@
         function loadMetrics() {
             api("/api/metrics").then(d => {
                 const el = $("resList");
+                // 内存按 KB/MB/GB 自动换算（_resFmtBytes 在 08-resilience.js 中定义）
+                const fmtMem = function (n) {
+                    return typeof _resFmtBytes === "function"
+                        ? _resFmtBytes(n) : Math.round((Number(n) || 0) / 1048576) + " MB";
+                };
                 el.innerHTML = (d.metrics || []).length ? d.metrics.map(m =>
                     '<div class="dev-card"><div class="t">' + esc(m.sid.slice(0, 8)) + '</div>' +
                     '<div class="m">CPU ' + m.cpu_pct + '% · 内存 ' +
-                    Math.round(m.mem_used / 1048576) + '/' + Math.round(m.mem_limit / 1048576) + ' MB</div>' +
+                    fmtMem(m.mem_used) + '/' + fmtMem(m.mem_limit) + '</div>' +
                     '<div class="dev-meter"><i style="width:' + Math.min(100, m.mem_pct) + '%"></i></div></div>'
                 ).join("") : '<div class="dev-empty">暂无运行实例</div>';
             }).catch(e => toast("加载监控失败: " + e.message, "error"));

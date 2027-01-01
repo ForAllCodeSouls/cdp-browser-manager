@@ -137,9 +137,17 @@ class _BufferHandler(logging.Handler):
             pass
 
 
+class _TzFormatter(logging.Formatter):
+    """本地时间附带时区偏移，跨主机日志可按绝对时间对齐。"""
+
+    def formatTime(self, record, datefmt=None):
+        return super().formatTime(record, datefmt) + " " + time.strftime(
+            "%z", time.localtime(record.created))
+
+
 _buffer_handler = _BufferHandler(level=logging.NOTSET)
 _buffer_handler.setFormatter(
-    logging.Formatter("%(asctime)s %(levelname)s [%(threadName)s] %(message)s")
+    _TzFormatter("%(asctime)s %(levelname)s [%(threadName)s] %(message)s")
 )
 logging.getLogger().addHandler(_buffer_handler)
 

@@ -846,7 +846,10 @@
             catch (e) {
                 const ta = document.createElement("textarea");
                 ta.value = text; document.body.appendChild(ta); ta.select();
-                document.execCommand("copy"); document.body.removeChild(ta);
+                let ok = false;
+                try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
+                document.body.removeChild(ta);
+                if (!ok) { toast("复制失败，请手动选中复制", "error"); return; }
             }
             toast("已复制" + (label ? " " + label : ""), "ok");
         }
@@ -869,8 +872,10 @@
                 ta.value = text;
                 document.body.appendChild(ta);
                 ta.select();
-                document.execCommand("copy");
+                let ok = false;
+                try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
                 document.body.removeChild(ta);
+                if (!ok) { toast("复制失败，请手动选中复制", "error"); return; }
                 toast("已复制 " + label, "ok");
             }
         }
