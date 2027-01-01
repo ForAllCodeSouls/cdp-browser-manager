@@ -1657,7 +1657,9 @@ def apply_vnc_refresh_to_running(key: str) -> dict:
                 f"DISPLAY=:99 x11vnc -R wait:{vp['wait']} >/dev/null 2>&1 && "
                 f"DISPLAY=:99 x11vnc -R defer:{vp['defer']} >/dev/null 2>&1"
             )
-            code, out = c.exec_run(["sh", "-c", script], timeout=8)
+            # Docker SDK 的 Container.exec_run 不接受 timeout 参数（传了会抛 TypeError
+            # 导致每次热改都失败）；x11vnc -R 为即发即返的 X11 属性写入，直接调用即可。
+            code, out = c.exec_run(["sh", "-c", script])
             if code != 0:
                 failed.append({"sid": sid[:8], "error": "x11vnc -R 执行失败"})
                 log.warning("实例 %s 热改 VNC 刷新失败: code=%s", sid[:8], code)
