@@ -1411,17 +1411,22 @@
         });
 
         // ---- 配置备份 / 恢复 ----
+        let backupSeq = 0;
         function openBackup() {
+            backupSeq++;
             $("toolMenu").classList.remove("open");
             $("backupMask").classList.add("open");
             const msg = $("backupMsg"); if (msg) { msg.style.display = "none"; msg.textContent = ""; }
         }
-        function closeBackup() { $("backupMask").classList.remove("open"); }
+        function closeBackup() { backupSeq++; $("backupMask").classList.remove("open"); }
         function exportConfigBackup() {
             const msg = $("backupMsg");
+            const seq = ++backupSeq;
             msg.style.display = "block";
             msg.textContent = "正在导出…";
             api("/api/config/export").then(data => {
+                if (seq !== backupSeq) return;
+                if (!data || typeof data !== "object" || !data.data) throw new Error("导出结果为空");
                 const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement("a");
@@ -1429,16 +1434,20 @@
                 a.download = "cdp-manager-backup-" + new Date().toISOString().slice(0, 10) + ".json";
                 document.body.appendChild(a); a.click(); document.body.removeChild(a);
                 setTimeout(() => URL.revokeObjectURL(url), 1000);
-                msg.textContent = "已导出备份文件（含 " + Object.keys(data.data || {}).length + " 类配置）";
-            }).catch(e => { msg.textContent = "导出失败: " + e.message; });
+                const failed = (data.failed || []).length;
+                msg.textContent = "已导出备份文件（含 " + Object.keys(data.data).length + " 类配置" +
+                    (failed ? "，" + failed + " 类读取失败" : "") + "）";
+            }).catch(e => { if (seq === backupSeq) msg.textContent = "导出失败: " + e.message; });
         }
         function importConfigBackup(input) {
             const msg = $("backupMsg");
             msg.style.display = "block";
             const file = input && input.files && input.files[0];
-            if (!file) return;
+            if (!file) { msg.textContent = "请先选择备份文件"; return; }
+            const seq = ++backupSeq;
             const reader = new FileReader();
             reader.onload = () => {
+                if (seq !== backupSeq) return;
                 let parsed;
                 try { parsed = JSON.parse(reader.result); }
                 catch (e) { msg.textContent = "文件不是合法 JSON"; return; }
@@ -1449,14 +1458,17 @@
                 msg.textContent = "正在导入…";
                 api("/api/config/import", { method: "POST", headers: { "Content-Type": "application/json" },
                     body: JSON.stringify(parsed) }).then(r => {
-                    const skipped = (r && r.skipped) || [];
+                    if (seq !== backupSeq) return;
+                    if (!r || typeof r !== "object") throw new Error("导入结果为空");
+                    const skipped = (r.skipped) || [];
                     msg.textContent = "导入完成，已恢复: " + ((r.restored || []).join(", ") || "无") +
                         (skipped.length ? "；已跳过格式异常项: " + skipped.join(", ") : "") +
                         "（刷新页面生效）";
                     toast("配置已恢复，请刷新页面", "ok");
-                }).catch(e => { msg.textContent = "导入失败: " + e.message; });
+                }).catch(e => { if (seq === backupSeq) msg.textContent = "导入失败: " + e.message; });
             };
-            reader.onerror = () => { msg.textContent = "读取文件失败"; };
+            reader.onerror = () => { if (seq === backupSeq) msg.textContent = "读取文件失败"; };
+            reader.onabort = () => { if (seq === backupSeq) msg.textContent = "读取文件已取消"; };
             reader.readAsText(file);
             if (input) input.value = "";
         }

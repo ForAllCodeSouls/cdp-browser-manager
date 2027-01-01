@@ -200,6 +200,12 @@ BACKUP_KEYS = (
     "inject_scripts", "instance_meta", "notify_config", "vault",
 )
 BACKUP_VERSION = 1
+BACKUP_LIST_KEYS = frozenset((
+    "audit", "snippets", "templates", "schedules", "recordings", "inject_scripts",
+))
+BACKUP_DICT_KEYS = frozenset((
+    "tags", "instance_meta", "notify_config", "vault",
+))
 
 
 async def api_config_export():
@@ -209,22 +215,26 @@ async def api_config_export():
         "version": BACKUP_VERSION,
         "exported_at": time.time(),
         "data": {},
+        "failed": [],
     }
     missing = object()
     failed = []
-    for key in BACKUP_KEYS:
-        path = files.get(key)
-        if not path:
-            continue
-        try:
-            value = _m()._load_json(path, missing)
-        except Exception as e:
-            value = missing
-            _m().log.warning("配置备份读取失败 (%s): %s", key, e)
-        if value is missing:
-            failed.append(key)
-            continue
-        payload["data"][key] = value
+    # 与写入共用 _STORE_LOCK，避免逐键读取混入不同批次数据（R16）。
+    with _m()._STORE_LOCK:
+        for key in BACKUP_KEYS:
+            path = files.get(key)
+            if not path:
+                continue
+            try:
+                value = _m()._load_json(path, missing)
+            except Exception as e:
+                value = missing
+                _m().log.warning("配置备份读取失败 (%s): %s", key, e)
+            if value is missing:
+                failed.append(key)
+                continue
+            payload["data"][key] = value
+    payload["failed"] = failed
     detail = f"{len(payload['data'])} kinds"
     if failed:
         detail += ", 读取失败 " + ",".join(failed)
@@ -239,41 +249,58 @@ async def api_config_import(request: Request):
     if body.get("format") != "cdp-manager-backup":
         raise HTTPException(status_code=400, detail="不是有效的配置备份文件")
     version = body.get("version")
-    if not isinstance(version, int) or version > BACKUP_VERSION:
+    if type(version) is not int or not 1 <= version <= BACKUP_VERSION:
         raise HTTPException(status_code=400, detail=f"不支持的备份版本: {version}")
     data = body.get("data")
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="备份 data 必须是对象")
-    # 只恢复白名单键，且只接受该键原本的 JSON 类型（list/dict），
+    # 只恢复白名单键，且按键校验原本期望的 JSON 类型（list/dict），
     # 杜绝导入畸形数据把 GET 接口再打回 500（第 15 轮脏列表教训）。
     # 错型键沿用既定「跳过并返回 200」契约，同时在响应中显式列出，
     # 避免用户误以为该类配置已恢复。
     files = _m().STORE_FILES
     restored = []
     skipped = []
-    failed = []
+    pending = []
+    for key in BACKUP_KEYS:
+        if key not in data or key not in files:
+            continue
+        value = data[key]
+        expect = list if key in BACKUP_LIST_KEYS else dict
+        if not isinstance(value, expect):
+            skipped.append(key)
+            continue
+        pending.append((key, Path(files[key]), value))
+    # R16：落盘中途失败时，把已触碰文件按原始字节回滚，避免「报 500 却已部分恢复」。
     with _m()._STORE_LOCK:
-        for key in BACKUP_KEYS:
-            if key not in data or key not in files:
-                continue
-            value = data[key]
-            if value is None:
-                continue
-            if not isinstance(value, (list, dict)):
-                skipped.append(key)
-                continue
-            try:
-                saved = _m()._save_json(files[key], value)
-            except Exception as e:
-                _m().log.warning("配置恢复写入失败 (%s): %s", key, e)
-                saved = False
-            (restored if saved else failed).append(key)
-    if failed:
-        raise HTTPException(
-            status_code=500,
-            detail="配置恢复部分失败（已恢复 " + ",".join(restored or ["无"]) +
-                   "，失败 " + ",".join(failed) + "）",
-        )
+        before = {}
+        touched = []
+        try:
+            for _, path, _ in pending:
+                try:
+                    before[path] = path.read_bytes()
+                except FileNotFoundError:
+                    before[path] = None
+            for key, path, value in pending:
+                touched.append(path)
+                try:
+                    saved = _m()._save_json(files[key], value)
+                except Exception as e:
+                    _m().log.warning("配置恢复写入失败 (%s): %s", key, e)
+                    saved = False
+                if not saved:
+                    raise OSError("写入失败: " + key)
+                restored.append(key)
+        except Exception as e:
+            for path in reversed(touched):
+                try:
+                    if before.get(path) is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.write_bytes(before[path])
+                except Exception as rb_err:
+                    _m().log.warning("配置恢复回滚失败 (%s): %s", path, rb_err)
+            raise HTTPException(status_code=500, detail="配置恢复失败，已回滚已写入项: " + str(e)) from None
     _m().audit("config.import", detail=f"{len(restored)} kinds" +
                (", 跳过 " + ",".join(skipped) if skipped else ""))
     return {"ok": True, "restored": restored, "skipped": skipped}

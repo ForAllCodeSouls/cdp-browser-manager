@@ -87,6 +87,7 @@ class R11FeaturesTests(unittest.TestCase):
         body = json.loads(resp.body)
         self.assertEqual(body["format"], "cdp-manager-backup")
         self.assertNotIn("audit", body["data"])
+        self.assertIn("audit", body["failed"])
         self.assertEqual(body["data"]["tags"], {"a": 1})
         self.assertIn("读取失败 audit", self.audits[-1][1])
 
@@ -109,9 +110,10 @@ class R11FeaturesTests(unittest.TestCase):
                 "data": {"tags": {"x": 1}, "audit": [1, 2]},
             })))
         self.assertEqual(ctx.exception.status_code, 500)
-        self.assertIn("已恢复 tags", ctx.exception.detail)
-        self.assertIn("失败 audit", ctx.exception.detail)
-        self.assertEqual(self._load(self.files["tags"]), {"x": 1})
+        # R16：部分失败整批回滚，不再留下「报 500 却已恢复部分文件」的不一致状态。
+        self.assertIn("已回滚", ctx.exception.detail)
+        self.assertIn("audit", ctx.exception.detail)
+        self.assertIsNone(self._load(self.files["tags"]))
 
 
 class R11BatchTruncationTests(unittest.TestCase):

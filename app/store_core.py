@@ -325,7 +325,7 @@ async def api_templates_delete(tid: str):
 def _clean_delay(v):
     try:
         d = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not 0 <= d < float("inf"):  # NaN / 负数 / 无穷值（无穷值转 int 会抛 OverflowError）
         return None
@@ -357,7 +357,7 @@ def _clean_rec_events(events) -> list:
                     v = float(ev.get(k))
                     if v == v:
                         item[k] = max(0.0, min(1.0, v))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     pass
         elif t == "key":
             key = str(ev.get("key") or "")
@@ -385,14 +385,22 @@ async def api_recordings_get():
 
 async def api_recordings_save(request: Request):
     body = await _m().parse_json_body(request)
+    if "events" in body and not isinstance(body["events"], list):
+        raise HTTPException(status_code=400, detail="events 必须是数组")
     items = _load_list("recordings")
     item = {
         "id": str(body.get("id") or uuid.uuid4().hex),
         "name": str(body.get("name") or "未命名录制")[:60],
-        "events": _clean_rec_events(body.get("events")),
+        "events": [],
     }
     idx = next((i for i, x in enumerate(items)
                 if isinstance(x, dict) and x.get("id") == item["id"]), -1)
+    # 编辑已有录制但只改名称时保留原事件，避免静默清空用户脚本（R16）。
+    if "events" in body:
+        item["events"] = _clean_rec_events(body["events"])
+    elif idx >= 0:
+        prev = items[idx].get("events")
+        item["events"] = _clean_rec_events(prev) if isinstance(prev, list) else []
     if idx >= 0:
         items[idx] = item
     else:

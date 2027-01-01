@@ -517,19 +517,33 @@ async def api_vault_init(request: Request):
     password = str(body.get("password") or "")
     if len(password) < 8:
         raise HTTPException(status_code=400, detail="主密码至少 8 位")
-    vault = _vault_load()
-    if vault.get("salt"):
-        raise HTTPException(status_code=409, detail="保险库已初始化")
+    # R16：已有 vault 文件即使损坏/缺盐也不得静默覆盖，先保留现场供人工抢救。
+    path = _m().STORE_FILES.get("vault")
+    try:
+        size = os.path.getsize(path) if path else 0
+    except FileNotFoundError:
+        size = 0
+    if size:
+        raise HTTPException(status_code=409, detail="保险库文件已存在且非空，拒绝覆盖")
     salt = os.urandom(_SALT_LEN)
     key = _derive(password, salt)
     verifier = hmac.new(key, b"cdp-vault-verify", hashlib.sha256).digest()[:_VERIFIER_LEN]
-    vault["salt"] = base64.b64encode(salt).decode()
-    vault["verifier"] = base64.b64encode(verifier).decode()
-    vault["secrets"] = {}
-    if not _vault_save(vault):
-        raise HTTPException(status_code=500, detail="数据目录不可写，保险库未创建")
-    with _vault_key_lock:
-        _vault_key["key"] = key
+    vault = {
+        "salt": base64.b64encode(salt).decode(),
+        "verifier": base64.b64encode(verifier).decode(),
+        "secrets": {},
+    }
+    with _m()._STORE_LOCK:
+        try:
+            size = os.path.getsize(path) if path else 0
+        except FileNotFoundError:
+            size = 0
+        if size:
+            raise HTTPException(status_code=409, detail="保险库文件已存在且非空，拒绝覆盖")
+        if not _vault_save(vault):
+            raise HTTPException(status_code=500, detail="数据目录不可写，保险库未创建")
+        with _vault_key_lock:
+            _vault_key["key"] = key
     _m().audit("vault.init")
     return {"ok": True, "unlocked": True}
 
@@ -571,14 +585,18 @@ async def api_vault_secrets_put(request: Request):
     if not vault_unlocked():
         raise HTTPException(status_code=423, detail="保险库已锁定")
     body = await _m().parse_json_body(request)
-    name = re.sub(r"[\x00-\x1f\x7f]", "", str(body.get("name") or "")).strip()[:100]
+    name = re.sub(r"[\x00-\x1f\x7f]", "", str(body.get("name") or "")).strip()
+    if len(name) > 100:
+        raise HTTPException(status_code=400, detail="密钥名称不能超过 100 字符")
     value = str(body.get("value") or "")[:4000]
     if not name:
         raise HTTPException(status_code=400, detail="密钥名称不能为空")
-    with _vault_key_lock:
+    # await 解析请求体期间可能已被锁定，加密前在锁内复核主密钥（R16）。
+    with _m()._STORE_LOCK, _vault_key_lock:
         key = _vault_key["key"]
-    blob = _encrypt(key, value.encode("utf-8"))
-    with _m()._STORE_LOCK:
+        if key is None:
+            raise HTTPException(status_code=423, detail="保险库已锁定")
+        blob = _encrypt(key, value.encode("utf-8"))
         vault = _vault_load()
         secrets = vault.get("secrets")
         if not isinstance(secrets, dict):
@@ -595,11 +613,15 @@ async def api_vault_secrets_delete(request: Request):
     if not vault_unlocked():
         raise HTTPException(status_code=423, detail="保险库已锁定")
     body = await _m().parse_json_body(request)
-    name = str(body.get("name") or "")[:100]
-    with _m()._STORE_LOCK:
+    name = str(body.get("name") or "")
+    if len(name) > 100:
+        raise HTTPException(status_code=400, detail="密钥名称不能超过 100 字符")
+    with _m()._STORE_LOCK, _vault_key_lock:
+        if _vault_key["key"] is None:
+            raise HTTPException(status_code=423, detail="保险库已锁定")
         vault = _vault_load()
         secrets = vault.get("secrets")
-        if isinstance(secrets, dict):
+        if isinstance(secrets, dict) and name in secrets:
             secrets.pop(name, None)
             vault["secrets"] = secrets
             if not _vault_save(vault):
