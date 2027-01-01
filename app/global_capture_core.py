@@ -28,6 +28,7 @@ import re
 import json
 import time
 import threading
+from functools import lru_cache
 from collections import deque, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -208,16 +209,32 @@ def _load_filters() -> dict:
             raw = _m()._load_json(_filter_path(), {})
             base = default_filters()
             if isinstance(raw, dict):
-                for k in base:
+                for k, default in base.items():
                     if k not in raw:
                         continue
-                    if isinstance(base[k], bool):
-                        if isinstance(raw[k], bool):
-                            base[k] = raw[k]
-                        elif isinstance(raw[k], (int, float)):
-                            base[k] = bool(raw[k])
-                    elif isinstance(raw[k], list if isinstance(base[k], list) else str):
-                        base[k] = raw[k]
+                    value = raw[k]
+                    if isinstance(default, bool):
+                        # 脱敏等开关只接受真正的 bool，避免磁盘脏数值 0 悄悄关闭脱敏
+                        if isinstance(value, bool):
+                            base[k] = value
+                    elif isinstance(default, list):
+                        if isinstance(value, list):
+                            items = []
+                            for item in value:
+                                # 状态码规则允许数字（如 404），其余关键词只接受字符串
+                                if isinstance(item, str):
+                                    text = item.strip()[:500]
+                                elif k == "hide_status" and type(item) is int:
+                                    text = str(item)
+                                else:
+                                    continue
+                                if text:
+                                    items.append(text)
+                                    if len(items) == 100:
+                                        break
+                            base[k] = items
+                    elif isinstance(value, str):
+                        base[k] = value
             _FILTERS = base
         return dict(_FILTERS)
 
@@ -243,13 +260,25 @@ def _save_filters(filters: dict) -> dict:
     return dict(clean)
 
 
-def _compile_regex(pattern: str):
-    if not pattern:
-        return None
+@lru_cache(maxsize=128)
+def _compile_regex_cached(pattern: str):
     try:
         return re.compile(pattern, re.I)
     except Exception:
         return None
+
+
+def _compile_regex(pattern: str):
+    if not isinstance(pattern, str) or not pattern or len(pattern) > 500:
+        return None
+    return _compile_regex_cached(pattern)
+
+
+def _parse_page_int(value, default: int) -> int:
+    try:
+        return int(value or default)
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def _status_hidden(status: int, rules: list) -> bool:
@@ -555,8 +584,8 @@ def ws_frames(q: dict | None = None) -> dict:
     tid = str(q.get("tid") or "").strip()
     direction = str(q.get("dir") or "").strip()
     kw = str(q.get("q") or "").strip().lower()
-    limit = min(max(int(q.get("limit") or 200), 1), 1000)
-    offset = max(int(q.get("offset") or 0), 0)
+    limit = min(max(_parse_page_int(q.get("limit"), 200), 1), 1000)
+    offset = max(_parse_page_int(q.get("offset"), 0), 0)
     with _WS_FRAMES_LOCK:
         frames = list(_WS_FRAMES)
         conns = list(_WS_CONN.values())
@@ -796,14 +825,15 @@ class Subscription:
         """在同一 CDP 会话上发命令并等响应（getResponseBody 必须在 enable 的会话上）。"""
         if not self.ws or not self.alive:
             raise RuntimeError("订阅会话不可用")
-        with self.send_lock:
-            self.cmd_id[0] += 1
-            cid = self.cmd_id[0]
-            slot = {"event": threading.Event(), "msg": None}
-            with self.pending_lock:
-                self.pending[cid] = slot
-            self.ws.send(json.dumps({"id": cid, "method": method, "params": params or {}}))
+        cid = None
         try:
+            with self.send_lock:
+                self.cmd_id[0] += 1
+                cid = self.cmd_id[0]
+                slot = {"event": threading.Event(), "msg": None}
+                with self.pending_lock:
+                    self.pending[cid] = slot
+                self.ws.send(json.dumps({"id": cid, "method": method, "params": params or {}}))
             if not slot["event"].wait(timeout):
                 raise TimeoutError("CDP 命令超时")
             msg = slot["msg"] or {}
@@ -811,8 +841,9 @@ class Subscription:
                 raise RuntimeError(str(msg["error"]))
             return msg.get("result", {})
         finally:
-            with self.pending_lock:
-                self.pending.pop(cid, None)
+            if cid is not None:
+                with self.pending_lock:
+                    self.pending.pop(cid, None)
 
 
 def _sub_command(sub, method, params, timeout=5):
@@ -855,6 +886,11 @@ def _sub_pump(sub: Subscription):
                 continue
             method = msg.get("method", "")
             if method.startswith("Network."):
+                # 停订与重订交错时，旧泵的迟到事件不得重复采集
+                with _SUBS_LOCK:
+                    if _SUBS.get((sub.sid, sub.tid)) is not sub:
+                        sub.stop.set()
+                        break
                 try:
                     _apply_event(sub.sid, sub.tid, sub.inst_label,
                                  sub.tab_title, sub.tab_url, method,
@@ -863,10 +899,11 @@ def _sub_pump(sub: Subscription):
                     log.debug("sniff event %s 处理失败: %s", method, e)
     except Exception as e:
         log.debug("sniff 订阅 %s/%s 失败: %s", sub.sid[:8], sub.tid[:8], e)
-        with _ENGINE_LOCK:
-            _ENGINE["errors"] += 1
     finally:
         sub.alive = False
+        if not sub.stop.is_set():
+            with _ENGINE_LOCK:
+                _ENGINE["errors"] += 1
         try:
             if sub.ws:
                 sub.ws.close()
@@ -1144,9 +1181,16 @@ def _browser_ws_url(sid, ip):
     return f"ws://{ip}:9222{path}"
 
 
-def _stop_link(sid):
+def _stop_link(sid, expected=None):
+    """停止指定共享连接；expected 用于避免并发协调时误停胜出的新连接。"""
     with _LINKS_LOCK:
-        link = _LINKS.pop(sid, None)
+        if expected is None:
+            link = _LINKS.pop(sid, None)
+        elif _LINKS.get(sid) is expected:
+            link = _LINKS.pop(sid)
+            _MODES.pop(sid, None)
+        else:
+            link = None
     if link:
         link.stop.set()
         try:
@@ -1209,9 +1253,10 @@ def _reconcile_shared(sid, ip, label, tabs):
         return True
 
     # 需要新建共享连接：先尝试建，失败则回退该实例到 per-tab
+    new_link = None
     try:
         ws_url = _browser_ws_url(sid, ip)
-        link = BrowserLink(sid, ip, label, ws_url)
+        link = new_link = BrowserLink(sid, ip, label, ws_url)
         with _LINKS_LOCK:
             _LINKS[sid] = link
         t = threading.Thread(target=link.pump, daemon=True,
@@ -1231,8 +1276,9 @@ def _reconcile_shared(sid, ip, label, tabs):
         return True
     except Exception as e:
         log.debug("sniff 实例 %s 共享连接失败，回退每标签连接: %s", sid[:8], e)
-        _stop_link(sid)
-        _MODES.pop(sid, None)
+        if new_link is not None:
+            new_link.stop.set()
+            _stop_link(sid, expected=new_link)
         return False
 
 
@@ -1392,8 +1438,8 @@ def query_rows(q: dict) -> dict:
     except (TypeError, ValueError):
         min_ms = 0
     include_hidden = _truthy(q.get("include_hidden"))
-    limit = min(max(int(q.get("limit") or 200), 1), 1000)
-    offset = max(int(q.get("offset") or 0), 0)
+    limit = min(max(_parse_page_int(q.get("limit"), 200), 1), 1000)
+    offset = max(_parse_page_int(q.get("offset"), 0), 0)
 
     with _RECORD_LOCK:
         snapshot = list(_RECORDS)

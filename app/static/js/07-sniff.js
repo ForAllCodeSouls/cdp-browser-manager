@@ -682,13 +682,27 @@
         box.style.display = "none";
         try { $("btnForensics").focus(); } catch (e) {}
     }
+    let forensicsRequestId = 0;
+    let analyzeRequestId = 0;
+    function sniffNum(value, fallback = 0) {
+        if (typeof value !== "number" &&
+            (typeof value !== "string" || value.trim() === "")) return fallback;
+        const n = Number(value);
+        return Number.isFinite(n) ? n : fallback;
+    }
+    function sniffSeqAttr(name, value) {
+        const seq = sniffNum(value, null);
+        return seq === null ? "" : " " + name + '="' + seq + '"';
+    }
     async function renderForensics() {
+        const requestId = ++forensicsRequestId;
         const list = $("forensicsList");
         if (!list) return;
         list.innerHTML = '<div class="fm-empty">' + esc(tr("加载中…")) + "</div>";
         try {
             const d = await api("/api/forensics", {}, 8000);
-            const packs = d.packs || [];
+            if (requestId !== forensicsRequestId) return;
+            const packs = (d && d.packs) || [];
             if (!packs.length) {
                 list.innerHTML = '<div class="fm-empty">' + esc(tr("暂无取证包：定时任务失败会自动保留，也可以点上方「采集当前筛选」手动生成")) + "</div>";
                 return;
@@ -701,8 +715,8 @@
                 const clock = ms ? fmtClock(ms) : (pk.created_iso || "—");
                 const ago = ms ? fmtAgo(ms) : "";
                 const meta = '<span title="' + esc(ago) + '">' + esc(clock) + "</span>" +
-                    " · " + (c.requests || 0) + " " + esc(tr("请求")) +
-                    " · " + fmtSize(pk.bytes);
+                    " · " + sniffNum(c.requests) + " " + esc(tr("请求")) +
+                    " · " + esc(fmtSize(sniffNum(pk.bytes)));
                 const sub = [pk.reason, pk.title, pk.error].filter(Boolean).map(esc).join(" · ");
                 return '<div class="fm-item"><div class="fm-line">' +
                     '<span class="fm-badge ' + (pk.level === "sample" ? "sample" : "incident") + '">' + esc(badge) + "</span>" +
@@ -713,6 +727,7 @@
                     '<button type="button" class="danger" data-f-delete="' + esc(pk.id) + '">' + esc(tr("删除")) + "</button></div></div>";
             }).join("");
         } catch (e) {
+            if (requestId !== forensicsRequestId) return;
             list.innerHTML = '<div class="fm-empty">' + esc(tr("加载失败: ") + errT(e)) + "</div>";
         }
     }
@@ -1082,12 +1097,12 @@
         let html = wsFrames.map(function (f) {
             const dir = f.dir === "sent" ? "sent" : "recv";
             const tm = new Date(f.ts);
-            const ms = ("00" + tm.getMilliseconds()).slice(-3);
-            return '<div class="ws-frame" data-ws-seq="' + f.seq + '"><div class="wf-head">' +
+            const ms = ("00" + sniffNum(tm.getMilliseconds())).slice(-3);
+            return '<div class="ws-frame"' + sniffSeqAttr("data-ws-seq", f.seq) + '><div class="wf-head">' +
                 '<span class="wf-dir ' + dir + '">' + (dir === "sent" ? "↑ " + esc(tr("发送")) : "↓ " + esc(tr("接收"))) + "</span>" +
                 "<span>" + esc(tm.toLocaleTimeString()) + "." + ms + "</span>" +
                 "<span>" + esc(tr("标签")) + " " + esc((f.tid || "").slice(0, 8)) + "</span>" +
-                "<span>" + fmtSize(f.len || 0) + "</span>" +
+                "<span>" + esc(fmtSize(sniffNum(f.len))) + "</span>" +
                 (f.opcode ? "<span>op:" + esc(f.opcode) + "</span>" : "") +
                 (f.truncated ? "<span>" + esc(tr("已截断")) + "</span>" : "") +
                 (f.error ? '<span style="color:var(--danger)">' + esc(f.error) + "</span>" : "") +
@@ -1116,6 +1131,7 @@
     }
     function closeAnalyze() { if ($("analyzeBox")) $("analyzeBox").style.display = "none"; }
     async function loadAnalyze() {
+        const requestId = ++analyzeRequestId;
         const box = $("analyzeBody");
         if (!box) return;
         box.innerHTML = '<div class="fm-empty">' + esc(tr("加载中…")) + "</div>";
@@ -1124,40 +1140,49 @@
                 api("/api/sniff/errors?limit=20", {}, 10000),
                 api("/api/sniff/slow?ms=" + encodeURIComponent(String(slowMs)) + "&limit=10", {}, 10000),
             ]);
+            if (requestId !== analyzeRequestId) return;
             const groups = (errD && errD.groups) || [];
             const slows = (slowD && slowD.rows) || [];
+            const threshold = sniffNum(slowD && slowD.threshold_ms, sniffNum(slowMs));
             let html = '<div class="fm-card" style="border:0;box-shadow:none;background:none;padding:0;margin-bottom:10px">' +
-                "<h4>" + esc(tr("错误聚合")) + ' <span class="fm-meta">' + esc(tr("共 ")) + (errD.total || 0) + " " + esc(tr("条错误请求")) + "</span></h4>";
+                "<h4>" + esc(tr("错误聚合")) + ' <span class="fm-meta">' + esc(tr("共 ")) + sniffNum(errD && errD.total) + " " + esc(tr("条错误请求")) + "</span></h4>";
             if (!groups.length) html += '<div class="fm-empty" style="padding:12px">' + esc(tr("暂无错误请求（4xx/5xx 或失败）")) + "</div>";
             else {
-                const max = Math.max.apply(null, groups.map(function (g) { return g.count || 1; }));
+                const max = groups.reduce(function (m, g) { return Math.max(m, sniffNum(g.count)); }, 1);
                 groups.forEach(function (g) {
-                    const w = Math.max(4, Math.round((g.count || 0) * 120 / max));
+                    const count = sniffNum(g.count);
+                    const w = Math.max(4, Math.round((count / max) * 120));
+                    const seqAttr = sniffSeqAttr("data-an-seq", g.sample && g.sample.seq);
                     html += '<div class="an-row"><span class="an-bar" style="width:' + w + 'px"></span>' +
-                        "<b>" + esc(g.label) + "</b><span>" + (g.count || 0) + " " + esc(tr("次")) + "</span>" +
-                        '<span class="fm-meta">' + fmtSize(g.bytes || 0) + " · " +
-                        esc(Object.keys(g.methods || {}).map(function (k) { return k + "×" + g.methods[k]; }).join(" ")) + "</span>" +
-                        (g.sample ? '<span class="fm-meta" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:260px">' + esc(g.sample.url || "") + "</span>" +
-                            '<button type="button" data-an-seq="' + g.sample.seq + '">' + esc(tr("查看")) + "</button>" : "") + "</div>";
+                        "<b>" + esc(g.label) + "</b><span>" + count + " " + esc(tr("次")) + "</span>" +
+                        '<span class="fm-meta">' + esc(fmtSize(sniffNum(g.bytes))) + " · " +
+                        esc(Object.keys(g.methods || {}).map(function (k) { return k + "×" + sniffNum(g.methods[k]); }).join(" ")) + "</span>" +
+                        (g.sample ? '<span class="fm-meta" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:260px">' + esc(g.sample.url || "") + "</span>" : "") +
+                        (seqAttr ? '<button type="button"' + seqAttr + ">" + esc(tr("查看")) + "</button>" : "") + "</div>";
                 });
             }
             html += "</div>";
             html += '<div class="fm-card" style="border:0;box-shadow:none;background:none;padding:0">' +
-                "<h4>" + esc(tr("慢请求 Top 10")) + ' <span class="fm-meta">' + esc(tr("阈值 ")) + (slowD.threshold_ms || slowMs) + " ms · " + esc(tr("共 ")) + (slowD.total || 0) + " " + esc(tr("条")) + "</span></h4>";
+                "<h4>" + esc(tr("慢请求 Top 10")) + ' <span class="fm-meta">' + esc(tr("阈值 ")) + threshold + " ms · " + esc(tr("共 ")) + sniffNum(slowD && slowD.total) + " " + esc(tr("条")) + "</span></h4>";
             if (!slows.length) html += '<div class="fm-empty" style="padding:12px">' + esc(tr("暂无超过阈值的慢请求")) + "</div>";
             else {
-                const maxD = Math.max.apply(null, slows.map(function (r) { return r.duration_ms || 1; }));
+                const maxD = slows.reduce(function (m, r) { return Math.max(m, sniffNum(r.duration_ms)); }, 1);
                 slows.forEach(function (r) {
-                    const w = Math.max(4, Math.round((r.duration_ms || 0) * 140 / maxD));
+                    const duration = sniffNum(r.duration_ms);
+                    const w = Math.max(4, Math.round((duration / maxD) * 140));
+                    const seqAttr = sniffSeqAttr("data-an-seq", r.seq);
                     html += '<div class="an-row"><span class="an-bar" style="width:' + w + 'px;background:var(--warn)"></span>' +
-                        "<b>" + esc(r.method) + " " + (r.status || "…") + "</b><span>" + (r.duration_ms || 0) + " ms</span>" +
+                        "<b>" + esc(r.method) + " " + esc(r.status || "…") + "</b><span>" + duration + " ms</span>" +
                         '<span class="fm-meta" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:300px">' + esc(r.url || "") + "</span>" +
-                        '<button type="button" data-an-seq="' + r.seq + '">' + esc(tr("查看")) + "</button></div>";
+                        (seqAttr ? '<button type="button"' + seqAttr + ">" + esc(tr("查看")) + "</button>" : "") + "</div>";
                 });
             }
             html += "</div>";
             box.innerHTML = html;
-        } catch (e) { box.innerHTML = '<div class="fm-empty">' + esc(tr("加载失败: ") + errT(e)) + "</div>"; }
+        } catch (e) {
+            if (requestId !== analyzeRequestId) return;
+            box.innerHTML = '<div class="fm-empty">' + esc(tr("加载失败: ") + errT(e)) + "</div>";
+        }
     }
 
     // ---- 服务端分页 ----
