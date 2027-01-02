@@ -27,6 +27,16 @@ if __package__:
 else:
     from deps import get_deps, fallback_main
 
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """触发器 webhook 不跟随重定向：3xx 直接抛 HTTPError 记失败，避免被引导到意外目标。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_WEBHOOK_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
 REQUIRED_DEPS = (
     "DATA_DIR", "audit", "log", "parse_json_body", "cdp_command", "stop_instance",
     "store_load", "store_save", "require_approval",
@@ -68,12 +78,32 @@ def _store_path(name: str) -> Path:
     return Path(_m().DATA_DIR) / name
 
 
-def _read_rows(name: str) -> list:
+def _read_rows(name: str, strict: bool = False) -> list:
+    """读取列表存储。strict=False 用于只读展示（坏文件视为空）；写路径必须 strict=True，
+    仅「文件不存在」视为空库，解析失败/顶层不是列表一律抛错，避免把损坏数据覆盖成空。"""
+    p = _store_path(name)
     try:
-        raw = json.loads(_store_path(name).read_text(encoding="utf-8"))
-        return raw if isinstance(raw, list) else []
-    except Exception:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return []
+    except Exception:
+        if strict:
+            raise ValueError(f"数据文件损坏或不可读: {name}")
+        return []
+    if not isinstance(raw, list):
+        if strict:
+            raise ValueError(f"数据文件格式异常（应为数组）: {name}")
+        return []
+    return raw
+
+
+def _read_rows_for_write(name: str) -> list:
+    """写路径读取：仅缺文件视为空库；解析失败/格式异常直接拒绝写入（HTTP 500），
+    不让空列表覆盖损坏原数据。非对象脏元素顺带过滤。"""
+    try:
+        return [r for r in _read_rows(name, strict=True) if isinstance(r, dict)]
+    except ValueError as e:
+        raise HTTPException(status_code=500, detail=f"{e}，已拒绝写入以免覆盖原数据")
 
 
 def _write_rows(name: str, rows: list) -> None:
@@ -88,8 +118,8 @@ def _write_rows(name: str, rows: list) -> None:
 # 执行历史
 # ---------------------------------------------------------------------------
 
-def _history_rows() -> list:
-    return [r for r in _read_rows("exec_history.json") if isinstance(r, dict)]
+def _history_rows(strict: bool = False) -> list:
+    return [r for r in _read_rows("exec_history.json", strict=strict) if isinstance(r, dict)]
 
 
 def record_history(kind: str, name: str = "", status: str = "ok", ok_count: int = 0,
@@ -105,7 +135,7 @@ def record_history(kind: str, name: str = "", status: str = "ok", ok_count: int 
     }
     try:
         with _io_lock:
-            rows = _history_rows()
+            rows = _history_rows(strict=True)
             rows.append(entry)
             _write_rows("exec_history.json", rows[-HISTORY_MAX:])
     except Exception as e:
@@ -134,7 +164,7 @@ def list_history(kind: str = "", limit: int = 100, q: str = "") -> dict:
 def clear_history(kind: str = "") -> dict:
     kind = str(kind or "").strip()
     with _io_lock:
-        rows = _history_rows()
+        rows = _read_rows_for_write("exec_history.json")
         keep = [r for r in rows if r.get("kind") != kind] if kind else []
         _write_rows("exec_history.json", keep)
     return {"ok": True, "removed": len(rows) - len(keep)}
@@ -281,6 +311,10 @@ def _clean_rule(body: dict, old: dict | None = None) -> dict:
     except (TypeError, ValueError, OverflowError):
         raise HTTPException(status_code=400, detail="cooldown_sec 必须是整数")
     cooldown = max(0, min(86400, cooldown))
+    try:
+        fire_count = int(old.get("fire_count", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        fire_count = 0
     return {
         "id": str(old.get("id") or uuid.uuid4().hex[:16]),
         "name": name, "event": event, "enabled": _clean_bool(body.get("enabled", old.get("enabled", True))),
@@ -289,7 +323,7 @@ def _clean_rule(body: dict, old: dict | None = None) -> dict:
         "action": action, "expression": expression, "sid": str(body.get("sid", old.get("sid", "")) or "").strip()[:64],
         "tid": str(body.get("tid", old.get("tid", "")) or "").strip()[:64], "url": url,
         "cooldown_sec": cooldown,
-        "last_fired": old.get("last_fired", 0), "fire_count": int(old.get("fire_count", 0) or 0),
+        "last_fired": old.get("last_fired", 0), "fire_count": fire_count,
         "last_status": str(old.get("last_status", "") or "")[:16], "last_error": str(old.get("last_error", "") or "")[:300],
     }
 
@@ -298,7 +332,12 @@ def list_triggers() -> dict:
     with _io_lock:
         rows = [r for r in _read_rows("triggers.json") if isinstance(r, dict)]
     for r in rows:
-        r["cooldown_left"] = max(0, int(round(float(r.get("last_fired") or 0) + int(r.get("cooldown_sec") or 0) - time.time())))
+        try:
+            last = float(r.get("last_fired") or 0)
+            cd = int(r.get("cooldown_sec") or 0)
+        except (TypeError, ValueError, OverflowError):
+            last, cd = 0.0, 0
+        r["cooldown_left"] = max(0, int(round(last + cd - time.time())))
     return {"triggers": rows, "events": [{"key": k, "label": a, "desc": b} for k, a, b in EVENTS],
             "actions": list(ACTIONS), "limits": {"max": TRIGGERS_MAX}}
 
@@ -307,7 +346,7 @@ def save_trigger(body: dict) -> dict:
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="请求体必须是对象")
     with _io_lock:
-        rows = [r for r in _read_rows("triggers.json") if isinstance(r, dict)]
+        rows = _read_rows_for_write("triggers.json")
         tid = str(body.get("id") or "")
         idx = next((i for i, x in enumerate(rows) if x.get("id") == tid), -1) if tid else -1
         item = _clean_rule(body, rows[idx] if idx >= 0 else None)
@@ -324,7 +363,7 @@ def save_trigger(body: dict) -> dict:
 
 def delete_trigger(tid: str) -> dict:
     with _io_lock:
-        rows = [r for r in _read_rows("triggers.json") if isinstance(r, dict)]
+        rows = _read_rows_for_write("triggers.json")
         keep = [r for r in rows if r.get("id") != tid]
         if len(keep) != len(rows):
             _write_rows("triggers.json", keep)
@@ -363,7 +402,7 @@ def _fire_action(rule: dict, data: dict) -> tuple:
                                   "data": data, "ts": time.time()}, ensure_ascii=False).encode("utf-8")
             req = urllib.request.Request(url, data=payload, method="POST",
                                          headers={"Content-Type": "application/json", "X-CDP-Trigger": "1"})
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with _WEBHOOK_OPENER.open(req, timeout=5) as resp:
                 code = getattr(resp, "status", 200)
             if 200 <= int(code) < 300:
                 return True, ""
@@ -373,20 +412,23 @@ def _fire_action(rule: dict, data: dict) -> tuple:
     return False, f"未知动作: {action}"
 
 
-def _run_matched(rule_id: str, data: dict) -> None:
-    """在锁外执行动作，再回写规则统计（并发安全：只改对应 id 的字段）。"""
+def _run_matched(rule_id: str, data: dict, rule: dict | None = None) -> None:
+    """锁外执行动作，再回写规则统计（并发安全：只改对应 id 的字段）。
+    last_fired 已在 emit_event 锁内占用冷却名额时写回，这里不再改它。"""
     with _io_lock:
-        rows = [r for r in _read_rows("triggers.json") if isinstance(r, dict)]
-        rule = next((r for r in rows if r.get("id") == rule_id), None)
+        try:
+            rows = _read_rows_for_write("triggers.json")
+        except HTTPException:
+            return
+        rule = next((r for r in rows if r.get("id") == rule_id), rule)
     if rule is None:
         return
     ok, err = _fire_action(rule, data)
     try:
         with _io_lock:
-            rows = [r for r in _read_rows("triggers.json") if isinstance(r, dict)]
+            rows = _read_rows_for_write("triggers.json")
             for r in rows:
                 if r.get("id") == rule_id:
-                    r["last_fired"] = time.time()
                     r["fire_count"] = int(r.get("fire_count") or 0) + 1
                     r["last_status"] = "ok" if ok else "error"
                     r["last_error"] = err
@@ -406,53 +448,63 @@ def _run_matched(rule_id: str, data: dict) -> None:
 
 
 def emit_event(event: str, data: dict | None = None, sync: bool = False) -> int:
-    """把事件派发给匹配的启用规则，返回命中条数。永不向外抛异常。"""
+    """把事件派发给匹配的启用规则，返回命中条数。永不向外抛异常。
+
+    匹配与冷却名额占用在同一临界区完成：命中即把 last_fired 写为当前时间并落盘，
+    后续并发事件会看到新的冷却起点，不再出现「首个动作还没回写就重复触发」。"""
     event = str(event or "")
     data = dict(data or {})
     data["event"] = event
     matched = []
+    snapshots = []
     try:
         now = time.time()
         hay = json.dumps(data, ensure_ascii=False).lower()
         with _io_lock:
             rows = [r for r in _read_rows("triggers.json") if isinstance(r, dict)]
-        for r in rows:
-            if r.get("event") != event or not _clean_bool(r.get("enabled"), True):
-                continue
-            msid = str(r.get("match_sid") or "")
-            if msid and msid != str(data.get("sid") or ""):
-                continue
-            mkw = str(r.get("match_keyword") or "").lower()
-            if mkw and mkw not in hay:
-                continue
-            try:
-                last = float(r.get("last_fired") or 0)
-                cd = int(r.get("cooldown_sec") or 0)
-            except (TypeError, ValueError):
-                last, cd = 0.0, 0
-            if cd > 0 and now - last < cd:
-                continue
-            matched.append(str(r.get("id") or ""))
-        if not matched:
-            return 0
+            if not rows:
+                return 0
+            for r in rows:
+                if r.get("event") != event or not _clean_bool(r.get("enabled"), True):
+                    continue
+                msid = str(r.get("match_sid") or "")
+                if msid and msid != str(data.get("sid") or ""):
+                    continue
+                mkw = str(r.get("match_keyword") or "").lower()
+                if mkw and mkw not in hay:
+                    continue
+                try:
+                    last = float(r.get("last_fired") or 0)
+                    cd = int(r.get("cooldown_sec") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    last, cd = 0.0, 0
+                if cd > 0 and now - last < cd:
+                    continue
+                r["last_fired"] = now
+                matched.append(str(r.get("id") or ""))
+                snapshots.append(dict(r))
+            if not matched:
+                return 0
+            _write_rows("triggers.json", rows)
         if sync:
-            for rid in matched:
-                _run_matched(rid, data)
+            for rid, snap in zip(matched, snapshots):
+                _run_matched(rid, data, snap)
         else:
-            for rid in matched:
-                threading.Thread(target=_run_matched, args=(rid, data), daemon=True,
+            for rid, snap in zip(matched, snapshots):
+                threading.Thread(target=_run_matched, args=(rid, data, snap), daemon=True,
                                  name=f"trigger-{rid}").start()
     except Exception as e:
         try:
             _m().log.debug("事件派发失败 %s: %s", event, e)
         except Exception:
             pass
+        return 0
     return len(matched)
 
 
 def trigger_test(tid: str, body: dict | None = None) -> dict:
     with _io_lock:
-        rows = [r for r in _read_rows("triggers.json") if isinstance(r, dict)]
+        rows = _read_rows_for_write("triggers.json")
         rule = next((r for r in rows if r.get("id") == tid), None)
     if rule is None:
         raise HTTPException(status_code=404, detail="触发器不存在")
@@ -461,15 +513,18 @@ def trigger_test(tid: str, body: dict | None = None) -> dict:
     data["test"] = True
     ok, err = _fire_action(rule, data)
     with _io_lock:
-        rows = [r for r in _read_rows("triggers.json") if isinstance(r, dict)]
+        rows = _read_rows_for_write("triggers.json")
+        found = False
         for r in rows:
             if r.get("id") == tid:
                 r["last_fired"] = time.time() if ok else r.get("last_fired", 0)
                 r["fire_count"] = int(r.get("fire_count") or 0) + (1 if ok else 0)
                 r["last_status"] = "ok" if ok else "error"
                 r["last_error"] = err
+                found = True
                 break
-        _write_rows("triggers.json", rows)
+        if found:
+            _write_rows("triggers.json", rows)
     return {"ok": ok, "error": err}
 
 
@@ -521,7 +576,7 @@ def save_action_template(body: dict) -> dict:
         raise HTTPException(status_code=400, detail="请求体必须是对象")
     steps = _clean_steps(body.get("steps"))
     with _io_lock:
-        rows = [r for r in _read_rows("action_templates.json") if isinstance(r, dict)]
+        rows = _read_rows_for_write("action_templates.json")
         tid = str(body.get("id") or "")
         idx = next((i for i, x in enumerate(rows) if x.get("id") == tid), -1) if tid else -1
         item = {"id": rows[idx].get("id") if idx >= 0 else uuid.uuid4().hex[:16],
@@ -540,7 +595,7 @@ def save_action_template(body: dict) -> dict:
 
 def delete_action_template(tid: str) -> dict:
     with _io_lock:
-        rows = [r for r in _read_rows("action_templates.json") if isinstance(r, dict)]
+        rows = _read_rows_for_write("action_templates.json")
         keep = [r for r in rows if r.get("id") != tid]
         if len(keep) != len(rows):
             _write_rows("action_templates.json", keep)
@@ -577,13 +632,21 @@ def run_action_steps(targets, steps) -> dict:
         step_out = []
         failed = ""
         for i, s in enumerate(steps):
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 failed = "超出整体执行时限，未完成"
                 step_out.append({"index": i, "type": s["type"], "ok": False, "error": failed})
                 break
             try:
                 if s["type"] == "wait":
-                    time.sleep(min(60.0, s["ms"] / 1000.0))
+                    want = min(60.0, s["ms"] / 1000.0)
+                    # 等待不得超过剩余预算：被裁剪说明已用尽整体时限，按超时失败处理。
+                    if remaining + 1e-3 < want:
+                        time.sleep(max(0.0, remaining))
+                        failed = "超出整体执行时限，未完成"
+                        step_out.append({"index": i, "type": "wait", "ok": False, "error": failed})
+                        break
+                    time.sleep(want)
                     step_out.append({"index": i, "type": "wait", "ok": True, "ms": s["ms"]})
                 elif s["type"] == "navigate":
                     _m().cdp_command(sid, tid, "Page.navigate", {"url": s["url"]})

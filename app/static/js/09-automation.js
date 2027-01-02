@@ -9,6 +9,22 @@
 let _autoTrigRules = [];
 let _autoTrigEdit = "";
 
+// 表单快照：保存回包时若编辑目标或表单内容已变化（切去编辑别的规则 / 改了输入），
+// 不能把用户当前草稿清空。
+function _autoTrigSnapshot() {
+    return JSON.stringify(["trigName", "trigEvent", "trigAction", "trigSid", "trigTid", "trigCool",
+        "trigMatchSid", "trigMatchKw", "trigExpr", "trigUrl"].map(id => {
+        const el = $(id);
+        return el ? el.value : "";
+    }));
+}
+function _autoActSnapshot() {
+    return JSON.stringify(["actName", "actSteps"].map(id => {
+        const el = $(id);
+        return el ? el.value : "";
+    }));
+}
+
 function openTrig() {
     const m = $("toolMenu");
     if (m) m.classList.remove("open");
@@ -111,10 +127,12 @@ function saveTrigger() {
     if (action === "webhook" && !/^https?:\/\//i.test(body.url)) { toast("Webhook 地址需以 http:// 或 https:// 开头"); return; }
     if (_autoTrigEdit) body.id = _autoTrigEdit;
     const editing = !!_autoTrigEdit;
+    const editId = _autoTrigEdit;
+    const formSnap = _autoTrigSnapshot();
     api("/api/triggers", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
         .then(() => {
             toast(editing ? "规则已更新" : "规则已保存", "ok");
-            _autoTrigReset("");
+            if (_autoTrigEdit === editId && _autoTrigSnapshot() === formSnap) _autoTrigReset("");
             loadTriggers();
         })
         .catch(e => toast("保存失败: " + e.message, "error"));
@@ -231,8 +249,14 @@ function saveActTemplate() {
     const body = { name: name, steps: steps };
     if (_autoActEdit) body.id = _autoActEdit;
     const editing = !!_autoActEdit;
+    const editId = _autoActEdit;
+    const formSnap = _autoActSnapshot();
     return api("/api/action-templates", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
-        .then(() => { toast(editing ? "模板已更新" : "模板已保存", "ok"); _autoActReset(); loadActTpls(); })
+        .then(() => {
+            toast(editing ? "模板已更新" : "模板已保存", "ok");
+            if (_autoActEdit === editId && _autoActSnapshot() === formSnap) _autoActReset();
+            loadActTpls();
+        })
         .catch(e => toast("保存失败: " + e.message, "error"));
 }
 function deleteActTpl(id) {
@@ -245,16 +269,20 @@ function deleteActTpl(id) {
         }).catch(e => toast("删除失败: " + e.message, "error"));
     });
 }
-function runAct() {
+let _autoActRunning = false;
+async function runAct() {
+    if (_autoActRunning) { toast("正在执行中，请稍候", "warn"); return; }
     const steps = _autoParseSteps();
     if (!steps) return;
     const targets = _autoCollectTargets();
     if (!targets.length) { toast("没有可执行的目标：请先打开实例并进入标签页", "warn"); return; }
     const box = $("actResult");
-    return api("/api/action-templates/run", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ steps: steps, targets: targets }),
-    }, 70000).then(d => {
+    _autoActRunning = true;
+    try {
+        const d = await api("/api/action-templates/run", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ steps: steps, targets: targets }),
+        }, 70000);
         const results = d.results || [];
         if (box) {
             box.style.display = "block";
@@ -265,7 +293,11 @@ function runAct() {
             box.textContent = lines.join("\n");
         }
         toast(d.fail ? ("部分失败：失败 " + d.fail + " 个目标") : "全部目标执行成功", d.fail ? "warn" : "ok");
-    }).catch(e => toast("执行失败: " + e.message, "error"));
+    } catch (e) {
+        toast("执行失败: " + e.message, "error");
+    } finally {
+        _autoActRunning = false;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -273,6 +305,7 @@ function runAct() {
 // ---------------------------------------------------------------------------
 let _autoHistRows = [];
 let _autoHistTimer = null;
+let _autoHistSeq = 0;
 const _AUTO_KIND_NAMES = { batch: "批量执行", schedule: "定时任务", action: "组合动作", trigger: "事件触发器" };
 
 function openHist() {
@@ -286,6 +319,7 @@ function openHist() {
 function closeHist() {
     const mask = $("histMask");
     if (mask) mask.classList.remove("open");
+    _autoHistSeq++;
     if (_autoHistTimer) { clearTimeout(_autoHistTimer); _autoHistTimer = null; }
 }
 function _autoHistStatus(st) {
@@ -297,7 +331,9 @@ function loadHistory() {
     const kind = $("histKind") ? $("histKind").value : "";
     const q = $("histQ") ? $("histQ").value.trim() : "";
     const qs = "kind=" + encodeURIComponent(kind) + "&limit=100" + (q ? "&q=" + encodeURIComponent(q) : "");
+    const seq = ++_autoHistSeq;
     return api("/api/exec-history?" + qs).then(d => {
+        if (seq !== _autoHistSeq) return;  // 已有更新的查询/清空，丢弃旧响应
         _autoHistRows = d.rows || [];
         const el = $("histList");
         const cnt = $("histCount");
@@ -314,9 +350,10 @@ function loadHistory() {
             (r.detail ? " · " + esc(r.detail) : "") +
             (r.error ? "<br>错误: " + esc(r.error) : "") + "</div></div>"
         ).join("") : '<div class="dev-empty">暂无执行记录</div>';
-    }).catch(e => toast("加载执行历史失败: " + e.message, "error"));
+    }).catch(e => { if (seq === _autoHistSeq) toast("加载执行历史失败: " + e.message, "error"); });
 }
 function onHistSearch() {
+    _autoHistSeq++;  // 条件一变立即让在途查询失效，不等防抖
     if (_autoHistTimer) clearTimeout(_autoHistTimer);
     _autoHistTimer = setTimeout(() => { _autoHistTimer = null; loadHistory(); }, 220);
 }
@@ -326,6 +363,7 @@ async function clearHistory() {
     if (!await ask(tip, { title: "清空执行历史", okText: "清空", danger: true })) return;
     try {
         await api("/api/exec-history?kind=" + encodeURIComponent(kind), { method: "DELETE" });
+        _autoHistSeq++;  // 清空前的在途查询不得把旧记录刷回来
         toast("执行历史已清空", "ok");
         loadHistory();
     } catch (e) { toast("清空失败: " + e.message, "error"); }
@@ -334,25 +372,32 @@ async function clearHistory() {
 // ---------------------------------------------------------------------------
 // 批量执行：从本地 .js 文件载入代码（≤200KB，不自动执行）
 // ---------------------------------------------------------------------------
+let _autoBatchSeq = 0;
 function loadBatchFile(input) {
     const f = input && input.files && input.files[0];
     if (!f) return;
+    const seq = ++_autoBatchSeq;  // 后选的文件优先；先选的文件晚读完不得覆盖
     const hint = $("batchFileName");
     const done = (text, okMsg) => {
+        if (seq !== _autoBatchSeq) return;
         const codeEl = $("batchCode");
         if (codeEl) codeEl.value = text;
         if (hint) hint.textContent = "已载入 " + f.name + "（" + f.size + " 字节），确认内容后再点「执行」";
         toast(okMsg, "ok");
     };
     if (f.size > 200 * 1024) {
-        toast("文件超过 200KB 上限，未载入", "error");
-        if (hint) hint.textContent = "文件过大（" + f.size + " 字节），上限 200KB";
+        toast("文件超过 200KB 上限，未载入，已保留原脚本", "error");
+        if (hint) hint.textContent = "文件过大（" + f.size + " 字节），上限 200KB，已保留原脚本";
         input.value = "";
         return;
     }
     const reader = new FileReader();
     reader.onload = () => done(String(reader.result || ""), "已载入脚本文件");
-    reader.onerror = () => toast("读取文件失败", "error");
+    reader.onerror = () => {
+        if (seq !== _autoBatchSeq) return;
+        toast("读取文件失败，已保留原脚本", "error");
+        if (hint) hint.textContent = "读取 " + f.name + " 失败，已保留原脚本";
+    };
     reader.readAsText(f);
     input.value = "";
 }
@@ -444,34 +489,46 @@ function _autoRecRender() {
             '<button class="btn-mini" onclick="_autoRecMove(' + i + ',1)">下移</button>' +
             '<button class="btn-mini" onclick="_autoRecDel(' + i + ')">删除</button>';
         const delayInput = '等待 <input type="number" min="0" max="60000" value="' + delay +
-            '" style="width:84px" onchange="_autoRecSet(' + i + ",'delay',this.value)\"> ms ";
+            '" style="width:84px" onchange="_autoRecSet(' + i + ",'delay',this)\"> ms ";
         if (e.t === "click") {
             clicks++;
             return "<div " + rowStyle + '><span class="badge">' + (i + 1) + " 点击</span>" +
                 ' x <input type="number" min="0" max="100000" value="' + (parseInt(e.x, 10) || 0) +
-                '" style="width:80px" onchange="_autoRecSet(' + i + ",'x',this.value)\">" +
+                '" style="width:80px" onchange="_autoRecSet(' + i + ",'x',this)\">" +
                 ' y <input type="number" min="0" max="100000" value="' + (parseInt(e.y, 10) || 0) +
-                '" style="width:80px" onchange="_autoRecSet(' + i + ",'y',this.value)\"> " +
+                '" style="width:80px" onchange="_autoRecSet(' + i + ",'y',this)\"> " +
                 delayInput + btns + "</div>";
         }
         keys++;
         return "<div " + rowStyle + '><span class="badge">' + (i + 1) + " 按键</span>" +
             ' 键 <input type="text" maxlength="40" value="' + esc(e.key || "") +
-            '" style="width:120px" onchange="_autoRecSet(' + i + ",'key',this.value)\"> " +
+            '" style="width:120px" onchange="_autoRecSet(' + i + ",'key',this)\"> " +
             delayInput + btns + "</div>";
     }).join("") : '<div class="dev-empty">暂无步骤，可用上方按钮添加点击或按键</div>';
     if (hint) hint.textContent = "共 " + evs.length + " 步：点击 " + clicks + " 次、按键 " + keys + " 次";
 }
-function _autoRecSet(i, field, val) {
+// 原地更新输入值，不重建整张表：按 Tab / 点相邻按钮时不会因 DOM 被替换而丢焦点。
+function _autoRecSet(i, field, el) {
     if (!_autoRec || !_autoRec.events[i]) return;
     const e = _autoRec.events[i];
+    // 新调用传 input 元素（原地回写值，保留焦点）；旧调用传原始值字符串也兼容。
+    const hasEl = !!el && typeof el === "object" && "value" in el;
+    const val = hasEl ? el.value : (el == null ? "" : String(el));
+    const show = (v) => { if (hasEl) el.value = String(v); };
     if (field === "delay") {
         const n = parseInt(val, 10);
         e.delay = (isNaN(n) || n < 0) ? 150 : Math.min(60000, n);
+        show(e.delay);
     } else if (field === "key") {
         const k = String(val || "").trim().slice(0, 40);
-        if (!k) { toast("按键内容不能为空，已还原", "warn"); _autoRecRender(); return; }
+        if (!k) {
+            toast("按键内容不能为空，已还原", "warn");
+            show(e.key || "Enter");
+            if (!hasEl) _autoRecRender();
+            return;
+        }
         e.key = k;
+        show(k);
     } else if (field === "x" || field === "y") {
         const n = parseInt(val, 10);
         e[field] = (isNaN(n) || n < 0) ? 0 : Math.min(100000, n);
@@ -479,8 +536,10 @@ function _autoRecSet(i, field, val) {
         const vw = parseInt(e.vw, 10) || 0, vh = parseInt(e.vh, 10) || 0;
         if (field === "x") { if (vw > 0) e.nx = Math.max(0, Math.min(1, e.x / vw)); else delete e.nx; }
         else { if (vh > 0) e.ny = Math.max(0, Math.min(1, e.y / vh)); else delete e.ny; }
+        show(e[field]);
     }
-    _autoRecRender();
+    // 旧式调用（直接传值、无元素）沿用整表重绘，保证既有行为与测试契约
+    if (!hasEl) _autoRecRender();
 }
 function _autoRecMove(i, dir) {
     if (!_autoRec) return;

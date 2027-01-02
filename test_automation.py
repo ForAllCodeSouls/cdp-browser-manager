@@ -152,7 +152,7 @@ class TriggerTests(_Base):
                           url="https://hook.example/x", match_sid="s2", expression="")
         resp = mock.MagicMock()
         resp.__enter__.return_value.status = 204
-        with mock.patch.object(au.urllib.request, "urlopen", return_value=resp) as uo:
+        with mock.patch.object(au._WEBHOOK_OPENER, "open", return_value=resp) as uo:
             self.assertEqual(au.emit_event("instance.exited", {"sid": "s2"}, sync=True), 1)
             uo.assert_called_once()
             req = uo.call_args[0][0]
@@ -160,7 +160,7 @@ class TriggerTests(_Base):
             body = json.loads(req.data.decode("utf-8"))
             self.assertEqual(body["event"], "instance.exited")
             self.assertEqual(body["data"]["sid"], "s2")
-        with mock.patch.object(au.urllib.request, "urlopen", side_effect=OSError("refused")):
+        with mock.patch.object(au._WEBHOOK_OPENER, "open", side_effect=OSError("refused")):
             self.assertEqual(au.emit_event("instance.exited", {"sid": "s2"}, sync=True), 1)
         rows = {r["name"]: r for r in au.list_triggers()["triggers"]}
         self.assertEqual(rows["回调"]["last_status"], "error")

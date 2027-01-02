@@ -95,8 +95,17 @@ def cdp_ws_call(url: str, method: str, params: dict = None,
         if session_id:
             msg["sessionId"] = session_id
         ws.send(json.dumps(msg))
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sett = getattr(ws, "settimeout", None)
+            if callable(sett):
+                try:
+                    sett(max(0.05, remaining))
+                except Exception:
+                    pass
             try:
                 data = json.loads(ws.recv())
             except Exception:
@@ -137,6 +146,9 @@ class _InjectSession:
         import websocket as ws_client
 
         self.ws = ws_client.create_connection(url, timeout=6, suppress_origin=True)
+        # 会话唯一标识：注入记录的 identifier 只在注册它的这条连接上有效，
+        # 撤销时必须确认当前会话仍是同一条，避免 identifier 在新连接上复用误删别的脚本。
+        self.uid = uuid.uuid4().hex
         self.lock = threading.Lock()
         self.seq = 0
         # 实测：不先开 Page 域时 addScriptToEvaluateOnNewDocument 会被接受并返回
@@ -162,8 +174,17 @@ class _InjectSession:
                 }))
             except Exception as e:
                 raise RuntimeError(f"CDP 会话已断开: {e}")
-            deadline = time.time() + timeout
-            while time.time() < deadline:
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                sett = getattr(getattr(self, "ws", None), "settimeout", None)
+                if callable(sett):
+                    try:
+                        sett(max(0.05, remaining))
+                    except Exception:
+                        pass
                 try:
                     raw = self.ws.recv()
                 except ws_client.WebSocketTimeoutException:
@@ -190,6 +211,7 @@ class _InjectSession:
 
 
 _INJECT_SESSIONS = {}  # (sid, tid) -> _InjectSession
+_INJECT_GEN = {}       # sid -> 清理代次：close_inject_sessions 后，在途调用不得再重建会话
 _INJECT_SESSIONS_LOCK = threading.Lock()
 
 
@@ -227,31 +249,51 @@ def _drop_inject_session(sid: str, tid: str, sess: _InjectSession = None) -> Non
 
 
 def close_inject_sessions(sid: str = None) -> int:
-    """关闭常驻注入会话（实例销毁时调用；不传 sid 则全部关闭）。"""
+    """关闭常驻注入会话（实例销毁时调用；不传 sid 则全部关闭）。
+
+    同时推进对应 sid 的清理代次：已经取到旧代次的在途调用（如断线重试）不得再重建会话，
+    否则实例销毁后又会留下一条与新进程无关的常驻连接。"""
     with _INJECT_SESSIONS_LOCK:
-        keys = [k for k in _INJECT_SESSIONS if sid is None or k[0] == sid]
+        if sid is None:
+            keys = list(_INJECT_SESSIONS)
+            for k in list(_INJECT_GEN):
+                _INJECT_GEN[k] = _INJECT_GEN[k] + 1
+        else:
+            keys = [k for k in _INJECT_SESSIONS if k[0] == sid]
+            _INJECT_GEN[sid] = _INJECT_GEN.get(sid, 0) + 1
         sessions = [_INJECT_SESSIONS.pop(k) for k in keys]
     for sess in sessions:
         sess.close()
     return len(sessions)
 
 
-def inject_session_call(sid: str, tid: str, method: str, params: dict = None) -> dict:
+def inject_session_call(sid: str, tid: str, method: str, params: dict = None,
+                        return_session: bool = False) -> dict:
     """在常驻页面会话上执行 CDP 命令；仅连接类失败时换新连接重试一次。
 
     CDP 业务错误（_CdpError，如 `Script not found`）原样抛出，不重试：
     新连接上结果只会一样，还会连带丢掉旧会话里已注册的脚本。
+    调用期间若实例被清理（代次变化），不再重建会话。
     """
+    with _INJECT_SESSIONS_LOCK:
+        gen = _INJECT_GEN.get(sid, 0)
     last = None
     for _attempt in range(2):
+        with _INJECT_SESSIONS_LOCK:
+            if _INJECT_GEN.get(sid, 0) != gen:
+                raise RuntimeError("实例已关闭，注入会话不再重建")
         sess = _get_inject_session(sid, tid)
         try:
-            return sess.call(method, params)
+            res = sess.call(method, params)
+            return (res, sess.uid) if return_session else res
         except _CdpError:
             raise
         except Exception as e:
             last = e
             _drop_inject_session(sid, tid, sess)
+            with _INJECT_SESSIONS_LOCK:
+                if _INJECT_GEN.get(sid, 0) != gen:
+                    raise RuntimeError("实例已关闭，注入会话不再重建")
     raise last
 
 
@@ -268,12 +310,13 @@ def apply_inject_script(sid: str, tid: str, script: dict, mode: str) -> dict:
         raise RuntimeError("脚本内容为空")
     if mode == "new_document":
         # 注册绑定在连接上：必须走常驻会话，撤销才能在同一条连接上找到 identifier
-        result = inject_session_call(
-            sid, tid, "Page.addScriptToEvaluateOnNewDocument", {"source": source}
+        result, sess_uid = inject_session_call(
+            sid, tid, "Page.addScriptToEvaluateOnNewDocument", {"source": source},
+            return_session=True,
         )
         # result 正常是对象；代理/桩返回标量时 .get 会 AttributeError → 500
         ident = result.get("identifier", "") if isinstance(result, dict) else ""
-        return {"identifier": ident, "result": result, "mode": mode}
+        return {"identifier": ident, "result": result, "mode": mode, "session_uid": sess_uid}
     result = _m().cdp_command(
         sid, tid, "Runtime.evaluate",
         {"expression": source, "awaitPromise": False, "returnByValue": False},
@@ -449,7 +492,10 @@ async def api_inject_scripts_save(request: Request):
         if not method or "." not in method or domain not in _m().ALLOWED_CDP_DOMAINS:
             raise HTTPException(status_code=400, detail="CDP 命令格式不合法或域未授权")
         item["method"] = method
-        item["params"] = payload.get("params") or {}
+        params = payload.get("params", {})
+        if not isinstance(params, dict):
+            raise HTTPException(status_code=400, detail="CDP params 必须是 JSON 对象")
+        item["params"] = params
     data = load_inject_scripts()
     data[script_id] = item
     if not _m().store_save("inject_scripts", data):
@@ -487,6 +533,8 @@ async def api_inject(sid: str, request: Request):
         # 编辑框内容优先：允许改完直接注入，但不写回脚本库。
         if script.get("kind") == "cdp":
             if "params" in payload:
+                if not isinstance(payload["params"], dict):
+                    raise HTTPException(status_code=400, detail="CDP params 必须是 JSON 对象")
                 script = {**script, "params": payload["params"]}
         elif code.strip():
             script = {**script, "code": code}
@@ -498,22 +546,36 @@ async def api_inject(sid: str, request: Request):
         # 内联 CDP 命令同样过统一白名单（M-11），不再直通
         if inline_method not in _m().ALLOWED_CDP_METHODS:
             raise HTTPException(status_code=400, detail="不支持的 CDP 命令: " + inline_method)
+        inline_params = payload.get("params", {})
+        if not isinstance(inline_params, dict):
+            raise HTTPException(status_code=400, detail="CDP params 必须是 JSON 对象")
         script = {
             "id": script_id or "custom-inline",
             "name": str(payload.get("name") or "临时 CDP 命令"),
             "kind": "cdp",
             "method": inline_method,
-            "params": payload.get("params") or {},
+            "params": inline_params,
         }
     if not script:
         raise HTTPException(status_code=400, detail="未找到脚本，且未提供脚本内容")
+    if script.get("kind") == "cdp" and not isinstance(script.get("params", {}), dict):
+        raise HTTPException(status_code=400, detail="CDP params 必须是 JSON 对象")
 
     mode = str(payload.get("mode", "new_document") or "new_document")
     if mode not in ("new_document", "immediate"):
         raise HTTPException(status_code=400, detail="注入模式不合法")
 
     target_id = str(payload.get("target_id", "") or "").strip()
-    all_targets = bool(payload.get("all_targets", False)) or not target_id
+    raw_all = payload.get("all_targets", None)
+    if raw_all is None:
+        # 缺省行为保留：未显式给出 all_targets 且未给 target_id 时注入全部标签
+        all_targets = not target_id
+    elif isinstance(raw_all, bool):
+        all_targets = raw_all
+    else:
+        raise HTTPException(status_code=400, detail="all_targets 必须是布尔值")
+    if not all_targets and not target_id:
+        raise HTTPException(status_code=400, detail="请指定 target_id，或将 all_targets 设为 true")
     if all_targets:
         try:
             targets = await _m().run_in_threadpool(_m().cdp_http, sid, "/json/list")
@@ -537,6 +599,7 @@ async def api_inject(sid: str, request: Request):
                 "id": uuid.uuid4().hex[:12], "tid": tid,
                 "script_id": script.get("id", ""), "name": script.get("name", ""),
                 "mode": info["mode"], "identifier": info.get("identifier", ""),
+                "session_uid": info.get("session_uid", ""),
                 "ts": time.time(),
             }
             with _m().LOCK:
@@ -566,11 +629,27 @@ async def api_injections_delete(sid: str, injection_id: str):
     already_gone = False
     if rec.get("identifier") and rec.get("tid"):
         try:
-            await _m().run_in_threadpool(
-                inject_session_call, sid, rec["tid"],
-                "Page.removeScriptToEvaluateOnNewDocument",
-                {"identifier": rec["identifier"]},
-            )
+            uid = str(rec.get("session_uid") or "")
+            if uid:
+                # 新记录：identifier 只对注册它的那条连接有效。当前会话已不是原会话
+                # （曾断开重建/被清理）时，原注册已随之失效，不能再拿旧 identifier
+                # 到新会话上 remove（新会话里同号 identifier 可能是别的脚本）。
+                with _INJECT_SESSIONS_LOCK:
+                    sess = _INJECT_SESSIONS.get((sid, rec["tid"]))
+                if sess is None or not sess.alive() or getattr(sess, "uid", "") != uid:
+                    already_gone = True
+                else:
+                    await _m().run_in_threadpool(
+                        sess.call, "Page.removeScriptToEvaluateOnNewDocument",
+                        {"identifier": rec["identifier"]},
+                    )
+            else:
+                # 兼容旧记录（无 session_uid）：沿用按当前会话撤销的原逻辑
+                await _m().run_in_threadpool(
+                    inject_session_call, sid, rec["tid"],
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    {"identifier": rec["identifier"]},
+                )
         except HTTPException:
             raise
         except Exception as e:
