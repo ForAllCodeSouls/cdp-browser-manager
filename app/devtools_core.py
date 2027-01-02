@@ -482,9 +482,14 @@ DT_PERSIST_META_BUDGET = max(0, int(os.environ.get("DT_PERSIST_META_BUDGET", "25
 # dt_cache.json 总字节预算（B-15）：默认 32MB；超预算时从最旧 target 开始先丢
 # body、再丢事件，防止高频抓包把缓存文件撑到数百 MB 拖垮磁盘。
 DT_CACHE_DISK_MAX = int(os.environ.get("DT_CACHE_DISK_MAX", str(32 * 1024 * 1024)))
+# 恢复时可接受的最大缓存文件（落盘预算的两倍，留出格式膨胀余量）。
+DT_RESTORE_MAX_BYTES = max(DT_CACHE_DISK_MAX * 2, 1024 * 1024)
 DT_FLUSH_POLL_SEC = float(os.environ.get("DT_FLUSH_POLL_SEC", "0.5"))
 _DT_PERSIST_PATH = None  # 惰性解析 DATA_DIR（见 _dt_persist_path）
 _dt_persist_lock = threading.Lock()
+# 串行化「写临时文件 + 原子替换」：后台刷盘线程与 atexit 退出刷盘可能并发调用，
+# 共用同一个 .tmp 会互相截断写出半个文件。
+_dt_persist_io_lock = threading.Lock()
 _dt_persist_dirty = [False]
 _dt_persist_last = [0.0]
 
@@ -557,7 +562,13 @@ def _dt_persist_flush_if_due() -> bool:
             return False
         _dt_persist_dirty[0] = False
         _dt_persist_last[0] = _time.monotonic()
-    return _dt_persist_flush_now()
+    ok = _dt_persist_flush_now()
+    if not ok:
+        # 落盘失败（磁盘满/目录不可写）：脏标记放回去，下次轮询继续重试，
+        # 否则本轮数据要等到下一次 put 才会再尝试写盘。
+        with _dt_persist_lock:
+            _dt_persist_dirty[0] = True
+    return ok
 
 
 def _dt_persist_flush_loop() -> None:
@@ -575,7 +586,9 @@ def _dt_persist_flush_now() -> bool:
 
     受 DT_CACHE_DISK_MAX 字节预算约束：从最新的 target 往旧逐个塞入（先事件、
     后 body），超出预算的 target 直接丢弃——最旧的数据最先被丢，
-    文件大小有硬上限。
+    文件大小有硬上限。预算按最终 UTF-8 字节数计（而非字符数），多字节内容不会
+    突破磁盘上限；落盘过程串行化并使用独立临时文件，避免退出刷盘与后台刷盘
+    同时写同一个 .tmp。
     """
     try:
         if not (_sys.modules.get("app.main") or _sys.modules.get("main")):
@@ -584,6 +597,7 @@ def _dt_persist_flush_now() -> bool:
             return False
         with _dt_event_lock:
             events = {k: list(v) for k, v in _dt_event_cache.items()}
+            skeletons = {k: dict(v) for k, v in _dt_event_skeleton.items() if k in _dt_event_cache}
         with _dt_body_lock:
             bodies = {k: dict(v) for k, v in _dt_body_cache.items()}
         ev_items = list(events.items())[-DT_PERSIST_MAX_TARGETS:]
@@ -591,7 +605,7 @@ def _dt_persist_flush_now() -> bool:
 
         def _cost(obj) -> int:
             try:
-                return len(json.dumps(obj, ensure_ascii=False))
+                return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
             except Exception:
                 return DT_CACHE_DISK_MAX + 1  # 序列化失败的内容视为超预算
 
@@ -599,7 +613,7 @@ def _dt_persist_flush_now() -> bool:
             clean = {}
             for rid, obj in (m or {}).items():
                 try:
-                    if len(json.dumps(obj, ensure_ascii=False)) <= DT_PERSIST_MAX_BODY_BYTES:
+                    if len(json.dumps(obj, ensure_ascii=False).encode("utf-8")) <= DT_PERSIST_MAX_BODY_BYTES:
                         clean[rid] = obj
                 except Exception as e:
                     _note_swallowed("dt_persist.body_serialize", e)
@@ -612,7 +626,7 @@ def _dt_persist_flush_now() -> bool:
         keys = list(ev_map) + [k for k in bd_map if k not in seen]
         keys.reverse()  # 新 -> 旧：预算不足时最旧的先被丢
         used = DT_PERSIST_META_BUDGET  # 外层结构 / 时间戳等元数据的粗估开销
-        ev_out, bd_out = {}, {}
+        ev_out, bd_out, sk_out = {}, {}, {}
         for k in keys:
             frames = ev_map.get(k)
             if frames is not None:
@@ -620,17 +634,38 @@ def _dt_persist_flush_now() -> bool:
                 if used + cost <= DT_CACHE_DISK_MAX:
                     ev_out[_dt_persist_key(k)] = frames
                     used += cost
+                    # 只持久化「已被挤出队列」的骨架首帧：仍在队列里的帧恢复时会重建，
+                    # 不重复占预算；否则重启后这些请求的 requestWillBeSent 会丢。
+                    raw_frames = set(frames)
+                    extra = {}
+                    for rid, raw in (skeletons.get(k) or {}).items():
+                        if isinstance(raw, str) and raw not in raw_frames:
+                            extra[str(rid)] = raw
+                    if extra:
+                        ecost = _cost(extra)
+                        if used + ecost <= DT_CACHE_DISK_MAX:
+                            sk_out[_dt_persist_key(k)] = extra
+                            used += ecost
             clean = bd_map.get(k)
             if clean is not None:
                 cost = _cost(clean)
                 if used + cost <= DT_CACHE_DISK_MAX:
                     bd_out[_dt_persist_key(k)] = clean
                     used += cost
-        payload = {"v": 1, "ts": _time.time(), "events": ev_out, "bodies": bd_out}
+        payload = {"v": 1, "ts": _time.time(), "events": ev_out, "bodies": bd_out,
+                   "skeletons": sk_out}
         path = _dt_persist_path()
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)  # 原子替换：断电不会留下半个文件
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        with _dt_persist_io_lock:
+            try:
+                tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, path)  # 原子替换：断电不会留下半个文件
+            finally:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except Exception:
+                    pass
         return True
     except Exception as e:
         log.warning("DevTools 缓存落盘失败: %s", e)
@@ -652,6 +687,13 @@ def _dt_persist_restore() -> int:
         path = _dt_persist_path()
         if not path.exists():
             return 0
+        # 恢复前按文件大小设上限：损坏/异常膨胀的文件不应整份读进内存。
+        try:
+            if path.stat().st_size > DT_RESTORE_MAX_BYTES:
+                log.warning("DevTools 缓存文件过大（%d 字节），跳过恢复", path.stat().st_size)
+                return 0
+        except OSError:
+            return 0
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             log.warning("DevTools 缓存顶层结构异常（%s），跳过恢复",
@@ -666,10 +708,13 @@ def _dt_persist_restore() -> int:
     # 无条件调用，异常会直接导致服务启动失败。这里做容器级守卫。
     events = data.get("events")
     bodies = data.get("bodies")
+    skeletons = data.get("skeletons")
     if not isinstance(events, dict):
         events = {}
     if not isinstance(bodies, dict):
         bodies = {}
+    if not isinstance(skeletons, dict):
+        skeletons = {}
     for k, frames in events.items():
         key = _dt_persist_parse_key(k)
         if not key or not isinstance(frames, list):
@@ -690,6 +735,19 @@ def _dt_persist_restore() -> int:
                                 skel[rid] = raw
                     except Exception as e:
                         _note_swallowed("dt_persist.skeleton_parse", e)
+            # 补回持久化的骨架首帧（已被队列挤出的 requestWillBeSent）
+            extra = skeletons.get(k)
+            if isinstance(extra, dict):
+                for rid, raw in extra.items():
+                    if not isinstance(raw, str) or str(rid) in skel:
+                        continue
+                    try:
+                        mm = json.loads(raw)
+                    except Exception as e:
+                        _note_swallowed("dt_persist.skeleton_parse", e)
+                        continue
+                    if isinstance(mm, dict) and mm.get("method") == "Network.requestWillBeSent":
+                        skel[str(rid)] = raw
             _dt_event_cache[key] = d
             if skel:
                 _dt_event_skeleton[key] = skel
@@ -718,7 +776,9 @@ try{
 if(parent===window)return;  // 只在 iframe 内上报，直链顶层无需
 var Base=window.WebSocket;
 var tracked=[];
-function report(state){try{parent.postMessage({__cdmpWs:state},'*')}catch(e){}}
+// 导航代次：同屏壳每次重载 iframe 都会换 cdmp_nav，随消息带回供父页丢弃旧文档的迟到上报。
+var navTok='';try{navTok=new URLSearchParams(location.search).get('cdmp_nav')||''}catch(e){}
+function report(state){try{parent.postMessage({__cdmpWs:state,__cdmpNav:navTok},'*')}catch(e){}}
 var Watched=function(url,protocols){
   var ws=arguments.length>1?new Base(url,protocols):new Base(url);
   try{
@@ -894,6 +954,8 @@ def _dt_discover(port: int, cid: str, ip: str, bare: bool) -> int:
     while queue and len(seen) < DT_PRECORE_MAX:
         batch = []
         for rest in queue:
+            if len(seen) >= DT_PRECORE_MAX:
+                break  # 入队时即截断到剩余额度：单层依赖过多不得整批超过预热上限
             if rest not in seen:
                 seen.add(rest)
                 batch.append(rest)

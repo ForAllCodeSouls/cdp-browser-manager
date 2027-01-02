@@ -139,8 +139,17 @@
     const TID_HINT = QS.get("tid") || "";
     const KEY_STORAGE = CDMP_CONST.STORAGE.apiKey;
     const LANG_STORAGE = CDMP_CONST.STORAGE.lang;
-    let apiKey = QS.get("key") || "";
+    const URL_KEY = QS.get("key") || "";
+    let apiKey = URL_KEY || "";
     let urlTicket = QS.get("ticket") || "";
+    // 长期 key 不在地址栏留存：读完立刻抹掉查询参数（防截图/复制链接/历史记录泄漏）。
+    if (URL_KEY) {
+        try {
+            const clean = new URL(location.href);
+            clean.searchParams.delete("key");
+            history.replaceState(history.state, "", clean.pathname + clean.search + clean.hash);
+        } catch (e) {}
+    }
     // DevTools 界面语言：跟随主应用 cdpLang；切语言只重载右侧 DevTools iframe，
     // 左侧抓屏画面、顶部标签栏、主页面全都不动，也不新开窗口。
     let uiLang = "zh";
@@ -149,8 +158,17 @@
         if (saved === "zh" || saved === "en" || saved === "ja") uiLang = saved;
     } catch (e) {}
     try { if (!apiKey) apiKey = localStorage.getItem(KEY_STORAGE) || ""; } catch (e) {}
-    // URL key 仅验证通过后才持久化，避免错误链接覆盖已保存的有效密钥。
-    if (QS.get("key")) { void CDMP_SHARED.verifyAndPersistKey(apiKey, KEY_STORAGE); }
+    // URL key 仅验证通过后才持久化，避免错误链接覆盖已保存的有效密钥；
+    // 验证失败且本地已有另一把密钥时回退到本地密钥，不把错误 key 留在手上。
+    // init() 会先等这次校验结束再开始请求，避免拿着坏 key 先打出 401 再回退。
+    const urlKeyCheck = URL_KEY ? CDMP_SHARED.verifyAndPersistKey(apiKey, KEY_STORAGE).then(function (ok) {
+        if (ok) return true;
+        let stored = "";
+        try { stored = localStorage.getItem(KEY_STORAGE) || ""; } catch (e) {}
+        if (stored && stored !== URL_KEY) { apiKey = stored; return false; }
+        notifyAuthExpired();
+        return false;
+    }) : Promise.resolve(true);
 
     /* 短期票据：与 cast.html / 02-core.js 同策略。URL 里的 ticket 由本机 manager
        签发（06-boot.js 只在本机场景传 ticket，远端传 key），签发时刻未知，先按
@@ -192,6 +210,10 @@
     let tid = TID_HINT;
     let tabs = [];
     let devToken = 0;
+    // 右侧 DevTools 每次重载递增导航代次：新文档用它标识自己，旧文档迟到的 WS
+    // 状态消息因代次不符被丢弃，避免把刚重建的连接误判为已断线。
+    let devNavGen = 0;
+    let devWsState = "connecting"; // connecting | open | closed
 
     function esc(s) { return CDMP_SHARED.esc(s); }
     function authHeaders() { return CDMP_SHARED.authHeaders(apiKey); }
@@ -225,11 +247,14 @@
         return CDMP_SHARED.requestJson(url, options, timeoutMs, {
             apiKey: apiKey, scopeUrl: scopeUrl, keyQuery: keyQuery,
             on401: async function () {
-                if (!apiKey || String(url).indexOf("/api/ticket") !== -1) return false;
-                // R3-05：换票成功返回 true，共享层会用新票据重试一次原请求；
-                // 失败才进错误态并提示刷新。
+                if (String(url).indexOf("/api/ticket") !== -1) return false;
+                // 无 key 时无法换票，不能静默返回 false，要提示用户凭证失效。
+                if (!apiKey) { notifyAuthExpired(); return false; }
+                // R3-05：换票成功（拿到与先前不同的新票）才返回 true，共享层会用新票据
+                // 重试一次原请求；仅凭旧票尚未过期不算换票成功，否则会拿旧票空重试。
+                const before = uiTicket.v;
                 await refreshTicket();
-                if (ticketValid()) return true;
+                if (uiTicket.v && uiTicket.v !== before && ticketValid()) return true;
                 notifyAuthExpired();
                 return false;
             }
@@ -255,7 +280,7 @@
 
     /* 原生 DevTools URL：与面板 devToolsTarget() 完全一致，只给 host:port/path，
        不传 ws:// 前缀（Chrome 158+ frontend 会自行补协议）。 */
-    function devUrl(targetTid) {
+    function devUrl(targetTid, navGen) {
         if (!inst) return "";
         const port = inst.debug_port;
         if (!port) return "";
@@ -267,7 +292,18 @@
         // 让 iframe 内是纯净原生 DevTools，外观与按 F12 一致。
         return location.origin + prefix + "/" + port +
             "/devtools/inspector.html?cdmp_bare=1&cdmp_lang=" + encodeURIComponent(uiLang) +
-            "&ws=" + encodeURIComponent(wsPath);
+            "&ws=" + encodeURIComponent(wsPath) +
+            "&cdmp_nav=" + encodeURIComponent(String(navGen == null ? devNavGen : navGen));
+    }
+    // 统一入口：只有这里改右侧 iframe 地址，保证代次与连接状态同步复位。
+    function setDevFrameSrc(targetTid) {
+        const nextGen = devNavGen + 1;
+        const u = devUrl(targetTid, nextGen);
+        if (!u) return false;
+        devNavGen = nextGen;
+        devWsState = "connecting";
+        $("devFrame").setAttribute("src", u);
+        return true;
     }
 
     /* 切换目标：先激活标签（避免后台冻结导致 Network 抓不到请求），
@@ -324,13 +360,11 @@
         renderTabs();
         const sUrl = stageUrl(tid);
         if (sUrl && $("stageFrame").src !== sUrl) {
+            $("stageOverlay").textContent = "正在连接画面…";
             $("stageFrame").src = sUrl;
             $("stageOverlay").classList.remove("hide");
         }
-        const dUrl = devUrl(tid);
-        if (dUrl && $("devFrame").getAttribute("src") !== dUrl) {
-            $("devFrame").setAttribute("src", dUrl);
-        }
+        setDevFrameSrc(tid);
         setState("就绪", "live");
     }
 
@@ -405,8 +439,20 @@
                 { method: "DELETE" });
             const rest = tabs.filter(function (t) { return t.id !== targetTid; });
             tabs = rest;
-            if (targetTid === tid && rest[0]) switchTo(rest[0].id);
-            else renderTabs();
+            if (targetTid !== tid) { renderTabs(); return; }
+            if (rest[0]) { await switchTo(rest[0].id); return; }
+            // 关掉的是最后一个标签：清空当前目标并撤下两侧旧页面，不能留着已关闭页面的画面。
+            tid = "";
+            devToken += 1;                     // 作废进行中的切换
+            if (devActivateCtrl) { devActivateCtrl.abort(); devActivateCtrl = null; }
+            devNavGen += 1;                    // 旧文档迟到的状态消息一并作废
+            devWsState = "connecting";
+            $("stageFrame").src = "about:blank";
+            $("devFrame").setAttribute("src", "about:blank");
+            $("stageOverlay").textContent = "没有打开的标签页";
+            $("stageOverlay").classList.remove("hide");
+            setState("无可用标签", "err");
+            renderTabs();
         } catch (e) { setState("关闭失败", "err"); if (CDMP_SHARED.toast) CDMP_SHARED.toast("关闭标签失败: " + CDMP_SHARED.errText(e), "error"); }
     }
 
@@ -447,13 +493,14 @@
     $("langSelect").value = uiLang;
     $("langSelect").addEventListener("change", async function () {
         const next = this.value;
-        if (!tid) return;   // R2-08-③：标签还没就绪时别把空 tid 拼进 iframe URL
         if (next === uiLang) return;
         uiLang = next;
         try { localStorage.setItem(LANG_STORAGE, uiLang); } catch (e) {}
+        // R2-08-③：标签还没就绪时只保存语言偏好，不把空 tid 拼进 iframe URL；
+        // 等首个标签就绪后 devUrl 会自然带上新语言。
+        if (!tid) return;
         await ensureTicket();   // 只重载右侧 iframe，也要用未过期票据
-        const dUrl = devUrl(tid);
-        if (dUrl) $("devFrame").setAttribute("src", dUrl);
+        setDevFrameSrc(tid);
     });
     $("stageFrame").addEventListener("load", function () {
         $("stageOverlay").classList.add("hide");
@@ -465,7 +512,6 @@
        发现已断线（原生会弹「调试连接已关闭」），自动重载右侧 iframe 重新建连，
        减少手动点「重新连接 DevTools」。重载是 Chrome 换目标的固有行为，配合
        后端 CDP 事件补发，列表数据会尽量恢复。 */
-    let devWsState = "connecting"; // connecting | open | closed
     $("devFrame").addEventListener("load", function () {
         if (!tid) return;
         devWsState = "connecting";
@@ -479,6 +525,8 @@
         // S6：只接受同源包装层的状态上报；iframe 被导航/注入后不再采信伪造消息。
         // DevTools 前端走 manager 同源代理（含 /remote 前缀），origin 必与 location.origin 一致。
         if (e.origin !== location.origin) return;
+        // 携带导航代次的上报必须与当前代次一致；旧文档（无代次字段的旧版上报）保持兼容。
+        if (d.__cdmpNav !== undefined && String(d.__cdmpNav) !== String(devNavGen)) return;
         devWsState = d.__cdmpWs === "open" ? "open" : "closed";
     });
     document.addEventListener("visibilitychange", async function () {
@@ -486,8 +534,7 @@
         // 回前台：若右侧已断线则自动重载 iframe（重连）。刚加载时 connecting 不算断。
         if (devWsState === "closed" && tid) {
             await ensureTicket();   // 断线重连重载前先续期
-            const dUrl = devUrl(tid);
-            if (dUrl) $("devFrame").setAttribute("src", dUrl);
+            setDevFrameSrc(tid);
         }
     });
 
@@ -507,6 +554,7 @@
 
     async function init() {
         if (!SID) { setState("缺少实例参数", "err"); return; }
+        await urlKeyCheck;   // URL 带 key 时先等校验/回退完成，再换票和拉数据
         // URL 票据的签发时刻未知：进页先用 localStorage/URL 的 key 换一张新鲜的，
         // 之后所有 fetch / iframe / ws URL 都拼 ticket，不再泄漏长期 key。
         await refreshTicket();

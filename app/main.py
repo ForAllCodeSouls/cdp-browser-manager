@@ -1026,8 +1026,14 @@ async def ws_pump_cleanup(stop, pump_thread, upstream=None):
     """
     stop.set()
     if upstream is not None:
+        # 上游 close() 可能因对端迟滞而阻塞：放到线程池并限时等待，绝不卡事件循环。
+        def _close_up():
+            try:
+                upstream.close()
+            except Exception:
+                pass
         try:
-            upstream.close()
+            await asyncio.wait_for(run_in_threadpool(_close_up), timeout=1.0)
         except Exception:
             pass
     if pump_thread is not None and pump_thread.is_alive():
@@ -1069,7 +1075,13 @@ def auth_exempt(path: str, method: str) -> bool:
     # 加 X-API-Key 头，因此这里只放行静态前端资源；WS 仍由 remote_ws_proxy
     # 用服务端配置的远端密钥鉴权。
     if method == "GET":
-        m = re.match(r"^/remote/([^/]+)/(\d+/devtools/.+)$", path)
+        # 远端 DevTools 前端静态资源由通用远端代理转发（浏览器无法给 iframe/子资源
+        # 加 X-API-Key 头）。这里只放行入口文档 inspector.html 与带静态资源扩展名的
+        # 文件，避免任意路径（如远端返回的 HTML）以面板同源身份被打开；WS 仍由
+        # remote_ws_proxy 用服务端配置的远端密钥鉴权。
+        m = re.match(r"^/remote/[^/]+/\d+/devtools/(?:inspector\.html|"
+                     r"[A-Za-z0-9_./-]+\.(?:js|mjs|css|svg|png|gif|jpe?g|ico|json|"
+                     r"wasm|map|woff2?|ttf|eot))$", path)
         if m:
             return True
     return False
@@ -5130,12 +5142,17 @@ def rewrite_cdp_ws_urls(text: str, request: Request, port: int, prefix: str = ""
     """
     base = external_base(request)
     ws_base = "wss://" + base.split("://", 1)[-1] if base.startswith("https://") else "ws://" + base.split("://", 1)[-1]
-    # 保留 /devtools/... 之后的部分，替换协议与主机端口。
-    pattern = re.compile(r'"(webSocketDebuggerUrl|wss?Url|wsUrl)"\s*:\s*"wss?://[^"]*?(/devtools/[^"]*)"')
 
     def repl(m):
-        return '"' + m.group(1) + '":"' + ws_base + prefix + "/" + str(port) + m.group(2) + '"'
+        # JSON 允许把斜杠写成 \/：路径部分先还原再拼到同源代理地址上。
+        path = m.group(2).replace("\\/", "/")
+        return '"' + m.group(1) + '":"' + ws_base + prefix + "/" + str(port) + path + '"'
 
+    # 兼容两种写法：普通 "ws://.../devtools/..." 与转义斜杠 "ws:\/\/...\/devtools\/..."
+    pattern = re.compile(
+        r'"(webSocketDebuggerUrl|wss?Url|wsUrl)"\s*:\s*"ws(?:s)?:'
+        r'(?:\\?/){2}[^"]*?(/devtools/[^"]*|(?:\\/devtools(?:\\/)[^"]*))"'
+    )
     return pattern.sub(repl, text)
 
 
@@ -5154,7 +5171,13 @@ async def remote_http_proxy(host_id: str, rest: str, request: Request):
         raise HTTPException(status_code=404, detail=f"未知主机: {host_id}")
     path = rest
     if request.url.query:
-        path += "?" + request.url.query
+        # 本机鉴权用的 ticket/key 只在本机中间件消费，绝不转发给远端主机
+        # （远端用服务端配置的 X-API-Key 鉴权），避免本机凭据泄漏。
+        from urllib.parse import parse_qsl
+        safe_qs = [(k, v) for k, v in parse_qsl(request.url.query, keep_blank_values=True)
+                   if k.lower() not in ("key", "ticket")]
+        if safe_qs:
+            path += "?" + urlencode(safe_qs)
     body = await request.body()
 
     def do():
