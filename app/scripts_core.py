@@ -225,9 +225,13 @@ def _page_ws_url(sid: str, tid: str) -> str:
     return f"ws://{ip}:9222/devtools/page/{tid}"
 
 
-def _get_inject_session(sid: str, tid: str) -> _InjectSession:
+def _get_inject_session(sid: str, tid: str, expect_gen=None) -> _InjectSession:
     key = (sid, tid)
     with _INJECT_SESSIONS_LOCK:
+        # 代次校验与取/建会话必须在同一临界区：否则清理操作插在两步之间时，
+        # 已取到旧代次的在途调用仍会建出一条清理后无人管理的常驻连接。
+        if expect_gen is not None and _INJECT_GEN.get(sid, 0) != expect_gen:
+            raise RuntimeError("实例已关闭，注入会话不再重建")
         sess = _INJECT_SESSIONS.get(key)
         if sess is not None and not sess.alive():
             _INJECT_SESSIONS.pop(key, None)
@@ -279,10 +283,8 @@ def inject_session_call(sid: str, tid: str, method: str, params: dict = None,
         gen = _INJECT_GEN.get(sid, 0)
     last = None
     for _attempt in range(2):
-        with _INJECT_SESSIONS_LOCK:
-            if _INJECT_GEN.get(sid, 0) != gen:
-                raise RuntimeError("实例已关闭，注入会话不再重建")
-        sess = _get_inject_session(sid, tid)
+        # 代次校验与取会话在 _get_inject_session 的同一次加锁内完成。
+        sess = _get_inject_session(sid, tid, gen)
         try:
             res = sess.call(method, params)
             return (res, sess.uid) if return_session else res
@@ -353,13 +355,8 @@ def inject_watch_loop(sid: str, script_ids: list, stop_event: threading.Event):
                 pending[call_id] = callback
                 return call_id
 
-            def on_attach(result):
-                session = (result or {}).get("sessionId")
-                if not session:
-                    return
-                # 必须先在会话上开 Page 域，否则下面的 addScriptToEvaluateOnNewDocument
-                # 只是被接受、脚本不会在新文档里执行（见 _InjectSession.__init__ 注释）。
-                send("Page.enable", {}, session_id=session)
+            def install_scripts(session):
+                # Page.enable 成功后再注册脚本：失败时不再下发并记告警。
                 for script_id in script_ids:
                     script = resolve_inject_script(script_id)
                     if not script:
@@ -378,6 +375,15 @@ def inject_watch_loop(sid: str, script_ids: list, stop_event: threading.Event):
                                  {"source": script.get("code", "")}, session_id=session)
                     except Exception as e:
                         _m().log.warning("守护注入 %s 失败: %s", script_id, e)
+
+            def on_attach(result):
+                session = (result or {}).get("sessionId")
+                if not session:
+                    return
+                # 必须先在会话上开 Page 域，否则下面的 addScriptToEvaluateOnNewDocument
+                # 只是被接受、脚本不会在新文档里执行（见 _InjectSession.__init__ 注释）。
+                pid = send("Page.enable", {}, session_id=session)
+                pending[pid] = lambda _res, _sess=session: install_scripts(_sess)
 
             def attach(target_id):
                 send("Target.attachToTarget",
@@ -408,7 +414,11 @@ def inject_watch_loop(sid: str, script_ids: list, stop_event: threading.Event):
                     continue
                 if msg.get("id") in pending:
                     cb = pending.pop(msg["id"])
-                    if cb:
+                    if "error" in msg:
+                        # 丢弃 CDP error 会让注入失败被当成成功（面板仍显示守护运行中）。
+                        _m().log.warning("守护注入 CDP 命令失败: %s",
+                                         str(msg.get("error"))[:200])
+                    elif cb:
                         try:
                             cb(msg.get("result", {}))
                         except Exception as e:
@@ -429,19 +439,10 @@ def inject_watch_loop(sid: str, script_ids: list, stop_event: threading.Event):
             stop_event.wait(2)
 
 
-def start_inject_watcher(sid: str, script_ids: list) -> dict:
-    stop_inject_watcher(sid)
-    stop = threading.Event()
-    thread = threading.Thread(
-        target=inject_watch_loop, args=(sid, list(script_ids), stop),
-        name=f"inject-watch-{sid[:8]}", daemon=True,
-    )
-    _m().WATCHERS[sid] = {"stop": stop, "thread": thread, "scripts": list(script_ids)}
-    thread.start()
-    return {"sid": sid, "scripts": list(script_ids), "running": True}
+_WATCHER_LOCK = threading.Lock()
 
 
-def stop_inject_watcher(sid: str):
+def _stop_watcher_locked(sid: str):
     old = _m().WATCHERS.pop(sid, None)
     if old:
         old["stop"].set()
@@ -449,6 +450,26 @@ def stop_inject_watcher(sid: str):
             old["thread"].join(timeout=3)
         except Exception:
             pass
+
+
+def start_inject_watcher(sid: str, script_ids: list) -> dict:
+    # 同一 sid 的启停串行化：否则并发两次启动会各自停掉旧线程后互相覆盖登记，
+    # 先起的那个线程再也拿不到 stop 事件，成为无法停止的遗留守护。
+    with _WATCHER_LOCK:
+        _stop_watcher_locked(sid)
+        stop = threading.Event()
+        thread = threading.Thread(
+            target=inject_watch_loop, args=(sid, list(script_ids), stop),
+            name=f"inject-watch-{sid[:8]}", daemon=True,
+        )
+        _m().WATCHERS[sid] = {"stop": stop, "thread": thread, "scripts": list(script_ids)}
+        thread.start()
+    return {"sid": sid, "scripts": list(script_ids), "running": True}
+
+
+def stop_inject_watcher(sid: str):
+    with _WATCHER_LOCK:
+        _stop_watcher_locked(sid)
 
 
 async def api_inject_scripts_list(request: Request):
@@ -517,6 +538,32 @@ async def api_inject_scripts_delete(script_id: str):
         raise HTTPException(status_code=500, detail="脚本删除失败（检查 DATA_DIR 挂载）")
     _m().audit("scripts_delete", detail=script_id)
     return {"ok": True}
+
+
+# 每实例注入记录上限：持续下发/不断换标签时不能无限增长。
+INJECT_MAX_PER_SID = 200
+
+
+def _trim_injections(lst: list) -> list:
+    """超出上限时优先保留带撤销凭据（identifier）的记录，其余按新旧淘汰最旧。"""
+    if len(lst) <= INJECT_MAX_PER_SID:
+        return lst
+    keep = []
+    for r in reversed(lst):
+        if len(keep) >= INJECT_MAX_PER_SID:
+            break
+        if isinstance(r, dict) and r.get("identifier"):
+            keep.append(r)
+    if len(keep) < INJECT_MAX_PER_SID:
+        have = {id(r) for r in keep}
+        for r in reversed(lst):
+            if len(keep) >= INJECT_MAX_PER_SID:
+                break
+            if id(r) not in have:
+                keep.append(r)
+                have.add(id(r))
+    keep.reverse()
+    return keep
 
 
 async def api_inject(sid: str, request: Request):
@@ -603,7 +650,13 @@ async def api_inject(sid: str, request: Request):
                 "ts": time.time(),
             }
             with _m().LOCK:
-                _m().INJECTIONS.setdefault(sid, []).append(rec)
+                cur = _m().INJECTIONS.setdefault(sid, [])
+                if not isinstance(cur, list):
+                    cur = []
+                    _m().INJECTIONS[sid] = cur
+                cur.append(rec)
+                if len(cur) > INJECT_MAX_PER_SID:
+                    _m().INJECTIONS[sid] = _trim_injections(cur)
             results.append({"tid": tid, "ok": True, "injection_id": rec["id"]})
         except Exception as e:
             results.append({"tid": tid, "ok": False, "error": str(e)[:200]})

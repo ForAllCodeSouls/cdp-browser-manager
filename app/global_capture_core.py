@@ -186,7 +186,8 @@ _LINKS_LOCK = threading.RLock()
 _MODES = {}
 # 是否启用共享模式（SNIFF_SHARED_CDP=0 关闭，全走回退）
 _SHARED_ENABLED = os.environ.get("SNIFF_SHARED_CDP", "").strip().lower() not in ("0", "false", "no")
-_ENGINE = {"enabled": True, "started": False, "errors": 0, "last_reconcile": 0.0}
+# gen：启用代次，每次开关推进；并发的协调轮在注册新连接前校验它，禁用后不再建连。
+_ENGINE = {"enabled": True, "started": False, "errors": 0, "last_reconcile": 0.0, "gen": 0}
 # 枚举失败退避状态：sid -> {"fails": 连续失败次数, "next": 下次允许枚举的时间戳}
 _ENUM_FAILS = {}
 _ENUM_LOCK = threading.Lock()
@@ -908,6 +909,11 @@ def _sub_pump(sub: Subscription):
         log.debug("sniff 订阅 %s/%s 失败: %s", sub.sid[:8], sub.tid[:8], e)
     finally:
         sub.alive = False
+        with _SUBS_LOCK:
+            # 断线退出的订阅必须摘除（仅当注册表仍指向自己）：否则协调轮看到
+            # 「该标签已有订阅」而不再重建，这条标签的抓包就永久停摆了。
+            if _SUBS.get((sub.sid, sub.tid)) is sub:
+                _SUBS.pop((sub.sid, sub.tid), None)
         if not sub.stop.is_set():
             with _ENGINE_LOCK:
                 _ENGINE["errors"] += 1
@@ -921,12 +927,27 @@ def _sub_pump(sub: Subscription):
 _ENGINE_LOCK = threading.RLock()
 
 
-def _start_sub(sid, tid, ip, inst_label, tab_title, tab_url):
+def _gen_ok(gen) -> bool:
+    """启用代次校验：gen=None 表示不校验（兼容直接调用与单测）。"""
+    if gen is None:
+        return True
+    with _ENGINE_LOCK:
+        return bool(_ENGINE.get("enabled")) and int(_ENGINE.get("gen") or 0) == int(gen)
+
+
+def _start_sub(sid, tid, ip, inst_label, tab_title, tab_url, gen=None):
+    key = (sid, tid)
     with _SUBS_LOCK:
-        if (sid, tid) in _SUBS:
+        if not _gen_ok(gen):
             return
+        old = _SUBS.get(key)
+        if old is not None and old.alive:
+            return
+        if old is not None:
+            # 已断线但尚未摘除的旧订阅：让位给新订阅
+            old.stop.set()
         sub = Subscription(sid, tid, ip, inst_label, tab_title, tab_url)
-        _SUBS[(sid, tid)] = sub
+        _SUBS[key] = sub
     t = threading.Thread(target=_sub_pump, args=(sub,), daemon=True,
                          name=f"sniff-{sid[:6]}-{tid[:6]}")
     sub.thread = t
@@ -981,17 +1002,19 @@ class BrowserLink:
         """在本连接上发命令并等响应；session_id 非空则带上（flatten 路由）。"""
         if not self.ws or not self.alive:
             raise RuntimeError("共享订阅会话不可用")
-        with self.send_lock:
-            self.cmd_id[0] += 1
-            cid = self.cmd_id[0]
-            slot = {"event": threading.Event(), "msg": None}
-            with self.pending_lock:
-                self.pending[cid] = slot
-            msg = {"id": cid, "method": method, "params": params or {}}
-            if session_id:
-                msg["sessionId"] = session_id
-            self.ws.send(json.dumps(msg))
+        cid = None
         try:
+            with self.send_lock:
+                self.cmd_id[0] += 1
+                cid = self.cmd_id[0]
+                slot = {"event": threading.Event(), "msg": None}
+                with self.pending_lock:
+                    self.pending[cid] = slot
+                msg = {"id": cid, "method": method, "params": params or {}}
+                if session_id:
+                    msg["sessionId"] = session_id
+                # send 抛错也要走 finally 清掉 pending 项，否则 pending 表里留死条目
+                self.ws.send(json.dumps(msg))
             if not slot["event"].wait(timeout):
                 raise TimeoutError("CDP 命令超时")
             resp = slot["msg"] or {}
@@ -999,8 +1022,9 @@ class BrowserLink:
                 raise RuntimeError(str(resp["error"]))
             return resp.get("result", {})
         finally:
-            with self.pending_lock:
-                self.pending.pop(cid, None)
+            if cid is not None:
+                with self.pending_lock:
+                    self.pending.pop(cid, None)
 
     def command(self, tid, method, params, timeout=5):
         """在指定标签的 session 上发命令（供 get_body 复用同一会话取响应体）。"""
@@ -1193,6 +1217,7 @@ def _stop_link(sid, expected=None):
     with _LINKS_LOCK:
         if expected is None:
             link = _LINKS.pop(sid, None)
+            _MODES.pop(sid, None)   # 模式与连接一起原子清除，避免残留 "shared"
         elif _LINKS.get(sid) is expected:
             link = _LINKS.pop(sid)
             _MODES.pop(sid, None)
@@ -1235,9 +1260,11 @@ def _inst_label(sid, item) -> str:
     return str(item.get("profile_name") or item.get("container_name") or sid[:8])[:120]
 
 
-def _reconcile_shared(sid, ip, label, tabs):
+def _reconcile_shared(sid, ip, label, tabs, gen=None):
     """协调单个实例的共享连接（每实例 1 条 CDP WS）。成功返回 True，失败返回 False。"""
     log = _m().log
+    if not _gen_ok(gen):
+        return False
     with _LINKS_LOCK:
         link = _LINKS.get(sid)
     if link is not None and link.alive:
@@ -1256,7 +1283,11 @@ def _reconcile_shared(sid, ip, label, tabs):
                     log.debug("sniff 共享连接 attach 失败 %s/%s: %s", sid[:8], tid[:8], e)
             else:
                 link.update_meta(tid, title, url)
-        _MODES[sid] = "shared"
+        with _LINKS_LOCK:
+            # 协调期间可能刚被禁用/替换：连接已不在或代次不符时不得回填模式
+            if _LINKS.get(sid) is not link or not _gen_ok(gen):
+                return False
+            _MODES[sid] = "shared"
         return True
 
     # 需要新建共享连接：先尝试建，失败则回退该实例到 per-tab
@@ -1265,6 +1296,10 @@ def _reconcile_shared(sid, ip, label, tabs):
         ws_url = _browser_ws_url(sid, ip)
         link = new_link = BrowserLink(sid, ip, label, ws_url)
         with _LINKS_LOCK:
+            if not _gen_ok(gen):
+                # 禁用已发生：不登记新连接（也不碰别人可能新建的连接）
+                new_link = None
+                raise RuntimeError("抓包已被禁用")
             _LINKS[sid] = link
         t = threading.Thread(target=link.pump, daemon=True,
                              name=f"sniff-link-{sid[:6]}")
@@ -1278,7 +1313,10 @@ def _reconcile_shared(sid, ip, label, tabs):
             raise RuntimeError("共享连接未能建立")
         for tid, (title, url) in tabs.items():
             link.attach(tid, title, url)
-        _MODES[sid] = "shared"
+        with _LINKS_LOCK:
+            if _LINKS.get(sid) is not link or not _gen_ok(gen):
+                raise RuntimeError("抓包已被禁用")
+            _MODES[sid] = "shared"
         log.debug("sniff 实例 %s 使用共享连接（%d 标签，1 条 CDP WS）", sid[:8], len(tabs))
         return True
     except Exception as e:
@@ -1324,9 +1362,14 @@ def _enumerate_targets(sid, item, log=None):
         return None
 
 
-def _reconcile_once(items=None, log=None):
-    """执行一次实例/标签协调，供协调线程与单测复用。"""
+def _reconcile_once(items=None, log=None, gen=None):
+    """执行一次实例/标签协调，供协调线程与单测复用。
+
+    gen 为协调轮开始时捕获的启用代次；传 None 时不校验（兼容直接调用与单测）。
+    """
     log = log or _m().log
+    if gen is not None and not _gen_ok(gen):
+        return
     if items is None:
         with _m().LOCK:
             items = {sid: dict(it) for sid, it in _m().INSTANCES.items()
@@ -1386,9 +1429,15 @@ def _reconcile_once(items=None, log=None):
 
     wanted_subs = {}  # (sid, tid) -> (ip, label, title, url)
     for sid, (ip, label, tabs) in per_sid.items():
+        if gen is not None and not _gen_ok(gen):
+            return  # 本轮协调期间被禁用/重启：不再新建任何连接
+        if not tabs:
+            # 实例仍运行但已无任何可抓页面：收掉共享连接（连同模式一起清除）
+            _stop_link(sid)
+            continue
         shared_ok = False
-        if _SHARED_ENABLED and tabs:
-            shared_ok = _reconcile_shared(sid, ip, label, tabs)
+        if _SHARED_ENABLED:
+            shared_ok = _reconcile_shared(sid, ip, label, tabs, gen)
         if shared_ok:
             continue
         # 回退：该实例按每标签一条连接
@@ -1404,7 +1453,7 @@ def _reconcile_once(items=None, log=None):
         _stop_sub(key)
     for key, (ip, label, title, url) in wanted_subs.items():
         if key not in existing:
-            _start_sub(key[0], key[1], ip, label, title, url)
+            _start_sub(key[0], key[1], ip, label, title, url, gen)
             log.debug("sniff 回退订阅新标签 %s/%s", key[0][:8], key[1][:8])
     with _ENGINE_LOCK:
         _ENGINE["last_reconcile"] = time.time()
@@ -1415,8 +1464,11 @@ def _reconcile_loop():
     log = _m().log
     while True:
         try:
-            if _ENGINE.get("enabled"):
-                _reconcile_once(log=log)
+            with _ENGINE_LOCK:
+                enabled = bool(_ENGINE.get("enabled"))
+                gen = int(_ENGINE.get("gen") or 0)
+            if enabled:
+                _reconcile_once(log=log, gen=gen)
         except Exception as e:
             log.debug("sniff reconcile 异常: %s", e)
         time.sleep(RECONCILE_INTERVAL)
@@ -2134,6 +2186,8 @@ def register(app):
         enabled = bool(val)
         with _ENGINE_LOCK:
             _ENGINE["enabled"] = enabled
+            # 推进启用代次：与禁用并发的协调轮在注册新连接前校验代次并放弃
+            _ENGINE["gen"] = int(_ENGINE.get("gen") or 0) + 1
         if not enabled:
             with _SUBS_LOCK:
                 keys = list(_SUBS.keys())
@@ -2221,27 +2275,55 @@ def register(app):
         q = asyncio.Queue(maxsize=_WS_QUEUE_MAX)
         websocket._sniff_loop = loop
         websocket._sniff_queue = q
-        with _WS_LOCK:
-            _WS_CLIENTS.add(websocket)
 
         async def writer():
-            while True:
-                frame = await q.get()
-                await websocket.send_json(frame)
+            # 唯一写者：快照首帧与后续广播都经队列串行发送，避免同一 ws 并发 send_json。
+            try:
+                while True:
+                    frame = await q.get()
+                    await websocket.send_json(frame)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # 写失败说明连接已不可用：关掉连接让接收侧退出，而不是继续挂着占资源。
+                try:
+                    await websocket.close()
+                except Exception:
+                    pass
 
+        # 首帧快照先入队、再登记客户端：保证快照严格排在所有增量帧之前。
+        try:
+            snapshot = query_rows({"limit": 200})
+        except Exception:
+            snapshot = {"total": 0, "filtered": 0, "returned": 0, "rows": [], "stats": {}}
+        q.put_nowait({"type": "snapshot", "data": snapshot})
+        with _WS_LOCK:
+            _WS_CLIENTS.add(websocket)
         writer_task = asyncio.create_task(writer())
         try:
-            # 首帧：全量快照
-            snapshot = query_rows({"limit": 200})
-            await websocket.send_json({"type": "snapshot", "data": snapshot})
             while True:
-                await websocket.receive_text()  # 客户端保活/心跳，忽略内容
+                recv_task = asyncio.create_task(websocket.receive_text())
+                done, _pending = await asyncio.wait(
+                    {recv_task, writer_task}, return_when=asyncio.FIRST_COMPLETED)
+                if writer_task in done:
+                    # 发送侧已退出（连接不可写）：停止等待接收，释放本连接
+                    recv_task.cancel()
+                    try:
+                        await recv_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    break
+                recv_task.result()  # 客户端断开时抛出 WebSocketDisconnect
         except (WebSocketDisconnect, Exception):
             pass
         finally:
-            writer_task.cancel()
             with _WS_LOCK:
                 _WS_CLIENTS.discard(websocket)
+            writer_task.cancel()
+            try:
+                await writer_task
+            except (asyncio.CancelledError, Exception):
+                pass
 
 
 async def _parse_body(request: Request) -> dict:

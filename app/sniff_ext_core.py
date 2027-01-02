@@ -20,6 +20,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
 
@@ -112,9 +113,17 @@ def load_tags() -> dict:
 def _save_tags(items: dict) -> None:
     p = _tags_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps({"items": items}, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, p)
+    # 独立临时文件：残留 .tmp 或并发写入不会互相截断。
+    tmp = p.with_name(p.name + ".%d.%s.tmp" % (os.getpid(), uuid.uuid4().hex[:8]))
+    try:
+        tmp.write_text(json.dumps({"items": items}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, p)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
 
 
 def set_tag(body: dict) -> dict:
@@ -236,31 +245,58 @@ def create_snapshot(body: dict) -> dict:
         tmp = d / (snap_id + ".tmp")
         tmp.write_bytes(raw)
         os.replace(tmp, d / (snap_id + ".json"))
-        _enforce_snap_limits()
+        if not _enforce_snap_limits():
+            # 旧文件删不掉时不能假装已满足配额：撤回本次快照并显式报错。
+            try:
+                (d / (snap_id + ".json")).unlink()
+            except OSError:
+                pass
+            raise HTTPException(status_code=500,
+                                detail="快照配额清理失败（旧文件无法删除），请检查数据目录权限")
     _m().audit("sniff.snapshot", detail=f"{snap_id} {len(rows)} 条")
     return {"ok": True, "id": snap_id, "name": name, "count": len(rows), "bytes": len(raw)}
 
 
-def _enforce_snap_limits() -> None:
+def _enforce_snap_limits() -> bool:
+    """清理到配额内；按实际删除结果核算，返回是否已满足限额（删不掉返回 False）。"""
     files = _snap_files()
-    # 单文件超限直接删除（防御异常大包）
-    files = [f for f in files if f[1] <= SNAP_BYTES] or files
+    # 单文件超限一律清理，不计入保留集合（此前 `or files` 会在存在正常文件时漏删大包）
+    kept = []
+    for f in files:
+        if f[1] > SNAP_BYTES:
+            try:
+                f[2].unlink()
+            except OSError:
+                pass
+            continue
+        kept.append(f)
+    files = kept
     while len(files) > SNAP_MAX or (files and sum(f[1] for f in files) > SNAP_BYTES):
         _, _, oldest = files.pop(0)
         try:
             oldest.unlink()
         except OSError:
             pass
+    rest = _snap_files()
+    if len(rest) > SNAP_MAX:
+        return False
+    return sum(f[1] for f in rest) <= SNAP_BYTES
 
 
 def load_snapshot(snap_id: str) -> dict:
     if not _valid_snap_id(snap_id):
         raise HTTPException(status_code=400, detail="快照 ID 不合法")
     p = _snap_dir() / (snap_id + ".json")
-    if not p.exists():
-        raise HTTPException(status_code=404, detail="快照不存在")
     try:
+        # 不跟随软链接：列表侧已排除软链接，加载侧也必须一致，
+        # 否则一个形如合法 ID 的软链接可把目录外任意 JSON 文件读出来。
+        if p.is_symlink() or not p.is_file():
+            raise HTTPException(status_code=404, detail="快照不存在")
+        if p.stat().st_size > SNAP_BYTES:
+            raise HTTPException(status_code=413, detail="快照文件超过读取上限")
         data = json.loads(p.read_text(encoding="utf-8"))
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=500, detail="快照文件已损坏")
     if not isinstance(data, dict):
@@ -292,36 +328,86 @@ _SKIP_REPLAY_HEADERS = frozenset((
     "host", "content-length", "connection", "accept-encoding", "keep-alive",
     "transfer-encoding", "upgrade", "te", "trailer", "proxy-connection", "cookie",
 ))
+# 跨源重放（改了 url 且源不同）只允许带的安全请求头：避免把原请求的
+# Authorization / X-Api-Key / X-Auth-Token 等凭据发给第三方源。
+_CROSS_ORIGIN_SAFE_HEADERS = frozenset((
+    "accept", "accept-language", "content-type", "content-language", "cache-control",
+    "pragma", "range", "if-none-match", "if-modified-since",
+))
 
 
-def _replay_expression(method: str, url: str, headers: dict, body: str) -> str:
-    # 所有变量以 JSON 字面量嵌入，避免拼接注入；在页面上下文 fetch 自动携带同源 Cookie
+def _origin_of(url: str) -> str:
+    """返回规范化源 scheme://host:port（小写）；解析失败返回空串。"""
+    try:
+        p = urlsplit(str(url or "").strip())
+        scheme = p.scheme.lower()
+        if scheme not in ("http", "https") or not p.hostname:
+            return ""
+        port = p.port
+        if port is None:
+            port = 443 if scheme == "https" else 80
+        return f"{scheme}://{p.hostname.lower()}:{port}"
+    except Exception:
+        return ""
+
+
+def _replay_expression(method: str, url: str, headers: dict, body: str,
+                       cross_origin: bool = False) -> str:
+    # 所有变量以 JSON 字面量嵌入，避免拼接注入；同源时 fetch 自动携带同源 Cookie
     hdrs = {k: v for k, v in (headers or {}).items()
             if isinstance(k, str) and isinstance(v, (str, int, float))
             and not k.startswith(":") and k.lower() not in _SKIP_REPLAY_HEADERS
             and str(v) != "***"}
+    if cross_origin:
+        hdrs = {k: v for k, v in hdrs.items() if k.lower() in _CROSS_ORIGIN_SAFE_HEADERS}
     hdrs = {k: str(v)[:1024] for k, v in list(hdrs.items())[:40]}
     body_js = json.dumps(body if body else None)
+    # 跨源时不带页面凭据、不自动跟随跳转（防止凭据经 302 再泄漏或被带去未知地址）
+    cred = "'omit'" if cross_origin else "'include'"
+    redir = "'manual'" if cross_origin else "'follow'"
     return (
         "(async () => {"
         "const t0 = performance.now();"
+        "let tm = null;"
         "try {"
         f"const h = {json.dumps(hdrs, ensure_ascii=False)};"
         f"const m = {json.dumps(method)};"
         f"const b = {body_js};"
-        "const opt = {method: m, headers: h, credentials: 'include', redirect: 'follow'};"
+        f"const opt = {{method: m, headers: h, credentials: {cred}, redirect: {redir}}};"
+        "if (typeof AbortController !== 'undefined') {"
+        "const ac = new AbortController(); opt.signal = ac.signal;"
+        "tm = setTimeout(() => ac.abort(), 30000);"
+        "}"
         "if (b !== null && m !== 'GET' && m !== 'HEAD') opt.body = b;"
         f"const r = await fetch({json.dumps(url)}, opt);"
-        "const buf = await r.arrayBuffer();"
-        "const bytes = new Uint8Array(buf);"
         f"const lim = {int(REPLAY_PREVIEW)};"
-        "const part = bytes.length > lim ? bytes.subarray(0, lim) : bytes;"
-        "let text = ''; try { text = new TextDecoder('utf-8').decode(part); } catch (e) {}"
+        # 预览上限同时限制读取量：流式读取到上限就取消，不再把整个响应体读进内存
+        "let bytes = new Uint8Array(0); let truncated = false;"
+        "if (r.body && typeof r.body.getReader === 'function') {"
+        "const rd = r.body.getReader(); const parts = []; let got = 0;"
+        "while (!truncated) {"
+        "const st = await rd.read();"
+        "if (st.done) break;"
+        "let c = st.value;"
+        "if (got + c.length > lim) { c = c.subarray(0, Math.max(0, lim - got)); truncated = true; }"
+        "if (c.length) { parts.push(c); got += c.length; }"
+        "if (truncated) { try { await rd.cancel(); } catch (e) {} }"
+        "}"
+        "const out = new Uint8Array(got); let off = 0;"
+        "for (const p of parts) { out.set(p, off); off += p.length; }"
+        "bytes = out;"
+        "} else {"
+        "const buf = await r.arrayBuffer();"
+        "if (buf.byteLength > lim) { bytes = new Uint8Array(buf, 0, lim); truncated = true; }"
+        "else { bytes = new Uint8Array(buf); }"
+        "}"
+        "let text = ''; try { text = new TextDecoder('utf-8').decode(bytes); } catch (e) {}"
         "const hs = {}; let n = 0; r.headers.forEach((v, k) => { if (n++ < 40) hs[k] = String(v).slice(0, 512); });"
+        "if (tm) clearTimeout(tm);"
         "return {ok: true, status: r.status, statusText: r.statusText, url: r.url, headers: hs,"
-        " bytes: bytes.length, text: text, truncated: bytes.length > lim,"
+        " bytes: bytes.length, text: text, truncated: truncated,"
         " duration_ms: Math.round(performance.now() - t0)};"
-        "} catch (e) { return {ok: false, error: String((e && e.message) || e)}; }"
+        "} catch (e) { if (tm) clearTimeout(tm); return {ok: false, error: String((e && e.message) || e)}; }"
         "})()"
     )
 
@@ -335,6 +421,8 @@ def build_replay_plan(rec: dict, body: dict | None = None) -> dict:
     url = str(body.get("url") or rec.get("url") or "").strip()
     if not re.match(r"^https?://", url, re.I) or len(url) > 8192:
         raise HTTPException(status_code=400, detail="重放地址仅支持 http/https")
+    orig_origin = _origin_of(str(rec.get("url") or ""))
+    cross_origin = bool(orig_origin) and _origin_of(url) != orig_origin
     headers = rec.get("req_headers") if isinstance(rec.get("req_headers"), dict) else {}
     if isinstance(body.get("headers"), dict):
         merged = dict(headers)
@@ -342,13 +430,18 @@ def build_replay_plan(rec: dict, body: dict | None = None) -> dict:
             if isinstance(k, str) and isinstance(v, str):
                 merged[k] = v
         headers = merged
+    if cross_origin:
+        # 默认锁定原始源：改址到其它源时只保留安全头，凭据类头一律剥离
+        headers = {k: v for k, v in headers.items()
+                   if isinstance(k, str) and k.lower() in _CROSS_ORIGIN_SAFE_HEADERS}
     req_body = rec.get("post_data") or ""
     if isinstance(body.get("body"), str):
         req_body = body["body"]
     req_body = str(req_body or "")
     if len(req_body) > REPLAY_BODY_MAX:
         raise HTTPException(status_code=413, detail="请求体超过重放上限")
-    return {"method": method, "url": url, "headers": headers, "body": req_body}
+    return {"method": method, "url": url, "headers": headers, "body": req_body,
+            "cross_origin": cross_origin}
 
 
 def replay_record(seq: int, body: dict | None = None) -> dict:
@@ -359,7 +452,8 @@ def replay_record(seq: int, body: dict | None = None) -> dict:
     sid, tid = str(rec.get("sid") or ""), str(rec.get("tid") or "")
     if not sid or not tid:
         raise HTTPException(status_code=400, detail="记录缺少实例或标签信息")
-    expr = _replay_expression(plan["method"], plan["url"], plan["headers"], plan["body"])
+    expr = _replay_expression(plan["method"], plan["url"], plan["headers"], plan["body"],
+                              cross_origin=bool(plan.get("cross_origin")))
     started = time.time()
     try:
         raw = _m().cdp_command(sid, tid, "Runtime.evaluate", {
