@@ -395,11 +395,14 @@ def set_risk_policy(body: dict) -> dict:
     return risk_policy()
 
 
-def _prune_approvals(now: float) -> None:
+def _prune_approvals(now: float, for_insert: bool = False) -> None:
     for k in [k for k, v in _APPROVALS.items() if v.get("expires", 0) <= now]:
         _APPROVALS.pop(k, None)
-    while len(_APPROVALS) >= APPROVAL_MAX:
-        _APPROVALS.pop(next(iter(_APPROVALS)), None)
+    # 容量淘汰只在签发新记录时执行；核验时腾位会把仍有效的审批码误删，
+    # 导致持正确审批码的请求在表满时收到 428。
+    if for_insert:
+        while len(_APPROVALS) >= APPROVAL_MAX:
+            _APPROVALS.pop(next(iter(_APPROVALS)), None)
 
 
 def _code_hash(code: str) -> str:
@@ -424,7 +427,7 @@ def create_approval(action, target="", role: str = "", kind: str = "") -> dict:
     code = "%06d" % secrets.randbelow(1000000)
     target = str(target or "").strip()[:200]
     with _approval_lock:
-        _prune_approvals(now)
+        _prune_approvals(now, for_insert=True)
         _APPROVALS[aid] = {
             "id": aid, "code_hash": _code_hash(code), "action": action,
             "target": target, "expires": now + PROOF_TTL, "tries": 0,
@@ -459,15 +462,19 @@ def require_approval(request, action: str, target: str = "") -> None:
     code = str(request.headers.get("x-approval-code") or "").strip()
     if not aid or not code:
         raise ApprovalRequired(action, label, "", target)
-    now = time.time()
     target = str(target or "").strip()[:200]
     req_role, req_kind = _role_from_key(_cred_from_request(request))
     err = ""
     with _approval_lock:
+        # 锁内重取当前时间：凭据解析可能跨过到期点，过期校验必须按锁内时间算。
+        now = time.time()
         _prune_approvals(now)
         rec = _APPROVALS.get(aid)
         if rec is None:
             err = "审批码不存在或已过期，请重新获取"
+        elif rec.get("expires", 0) <= now:
+            _APPROVALS.pop(aid, None)
+            err = "审批码已过期，请重新获取"
         elif rec.get("action") != action:
             err = "审批码与当前操作不匹配，请重新获取"
         elif rec.get("role") and rec.get("role") != req_role:

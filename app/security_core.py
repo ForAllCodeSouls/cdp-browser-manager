@@ -23,6 +23,7 @@
 """
 
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -76,21 +77,41 @@ def _read_obj(path, default=None):
 
 
 def _write_obj(path, data) -> bool:
-    """原子写 JSON（tmp + os.replace）；失败告警并返回 False。"""
+    """原子写 JSON（唯一 tmp + os.replace）；失败告警并返回 False。
+
+    临时文件名带 pid+uuid：固定 `.tmp` 名下两个并发写者会互相破坏——
+    A 刚 os.replace 发布，B 还握着同一个已发布文件的句柄继续写。
+    """
+    tmp = None
     try:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(p.name + ".tmp")
+        tmp = p.with_name("%s.%d.%s.tmp" % (p.name, os.getpid(), uuid.uuid4().hex[:8]))
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
-        os.replace(tmp, p)
-        return True
+        # Windows 上目标文件可能被杀软/索引器短暂占用导致 replace 瞬时失败，
+        # 有界重试 5 次（指数退避 20/40/80/160ms）再判失败。
+        last_err = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp, p)
+                return True
+            except OSError as e:
+                last_err = e
+                time.sleep(0.02 * (2 ** attempt))
+        raise last_err
     except Exception as e:
         try:
             _m().log.warning("写入 %s 失败: %s", path, e)
         except Exception:
             pass
         return False
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 def _env_int(name: str, default: int, lo: int, hi: int) -> int:
@@ -122,8 +143,9 @@ def auth_locked(host: str) -> float:
     """返回该 host 剩余锁定秒数（0 表示未锁定）。"""
     if not AUTH_LOCK_ENABLED:
         return 0.0
-    now = time.time()
     with _AUTH_LOCK:
+        # 锁内取时：线程在取时后被抢占的等待时间不得算进剩余锁定
+        now = time.time()
         rec = _AUTH_FAILS.get(host)
         if not isinstance(rec, dict):
             return 0.0
@@ -141,9 +163,9 @@ def auth_fail(host: str) -> dict:
     """记一次鉴权失败；窗口内达到阈值即锁定，返回 {locked, retry_after, fails}。"""
     if not AUTH_LOCK_ENABLED:
         return {"locked": False, "retry_after": 0, "fails": 0}
-    now = time.time()
     locked_now = False
     with _AUTH_LOCK:
+        now = time.time()
         rec = _AUTH_FAILS.get(host)
         if not isinstance(rec, dict):
             rec = {"fails": [], "locked_until": 0.0}
@@ -199,9 +221,9 @@ def auth_unlock(host: str) -> bool:
 
 
 def auth_lock_snapshot() -> dict:
-    now = time.time()
     rows = []
     with _AUTH_LOCK:
+        now = time.time()
         for host, rec in list(_AUTH_FAILS.items()):
             if not isinstance(rec, dict):
                 continue
@@ -263,6 +285,10 @@ _TID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _INTERCEPT_LOCK = threading.Lock()
 _INTERCEPT_RUNNERS = {}   # sid -> _SessionRunner
 _INTERCEPT_STATS = {}     # sid -> {"hits","by_action","targets","last_ts","errors"}
+# 同一 sid 的启停串行化：并发 _start_runner 会互相覆盖注册表，留下孤儿线程。
+_RUNNER_LIFE_LOCK = threading.RLock()
+# Fetch 暂停事件必须回命令（CDP 把无 id 的消息当事件丢弃，暂停请求将永不放行）。
+_CDP_CMD_SEQ = itertools.count(1)
 
 
 def _clean_header_map(raw, default=None):
@@ -491,7 +517,8 @@ def handle_paused_event(ws, policy: dict, params: dict, sid: str = "") -> str:
     method = str(req.get("method") or "GET").upper()
     rule = intercept_match(policy, url, method)
     if rule is None:
-        ws.send(json.dumps({"id": 0, "method": "Fetch.continueRequest",
+        # 必须带 id：CDP 把无 id 消息当作事件直接丢弃，暂停的请求会卡死标签页。
+        ws.send(json.dumps({"id": next(_CDP_CMD_SEQ), "method": "Fetch.continueRequest",
                             "params": {"requestId": rid}}))
         return "passthrough"
     action = str(rule.get("action") or "")
@@ -503,6 +530,7 @@ def handle_paused_event(ws, policy: dict, params: dict, sid: str = "") -> str:
         time.sleep(ms / 1000.0)
     cmds = build_paused_commands(rule, params)
     for c in cmds:
+        c["id"] = next(_CDP_CMD_SEQ)
         ws.send(json.dumps(c))
     if sid:
         _stat_add(sid, action)
@@ -549,6 +577,9 @@ class _TargetWorker(threading.Thread):
                     if getattr(ws, "connected", False) is False:
                         break
                     continue
+                if self.stop_event.is_set():
+                    # recv 返回后再查一次：停止请求不能让刚收到的事件按旧策略处理
+                    break
                 try:
                     msg = json.loads(raw)
                 except Exception:
@@ -619,6 +650,9 @@ class _SessionRunner(threading.Thread):
             except Exception:
                 ip = ""
             tids = self._list_targets() if ip else []
+            if self.stop_event.is_set():
+                # 目标查询（最长 1.5s）期间可能已收到停止请求，不得再启动新 worker
+                break
             alive = set(tids)
             for tid in list(self.workers):
                 if tid not in alive:
@@ -630,33 +664,47 @@ class _SessionRunner(threading.Thread):
                     nw = _TargetWorker(self.sid, tid, ip, self.policy_ref)
                     self.workers[tid] = nw
                     nw.start()
-            _stat_set_targets(self.sid, len(self.workers))
+            # 只统计存活且已建立连接的 worker：连接失败的 worker 立即退出，
+            # 若按字典条目数上报，快照会持续显示 targets>0 但实际没有任何拦截连接。
+            _stat_set_targets(self.sid, sum(
+                1 for w in self.workers.values() if w.is_alive() and w.ws is not None))
             self.stop_event.wait(INTERCEPT_REFRESH_SEC)
+        self._cleanup_on_exit()
+
+    def _cleanup_on_exit(self) -> None:
         for w in list(self.workers.values()):
             w.stop_event.set()
         self.policy_ref[0] = None
-        _stat_set_targets(self.sid, 0)
+        # 只有自己仍是注册表里的 runner 时才清零统计；被新一代 runner 顶替后
+        # 退出，不能把新代的 targets 抹掉。
+        with _INTERCEPT_LOCK:
+            if _INTERCEPT_RUNNERS.get(self.sid) is self:
+                st = _INTERCEPT_STATS.get(self.sid)
+                if isinstance(st, dict):
+                    st["targets"] = 0
 
 
 def _stop_runner(sid: str) -> None:
-    with _INTERCEPT_LOCK:
-        r = _INTERCEPT_RUNNERS.pop(sid, None)
-    if r is not None:
-        r.stop_event.set()
-        if r.is_alive():
-            try:
-                r.join(timeout=0.8)
-            except Exception:
-                pass
+    with _RUNNER_LIFE_LOCK:
+        with _INTERCEPT_LOCK:
+            r = _INTERCEPT_RUNNERS.pop(sid, None)
+        if r is not None:
+            r.stop_event.set()
+            if r.is_alive():
+                try:
+                    r.join(timeout=0.8)
+                except Exception:
+                    pass
 
 
 def _start_runner(sid: str, pid: str) -> None:
-    _stop_runner(sid)
-    r = _SessionRunner(sid, pid)
-    with _INTERCEPT_LOCK:
-        _INTERCEPT_RUNNERS[sid] = r
-        _INTERCEPT_STATS[sid] = {"hits": 0, "by_action": {}, "targets": 0, "last_ts": 0, "errors": 0}
-    r.start()
+    with _RUNNER_LIFE_LOCK:
+        _stop_runner(sid)
+        r = _SessionRunner(sid, pid)
+        with _INTERCEPT_LOCK:
+            _INTERCEPT_RUNNERS[sid] = r
+            _INTERCEPT_STATS[sid] = {"hits": 0, "by_action": {}, "targets": 0, "last_ts": 0, "errors": 0}
+        r.start()
 
 
 def stop_all_intercept() -> None:
@@ -670,6 +718,8 @@ def stop_all_intercept() -> None:
 def _session_payload(sid: str, pid: str, policies: dict) -> dict:
     with _INTERCEPT_LOCK:
         st = dict(_INTERCEPT_STATS.get(sid) or {})
+        # by_action 必须同锁深拷贝，否则序列化时 hits 与 by_action 可能来自不同时间点
+        st["by_action"] = dict(st.get("by_action") or {})
         runner = _INTERCEPT_RUNNERS.get(sid)
         alive = bool(runner and runner.is_alive())
     p = policies.get(pid) or {}

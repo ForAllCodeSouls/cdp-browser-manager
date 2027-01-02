@@ -16,6 +16,10 @@ let secRedactBuiltin = [];
 let secRedactRulesCache = [];
 let secRedactPreviewTimer = null;
 let secRedactPreviewSeq = 0;
+let secInterceptLoadSeq = 0;
+let secInterceptTestSeq = 0;
+let secInterceptFormVer = 0;
+const secInterceptBusy = {};
 
 function secFmtTime(ts) {
     const n = Number(ts);
@@ -131,6 +135,7 @@ function addInterceptRule(rule) {
 }
 
 function resetInterceptForm() {
+    secInterceptFormVer += 1;
     const id = $("interceptEditId");
     if (id) id.value = "";
     const name = $("interceptName");
@@ -188,10 +193,13 @@ function renderIntercept(d) {
 }
 
 async function loadIntercept() {
+    const mySeq = ++secInterceptLoadSeq;
     try {
         const d = await api("/api/intercept");
+        if (mySeq !== secInterceptLoadSeq) return; // 过期响应不覆盖（如删除后的旧列表）
         renderIntercept(d || {});
     } catch (e) {
+        if (mySeq !== secInterceptLoadSeq) return;
         toast("加载拦截策略失败：" + secErr(e), "error");
     }
 }
@@ -199,6 +207,7 @@ async function loadIntercept() {
 function editInterceptPolicy(id) {
     const p = secInterceptPolicies.find(function (x) { return x.id === id; });
     if (!p) return;
+    secInterceptFormVer += 1;
     $("interceptEditId").value = p.id;
     $("interceptName").value = p.name || "";
     const box = $("interceptRules");
@@ -221,7 +230,11 @@ function collectInterceptRules() {
         const action = row.querySelector(".ir-action").value;
         const rule = { url_pattern: pat, method: row.querySelector(".ir-method").value || "", action: action };
         if (action === "mock") {
-            rule.status = Number(row.querySelector(".ir-status").value) || 200;
+            const st = Number(row.querySelector(".ir-status").value);
+            if (!Number.isInteger(st) || st < 100 || st > 599) {
+                throw new Error("第 " + (i + 1) + " 条规则的状态码必须是 100–599 的整数");
+            }
+            rule.status = st;
             rule.content_type = (row.querySelector(".ir-ctype").value || "").trim() || "text/plain; charset=utf-8";
             rule.body = row.querySelector(".ir-body").value || "";
         } else if (action === "header") {
@@ -238,7 +251,11 @@ function collectInterceptRules() {
             }
             rule.headers = hdrs;
         } else if (action === "delay") {
-            rule.delay_ms = Number(row.querySelector(".ir-delay").value) || 500;
+            const ms = Number(row.querySelector(".ir-delay").value);
+            if (!Number.isInteger(ms) || ms < 1 || ms > 5000) {
+                throw new Error("第 " + (i + 1) + " 条规则的延迟必须是 1–5000 的整数毫秒");
+            }
+            rule.delay_ms = ms;
         }
         rules.push(rule);
     });
@@ -246,32 +263,40 @@ function collectInterceptRules() {
 }
 
 async function saveInterceptPolicy() {
-    let rules;
+    if (secInterceptBusy.save) return toast("上一次保存还在进行中", "warn");
+    secInterceptBusy.save = true;
+    const myVer = secInterceptFormVer;
     try {
-        rules = collectInterceptRules();
-    } catch (e) {
-        toast(e.message, "error");
-        return;
-    }
-    if (!rules.length) {
-        toast("请至少添加一条拦截规则", "error");
-        return;
-    }
-    const body = {
-        name: ($("interceptName").value || "").trim() || "未命名策略",
-        rules: rules,
-    };
-    const editId = ($("interceptEditId").value || "").trim();
-    if (editId) body.id = editId;
-    try {
+        let rules;
+        try {
+            rules = collectInterceptRules();
+        } catch (e) {
+            toast(e.message, "error");
+            return;
+        }
+        if (!rules.length) {
+            toast("请至少添加一条拦截规则", "error");
+            return;
+        }
+        const body = {
+            name: ($("interceptName").value || "").trim() || "未命名策略",
+            rules: rules,
+        };
+        const editId = ($("interceptEditId").value || "").trim();
+        if (editId) body.id = editId;
         const d = await api("/api/intercept/policies", {
             method: "POST", headers: SEC_JSON_HEADERS, body: JSON.stringify(body),
         });
-        if (d && d.policy && d.policy.id) $("interceptEditId").value = d.policy.id;
+        // 等待期间用户切换到另一条策略（版本已递增）时，不得把旧保存回的 id 写进当前表单
+        if (myVer === secInterceptFormVer && d && d.policy && d.policy.id) {
+            $("interceptEditId").value = d.policy.id;
+        }
         toast("拦截策略已保存", "ok");
         await loadIntercept();
     } catch (e) {
         toast("保存失败：" + secErr(e), "error");
+    } finally {
+        secInterceptBusy.save = false;
     }
 }
 
@@ -313,11 +338,13 @@ async function testInterceptDraft() {
         if (out) out.textContent = "请先添加至少一条规则再试运行。";
         return;
     }
+    const mySeq = ++secInterceptTestSeq;
     try {
         const d = await api("/api/intercept/test", {
             method: "POST", headers: SEC_JSON_HEADERS,
             body: JSON.stringify({ rules: rules, url: url, method: $("interceptTestMethod").value || "GET" }),
         });
+        if (mySeq !== secInterceptTestSeq) return; // 旧试运行结果不得覆盖新结果
         if (!d || !d.matched) {
             if (out) out.textContent = "未命中任何规则：该请求会直接放行（不修改、不延迟）。";
             return;
@@ -330,17 +357,20 @@ async function testInterceptDraft() {
         else if (r.action === "block") desc = "直接拦截（BlockedByClient）";
         if (out) out.textContent = "命中规则：" + desc + "。";
     } catch (e) {
+        if (mySeq !== secInterceptTestSeq) return;
         if (out) out.textContent = "试运行失败：" + secErr(e);
         toast("试运行失败：" + secErr(e), "error");
     }
 }
 
 async function attachInterceptSession() {
-    const sid = $("interceptSid").value;
-    const pid = $("interceptAttachPolicy").value;
-    if (!sid) return toast("没有可挂载的实例", "warn");
-    if (!pid) return toast("请先保存并启用至少一条拦截策略", "warn");
+    if (secInterceptBusy.session) return toast("上一次挂载/卸载还在进行中", "warn");
+    secInterceptBusy.session = true;
     try {
+        const sid = $("interceptSid").value;
+        const pid = $("interceptAttachPolicy").value;
+        if (!sid) { toast("没有可挂载的实例", "warn"); return; }
+        if (!pid) { toast("请先保存并启用至少一条拦截策略", "warn"); return; }
         await api("/api/intercept/sessions/" + encodeURIComponent(sid), {
             method: "PUT", headers: SEC_JSON_HEADERS, body: JSON.stringify({ policy_id: pid }),
         });
@@ -348,16 +378,22 @@ async function attachInterceptSession() {
         await loadIntercept();
     } catch (e) {
         toast("挂载失败：" + secErr(e), "error");
+    } finally {
+        secInterceptBusy.session = false;
     }
 }
 
 async function detachInterceptSession(sid) {
+    if (secInterceptBusy.session) return toast("上一次挂载/卸载还在进行中", "warn");
+    secInterceptBusy.session = true;
     try {
         await api("/api/intercept/sessions/" + encodeURIComponent(sid), { method: "DELETE" });
         toast("已卸载该会话的拦截策略", "ok");
         await loadIntercept();
     } catch (e) {
         toast("卸载失败：" + secErr(e), "error");
+    } finally {
+        secInterceptBusy.session = false;
     }
 }
 
