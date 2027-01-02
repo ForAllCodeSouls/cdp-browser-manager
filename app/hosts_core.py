@@ -132,6 +132,14 @@ async def api_hosts_add(request: Request):
     name = str(payload.get("name") or "").strip()
     if not base.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="地址必须以 http:// 或 https:// 开头")
+    hid = str(payload.get("id") or "").strip() or _derive_host_id(base)
+    # R26：先做完整字段校验，再向远端发起探测——校验不过不外发任何请求。
+    try:
+        entry = _m().valid_host_entry({
+            "id": hid, "name": name or (urlsplit(base).hostname or hid), "base": base, "key": key,
+        })
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     try:
         await _m().run_in_threadpool(_probe_remote, base, key)
     except Exception as e:
@@ -144,20 +152,32 @@ async def api_hosts_add(request: Request):
         raise HTTPException(
             status_code=400, detail="无法连接远端面板，请确认地址与网络可达：" + text
         )
-    hid = str(payload.get("id") or "").strip() or _derive_host_id(base)
-    try:
-        entry = _m().valid_host_entry({
-            "id": hid, "name": name or (urlsplit(base).hostname or hid), "base": base, "key": key,
-        })
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    # R26：ID 唯一性判定与写入放同一临界区，并发添加不再互相覆盖。
     with _m()._STORE_LOCK:
+        if str(payload.get("id") or "").strip() == "":
+            existing = {h["id"] for h in _m().UI_REMOTE_HOSTS} | {"local"}
+            slug = re.sub(r"[^a-z0-9_-]+", "-", (urlsplit(base).hostname or "").lower()
+                          ).strip("-")[:24] or "host"
+            n = 2
+            while entry["id"] in existing:
+                entry["id"] = f"{slug}-{n}"
+                n += 1
+        old = next((h for h in _m().UI_REMOTE_HOSTS if h["id"] == entry["id"]), None)
         _m().UI_REMOTE_HOSTS[:] = [h for h in _m().UI_REMOTE_HOSTS if h["id"] != entry["id"]]
         _m().UI_REMOTE_HOSTS.append(entry)
         saved = _m().save_ui_hosts()
+        if not saved:
+            # R26：落盘失败回滚内存（含恢复被覆盖的同 id 旧条目），并如实返回 500。
+            _m().UI_REMOTE_HOSTS[:] = [
+                h for h in _m().UI_REMOTE_HOSTS if h["id"] != entry["id"]]
+            if old is not None:
+                _m().UI_REMOTE_HOSTS.append(old)
         _m().reload_hosts()
     if not saved:
-        _m().log.warning("远程主机 %s 已加入内存但未能写入 %s（检查 DATA_DIR 挂载）", entry["id"], _m().UI_HOSTS_FILE)
+        raise HTTPException(
+            status_code=500,
+            detail="远程主机保存失败（数据目录不可写），请检查 DATA_DIR 挂载",
+        )
     _m().log.info("面板添加远程主机 %s -> %s", entry["id"], entry["base"])
     return {"ok": True, "host": {"id": entry["id"], "name": entry["name"], "base": entry["base"]}}
 
@@ -169,15 +189,25 @@ async def api_hosts_delete(host_id: str, request: Request):
         # 清单 29：删除主机可被管理员纳入高危二次审批（默认不要求）。
         ac.require_approval(request, "hosts.delete", host_id)
     with _m()._STORE_LOCK:
-        before = len(_m().UI_REMOTE_HOSTS)
-        _m().UI_REMOTE_HOSTS[:] = [h for h in _m().UI_REMOTE_HOSTS if h["id"] != host_id]
-        if len(_m().UI_REMOTE_HOSTS) == before:
+        victim_idx = next(
+            (i for i, h in enumerate(_m().UI_REMOTE_HOSTS) if h["id"] == host_id), None)
+        if victim_idx is None:
             raise HTTPException(
                 status_code=400,
                 detail="该主机不是面板添加的（环境变量 REMOTE_HOSTS 配置的主机需在服务端修改）",
             )
-        _m().save_ui_hosts()
+        victim = _m().UI_REMOTE_HOSTS[victim_idx]
+        del _m().UI_REMOTE_HOSTS[victim_idx]
+        saved = _m().save_ui_hosts()
+        if not saved:
+            # R26：落盘失败回滚内存，并如实返回 500。
+            _m().UI_REMOTE_HOSTS.insert(victim_idx, victim)
         _m().reload_hosts()
+    if not saved:
+        raise HTTPException(
+            status_code=500,
+            detail="远程主机删除保存失败（数据目录不可写），请检查 DATA_DIR 挂载",
+        )
     if ac is not None:
         try:
             ac.drop_host_meta(host_id)
@@ -247,6 +277,9 @@ async def api_link_token_create(request: Request):
     with _m()._STORE_LOCK:
         _m().LINK_TOKENS[token] = {"created": int(time.time()), "role": role, "name": name}
         saved = _m().save_link_tokens()
+        if not saved:
+            # R26：落盘失败回滚内存，不让「保存失败却已生效」的令牌继续可用。
+            _m().LINK_TOKENS.pop(token, None)
     if not saved:
         raise HTTPException(
             status_code=500,
@@ -268,6 +301,7 @@ async def api_link_token_revoke(request: Request, token: str = ""):
         raise HTTPException(status_code=401, detail="API 密钥无效或缺失")
     if not token:
         token = str(request.headers.get("x-token") or "").strip()
+    allow_all = False
     if not token:
         try:
             body = await request.json()
@@ -276,14 +310,32 @@ async def api_link_token_revoke(request: Request, token: str = ""):
             raise HTTPException(status_code=400, detail="请求体 JSON 无效") from exc
         if isinstance(body, dict):
             token = str(body.get("token") or "").strip()
+            allow_all = body.get("all") is True
+    if not token and not allow_all:
+        # R26：批量吊销必须显式确认（body {"all": true}），空参数/空 body
+        # 不再静默清空全部令牌——防误操作把所有主机的接入一次性打断。
+        raise HTTPException(
+            status_code=400,
+            detail='吊销单个令牌请带 token；吊销全部需在请求体中显式传 {"all": true}',
+        )
     with _m()._STORE_LOCK:
+        removed = {}
         if token:
             if token not in _m().LINK_TOKENS:
                 raise HTTPException(status_code=404, detail="令牌不存在或已吊销")
-            del _m().LINK_TOKENS[token]
+            removed[token] = _m().LINK_TOKENS.pop(token)
         else:
+            removed = dict(_m().LINK_TOKENS)
             _m().LINK_TOKENS.clear()
-        _m().save_link_tokens()
+        saved = _m().save_link_tokens()
+        if not saved:
+            # R26：落盘失败回滚内存，重启后不会出现「已吊销却复活」。
+            _m().LINK_TOKENS.update(removed)
+    if not saved:
+        raise HTTPException(
+            status_code=500,
+            detail="令牌吊销保存失败（数据目录不可写），请检查 DATA_DIR 挂载",
+        )
     # 不把可关联的令牌前缀写进日志，改记短哈希，便于排障又无法还原/串联令牌。
     digest = hashlib.sha256(str(token).encode("utf-8")).hexdigest()[:8]
     _m().log.info("吊销接入令牌%s（剩余 %d 个）", "全部" if not token else " #" + digest, len(_m().LINK_TOKENS))

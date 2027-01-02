@@ -625,7 +625,12 @@ class LinkTokenRevokeTests(_PatchedMainTest):
         self.assertNotIn("tok-1", APPMain.LINK_TOKENS)
 
     def test_empty_revokes_all(self):
-        self._call(self._req(body={}, headers=self._auth()))
+        # R26：空参数不再静默清空全部，必须显式 {"all": true} 确认。
+        with self.assertRaises(Exception) as ctx:
+            self._call(self._req(body={}, headers=self._auth()))
+        self.assertEqual(getattr(ctx.exception, "status_code", None), 400)
+        self.assertEqual(set(APPMain.LINK_TOKENS), {"tok-1", "tok-2"})
+        self._call(self._req(body={"all": True}, headers=self._auth()))
         self.assertEqual(APPMain.LINK_TOKENS, {})
 
     def test_bad_json_does_not_revoke_all(self):

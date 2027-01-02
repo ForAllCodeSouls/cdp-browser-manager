@@ -16,6 +16,7 @@ import sys
 import tarfile
 import threading
 import time
+import http.client
 import urllib.request
 import uuid
 
@@ -2629,6 +2630,82 @@ def to_view(item: dict, request: Request) -> dict:
     return data
 
 
+class _RemoteSSRF:
+    """远端请求作用域（挂在 urllib.request 单例上，跨 main 双实例共享）。
+
+    部分测试以 `import main` 再加载一份 main 实例，全局 opener 里的连接类
+    可能来自另一份实例——作用域标记与策略模块都从共享上下文取，保证
+    「谁发起远端请求，连接期校验就用谁实例的策略」。非 _remote_open 发起的
+    urlopen（本机健康探测、watchdog 等）不启用连接期校验，行为与旧版一致。
+    """
+
+    def __init__(self):
+        self.on = False
+        self.mod = None
+
+
+def _remote_ssrf_ctx():
+    ctx = getattr(urllib.request, "_cdmp_remote_ssrf", None)
+    if ctx is None:
+        ctx = _RemoteSSRF()
+        urllib.request._cdmp_remote_ssrf = ctx
+    return ctx
+
+
+def _assert_peer_ip_ok(sock) -> None:
+    """连接建立后、发送请求前校验真实对端 IP（R26）。
+
+    旧的 R3-07② 校验发生在响应返回之后——请求头（含 X-API-Key）已经发出，
+    恶意 DNS rebinding 仍可截获本机密钥。改为在 TCP 连接成功后立刻检查，
+    命中禁区直接断开并抛错，密钥一个字节都不会发出。仅对 _remote_open
+    发起的请求生效；取不到对端（测试桩/非 TCP 流）时跳过。
+    """
+    ctx = getattr(urllib.request, "_cdmp_remote_ssrf", None)
+    mod = getattr(ctx, "mod", None) if ctx is not None and getattr(ctx, "on", False) else None
+    if mod is None:
+        return
+    import ipaddress as _ip
+    try:
+        peer = sock.getpeername()
+        ip = peer[0] if isinstance(peer, (tuple, list)) and peer else ""
+        if not isinstance(ip, str) or not ip:
+            return
+        _ip.ip_address(ip)  # 非法/桩对象直接跳过
+    except Exception:
+        return
+    cls = mod._remote_addr_class(ip)
+    if (cls == "bad" or cls == "linklocal"
+            or (cls == "loopback" and not mod._REMOTE_HOSTS_ALLOW_LOOPBACK)
+            or (cls == "private" and mod._REMOTE_HOSTS_DENY_PRIVATE)):
+        try:
+            sock.close()
+        except Exception:
+            pass
+        raise RuntimeError("SSRF 防护拒绝连接对端 IP: " + str(ip))
+
+
+class _RemoteHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        super().connect()
+        _assert_peer_ip_ok(self.sock)
+
+
+class _RemoteHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        super().connect()
+        _assert_peer_ip_ok(self.sock)
+
+
+class _SSRFHTTPHandler(urllib.request.HTTPHandler):
+    def do_open(self, http_class, req, **http_conn_args):
+        return super().do_open(_RemoteHTTPConnection, req, **http_conn_args)
+
+
+class _SSRFHTTPSHandler(urllib.request.HTTPSHandler):
+    def do_open(self, http_class, req, **http_conn_args):
+        return super().do_open(_RemoteHTTPSConnection, req, **http_conn_args)
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """禁用 urllib 自动跟随重定向：3xx 交给 _remote_open 手动处理，逐跳过 SSRF 校验。
 
@@ -2641,7 +2718,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-urllib.request.install_opener(urllib.request.build_opener(_NoRedirect()))
+urllib.request.install_opener(urllib.request.build_opener(
+    _NoRedirect(), _SSRFHTTPHandler(), _SSRFHTTPSHandler()))
 
 
 def _response_peer_ip(resp) -> str:
@@ -2687,6 +2765,9 @@ def _remote_open(url: str, headers=None, data=None, method: str = "GET",
         if not _remote_url_allowed(cur, dns_fail_open=False):
             raise RuntimeError("SSRF 防护拒绝目标: " + str(cur)[:200])
         req = urllib.request.Request(cur, data=body, headers=headers or {}, method=m)
+        ctx = _remote_ssrf_ctx()
+        prev_mod = ctx.mod
+        ctx.on, ctx.mod = True, sys.modules[__name__]
         try:
             resp = urllib.request.urlopen(req, timeout=timeout)
         except urllib.error.HTTPError as e:
@@ -2700,6 +2781,8 @@ def _remote_open(url: str, headers=None, data=None, method: str = "GET",
             if e.code == 303 or (e.code in (301, 302) and m.upper() == "POST"):
                 m, body = "GET", None
             continue
+        finally:
+            ctx.on, ctx.mod = False, prev_mod
         # R3-07②：连接建立后取真实对端 IP 再分类，防 DNS rebinding / TOCTOU
         # （校验时解析与实际连接不是同一次 DNS）。命中环回/链路本地/bad 即拒绝。
         peer_ip = _response_peer_ip(resp)
@@ -2741,6 +2824,10 @@ def remote_request(host: dict, path: str, method: str = "GET", payload=None,
 def remote_view(host: dict, item: dict, request: Request) -> dict:
     """改写远端实例的代理地址，使全部走本机 /remote/<host_id>/ 前缀。"""
     data = dict(item)
+    # R26：整包复制可能带出凭据类字段（远端连接串里的 key 等），序列化给
+    # 浏览器前剥掉；直连地址等旧字段按兼容承诺保留。
+    for _k in ("key", "token", "password", "secret"):
+        data.pop(_k, None)
     prefix = "/remote/" + host["id"]
     base = external_base(request).rstrip("/") + prefix
     hostpart = host_for_url(host_from_base(external_base(request)))
@@ -5172,6 +5259,9 @@ def rewrite_cdp_ws_urls(text: str, request: Request, port: int, prefix: str = ""
 # 浏览器只与本机面板通信；/remote/<host_id>/<原路径> 由本机转发到远端 manager。
 # 远端密钥放在服务端配置里，绝不出现在页面或 URL 中。
 
+# R26：代理转发请求体的内存上限（默认 32MB，可用环境变量调整）。
+_REMOTE_PROXY_BODY_MAX = int(os.environ.get("REMOTE_PROXY_BODY_MAX", str(32 * 1024 * 1024)))
+
 
 @app.api_route(
     "/remote/{host_id}/{rest:path}",
@@ -5181,7 +5271,13 @@ async def remote_http_proxy(host_id: str, rest: str, request: Request):
     host = get_remote(host_id)
     if not host:
         raise HTTPException(status_code=404, detail=f"未知主机: {host_id}")
-    path = rest
+    # R26：保留原始路径编码（%2F、%3F 等不解码），避免路径里编码的 ?/#
+    # 被解码后破坏 URL 结构；查询串单独过滤本机凭据后再拼接。
+    raw_path = request.scope.get("raw_path") or b""
+    if isinstance(raw_path, bytes):
+        raw_path = raw_path.decode("utf-8", "replace")
+    prefix = f"/remote/{host_id}/"
+    path = raw_path[len(prefix):] if raw_path.startswith(prefix) else rest
     if request.url.query:
         # 本机鉴权用的 ticket/key 只在本机中间件消费，绝不转发给远端主机
         # （远端用服务端配置的 X-API-Key 鉴权），避免本机凭据泄漏。
@@ -5190,7 +5286,15 @@ async def remote_http_proxy(host_id: str, rest: str, request: Request):
                    if k.lower() not in ("key", "ticket")]
         if safe_qs:
             path += "?" + urlencode(safe_qs)
-    body = await request.body()
+    # R26：请求体读入内存前设上限，超限直接 413，防止大包撑爆内存。
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > _REMOTE_PROXY_BODY_MAX:
+            raise HTTPException(
+                status_code=413,
+                detail="请求体超过代理上限（%d MB）" % (_REMOTE_PROXY_BODY_MAX // (1024 * 1024)),
+            )
 
     def do():
         import urllib.error
@@ -5313,68 +5417,93 @@ async def remote_ws_proxy(websocket: WebSocket, host_id: str, rest: str):
     if host.get("key"):
         headers.append(f"X-API-Key: {host['key']}")
 
-    # 透传浏览器请求的子协议（noVNC 的 binary）：回显给浏览器，并请求上游。
-    # 否则远端 VNC 会因协商失败停在 Connecting。CDP 等文本通道无子协议，None 即可。
+    # 透传浏览器请求的子协议（noVNC 的 binary）：R26 改为先与上游握手，
+    # 用上游实际协商的结果回显浏览器——旧实现握手前就按候选第一个确认，
+    # 上游拒绝该协议时浏览器与上游各说各话，VNC 卡在 Connecting。
     requested = ws_requested_subprotocols(websocket.headers)
-    subprotocol = requested[0] if requested else None
-    await websocket.accept(subprotocol=subprotocol)
     upstream = None
     pump_thread = None
     stop = threading.Event()
     loop = asyncio.get_running_loop()
+    # R26：上游接收线程退出时置位，主循环据此断开，避免上游已死、
+    # 浏览器静默时会话永不关闭。
+    upstream_dead = loop.create_future()
 
     def pump():
-        while not stop.is_set():
-            try:
-                raw = upstream.recv()
-            except Exception as e:
-                # 远端 DevTools / VNC 都可能长时间静默；读超时不能当断连。
-                if ws_is_idle_timeout(e):
+        try:
+            while not stop.is_set():
+                try:
+                    raw = upstream.recv()
+                except Exception as e:
+                    # 远端 DevTools / VNC 都可能长时间静默；读超时不能当断连。
+                    if ws_is_idle_timeout(e):
+                        continue
+                    break
+                if raw is None:
                     continue
-                break
-            if raw is None:
-                continue
-            try:
-                coro = (
-                    websocket.send_bytes(raw) if isinstance(raw, (bytes, bytearray))
-                    else websocket.send_text(raw)
-                )
-                asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=3)
-            except Exception:
-                break
+                try:
+                    coro = (
+                        websocket.send_bytes(raw) if isinstance(raw, (bytes, bytearray))
+                        else websocket.send_text(raw)
+                    )
+                    asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=3)
+                except Exception:
+                    break
+        finally:
+            if not upstream_dead.done():
+                loop.call_soon_threadsafe(upstream_dead.set_result, True)
 
     try:
         upstream_opts = dict(timeout=10, header=headers, suppress_origin=True)
-        if subprotocol:
-            upstream_opts["subprotocols"] = [subprotocol]
+        if requested:
+            # 把完整候选列表交给上游协商，而不是替上游挑第一个。
+            upstream_opts["subprotocols"] = list(requested)
         # 同步阻塞建连（最长 10s）放线程池，避免冻结事件循环。
         upstream = await run_in_threadpool(
             lambda: ws_client.create_connection(url, **upstream_opts))
         upstream.settimeout(1)
+        negotiated = getattr(upstream, "subprotocol", None) or None
+        await websocket.accept(subprotocol=negotiated)
         pump_thread = ws_pump_start(pump, "remote-ws-pump")
-        while True:
-            try:
-                msg = await websocket.receive()
-            except Exception:
-                break
-            if msg.get("type") == "websocket.disconnect":
-                break
-            payload = msg.get("bytes") if msg.get("bytes") is not None else msg.get("text")
-            if payload is None:
-                continue
-            # 与 noVNC 代理同理：二进制帧必须显式 BINARY opcode，否则上游按
-            # 文本帧拒绝。CDP 的 JSON 命令是文本帧，保持默认 TEXT 即可。
-            try:
-                if isinstance(payload, (bytes, bytearray)):
-                    await run_in_threadpool(
-                        upstream.send, payload, ws_client.ABNF.OPCODE_BINARY
-                    )
-                else:
-                    await run_in_threadpool(upstream.send, payload)
-            except Exception:
-                break
+        dead_task = asyncio.ensure_future(upstream_dead)
+        recv_task = None
+        try:
+            while True:
+                recv_task = asyncio.ensure_future(websocket.receive())
+                done, pending = await asyncio.wait(
+                    {recv_task, dead_task}, return_when=asyncio.FIRST_COMPLETED)
+                if recv_task in pending:
+                    # 上游已断：取消挂起的 receive 并结束会话。
+                    recv_task.cancel()
+                    break
+                try:
+                    msg = recv_task.result()
+                except Exception:
+                    break
+                if msg.get("type") == "websocket.disconnect":
+                    break
+                payload = msg.get("bytes") if msg.get("bytes") is not None else msg.get("text")
+                if payload is None:
+                    continue
+                # 与 noVNC 代理同理：二进制帧必须显式 BINARY opcode，否则上游按
+                # 文本帧拒绝。CDP 的 JSON 命令是文本帧，保持默认 TEXT 即可。
+                try:
+                    if isinstance(payload, (bytes, bytearray)):
+                        await run_in_threadpool(
+                            upstream.send, payload, ws_client.ABNF.OPCODE_BINARY
+                        )
+                    else:
+                        await run_in_threadpool(upstream.send, payload)
+                except Exception:
+                    break
+        finally:
+            if not dead_task.done():
+                dead_task.cancel()
+            if recv_task is not None and not recv_task.done():
+                recv_task.cancel()
     except Exception as e:
         try:
+            await websocket.accept()
             await websocket.send_json({"error": str(e)[:200]})
         except Exception:
             pass

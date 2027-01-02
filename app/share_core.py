@@ -83,9 +83,14 @@ async def api_share_update(request: Request):
         before = dict(state)
         before["sids"] = list(state["sids"])
         now = time.time()
+        # R26：白名单扩大（加入新实例）时轮换令牌——旧链接不自动获得
+        # 新增实例的观看权限，管理员需把新链接重新发给观看者。
+        expanded = bool(sids) and sids is not None and set(sids) - set(state["sids"])
         # 已过期的旧链接不静默复活：续期时也换发新令牌。
-        if not state["token"] or state["expires"] <= now:
+        if not state["token"] or state["expires"] <= now or expanded:
             state["token"] = secrets.token_hex(24)
+            if expanded:
+                _m().log.info("分享白名单扩大，轮换分享令牌（旧链接立即失效）")
         if sids is not None:
             state["sids"] = sids
         state["ttl"] = ttl
