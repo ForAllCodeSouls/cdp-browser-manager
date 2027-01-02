@@ -12,6 +12,7 @@ CDP 调用序列与可用的控制台事件打包为一份只读取证快照；�
 
 import collections
 import json
+import math
 import os
 import random
 import re
@@ -180,6 +181,24 @@ def _summary(pack: dict) -> dict:
     return {k: pack.get(k) for k in keys if k in pack}
 
 
+def _finite_num(value, default: float = 0.0) -> float:
+    """宽松数值解析：脏数据（非数字/NaN/Inf）回落默认值，绝不抛异常。"""
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return default
+    return n if math.isfinite(n) else default
+
+
+def _pack_ok(data, fid: str = None) -> bool:
+    """取证包结构校验：必须为 dict，且 id 与文件名一致（避免读到伪造/串号文件）。"""
+    if not isinstance(data, dict):
+        return False
+    if fid is not None and data.get("id") != fid:
+        return False
+    return isinstance(data.get("id"), str) and _valid_id(data.get("id"))
+
+
 def list_packs() -> list:
     """列出所有取证包摘要，按创建时间倒序；坏文件跳过。"""
     try:
@@ -191,16 +210,19 @@ def list_packs() -> list:
         if not _valid_id(p.stem):
             continue
         data = _read_json(p)
-        if data and data.get("id") == p.stem:
+        if _pack_ok(data, p.stem):
             packs.append(_summary(data))
-    packs.sort(key=lambda x: float(x.get("created") or 0), reverse=True)
+    # 脏 created（字符串/NaN）会让排序整体抛 ValueError：统一走有限数值解析。
+    packs.sort(key=lambda x: _finite_num(x.get("created")), reverse=True)
     return packs
 
 
 def get_pack(fid: str):
     if not _valid_id(fid):
         return None
-    return _read_json(_pack_path(fid))
+    data = _read_json(_pack_path(fid))
+    # 与 list_packs 同口径：id 与文件名不一致的包视为无效，不提供读取/下载。
+    return data if _pack_ok(data, fid) else None
 
 
 def delete_pack(fid: str) -> bool:
@@ -208,8 +230,12 @@ def delete_pack(fid: str) -> bool:
         return False
     with _DIR_LOCK:
         try:
-            _pack_path(fid).unlink(missing_ok=True)
+            # 不用 missing_ok：并发删除时只有真正删掉文件的那一次返回 True，
+            # 另一次得到 FileNotFoundError → False，接口据此返回 404 而不是双成功。
+            _pack_path(fid).unlink()
             return True
+        except FileNotFoundError:
+            return False
         except Exception:
             return False
 
@@ -227,15 +253,17 @@ def _enforce_retention() -> list:
             if not _valid_id(p.stem):
                 continue
             data = _read_json(p)
-            if data and data.get("id") == p.stem:
+            if _pack_ok(data, p.stem):
                 try:
                     size = p.stat().st_size
                 except OSError:
                     size = len(json.dumps(data, ensure_ascii=False).encode("utf-8"))
-                try:
-                    created = float(data.get("created") or 0)
-                except (TypeError, ValueError):
-                    created = p.stat().st_mtime
+                created = _finite_num(data.get("created"), 0.0)
+                if created <= 0:
+                    try:
+                        created = p.stat().st_mtime
+                    except OSError:
+                        created = 0.0
                 items.append((created, size, p))
         items.sort(key=lambda x: x[0])
         now = time.time()
@@ -325,16 +353,17 @@ def _collect_audit(now: float, window: float, sids: list) -> list:
         return []
     mask = _mask_text
     min_ts = now - window
+    max_ts = now + 5.0  # 容忍轻微时钟偏差；远超当前时间的脏行不混入本次窗口
     out = []
     for row in reversed(rows[-2000:]):
         if not isinstance(row, dict):
             continue
-        try:
-            ts = float(row.get("ts") or 0)
-        except (TypeError, ValueError):
+        ts = _finite_num(row.get("ts"), -1.0)
+        if ts < 0:
             continue
-        if ts < min_ts:
-            break
+        # 审计日志可能乱序追加：遇到旧行不能 break（会漏掉更早的有效行），逐行跳过。
+        if ts < min_ts or ts > max_ts:
+            continue
         if sids and str(row.get("sid") or "") not in sids:
             continue
         out.append({
@@ -351,10 +380,11 @@ def _collect_audit(now: float, window: float, sids: list) -> list:
 
 def _collect_cdp_calls(now: float, window: float, sids: list) -> list:
     min_ts = now - window
+    max_ts = now + 5.0
     with _CALLS_LOCK:
         snapshot = list(CDP_CALLS)
     return [dict(x) for x in reversed(snapshot)
-            if float(x.get("ts") or 0) >= min_ts
+            if min_ts <= _finite_num(x.get("ts"), -1.0) <= max_ts
             and (not sids or x.get("sid") in sids)][:MAX_AUDIT]
 
 
@@ -387,13 +417,15 @@ def _collect_console(now: float, window: float, tids: list) -> list:
                         continue
                     params = msg.get("params") or {}
                     ts = params.get("timestamp")
-                    try:
-                        ts = float(ts) if ts is not None else now
-                    except (TypeError, ValueError):
+                    if ts is None:
                         ts = now
+                    else:
+                        ts = _finite_num(ts, float("nan"))
+                        if not math.isfinite(ts):
+                            ts = now
                     if ts < 1e9:
                         ts = now - (mono_now - ts)
-                    if ts < min_ts:
+                    if ts < min_ts or ts > now + 5.0:
                         continue
                     out.append({
                         "ts": ts,
@@ -493,8 +525,17 @@ def capture(level: str = "incident", reason: str = "manual", title: str = "",
     text = json.dumps(pack, ensure_ascii=False, separators=(",", ":"))
     pack["bytes"] = len(text.encode("utf-8"))
     text = json.dumps(pack, ensure_ascii=False, separators=(",", ":"))
+    # 单包本身就超过总字节预算：写下去也会被紧随其后的淘汰逻辑立刻删掉，
+    # 与其返回一个「不存在的包」，不如不写并明确返回 None（调用方按未落盘处理）。
+    if MAX_BYTES > 0 and pack["bytes"] > MAX_BYTES:
+        _m().log.warning("取证包 %s 体积 %d 字节超过保留上限 %d，未落盘",
+                         pack["id"], pack["bytes"], MAX_BYTES)
+        return None
     _atomic_write(_pack_path(pack["id"]), text)
     removed = _enforce_retention()
+    if not _pack_path(pack["id"]).exists():
+        _m().log.warning("取证包 %s 写入后未能保留（保留策略）", pack["id"])
+        return None
     try:
         _m().audit("forensics.capture", sid=sids[0] if sids else "",
                    detail="%s %s req=%d bytes=%d" % (level, pack["reason"], len(records), pack["bytes"]))
@@ -546,8 +587,14 @@ def register(app):
             window = body.get("window_sec")
             if window is not None:
                 window = float(window)
+                if not math.isfinite(window):
+                    raise ValueError("window_sec 必须是有限数字")
         except (TypeError, ValueError):
             raise HTTPException(status_code=400, detail="window_sec 必须是数字")
+        raw_bodies = body.get("include_bodies", False)
+        # 严格布尔：字符串 "false"/"0" 曾因 bool() 真值被当成开启内联正文。
+        if not isinstance(raw_bodies, bool):
+            raise HTTPException(status_code=400, detail="include_bodies 必须是布尔值")
         pack = await run_in_threadpool(
             capture,
             level=level,
@@ -559,11 +606,11 @@ def register(app):
             sids=body.get("sids"),
             tids=body.get("tids"),
             window_sec=window,
-            include_bodies=bool(body.get("include_bodies")),
+            include_bodies=raw_bodies,
         )
         if pack is None:
-            return {"ok": True, "sampled_out": True, "pack": None}
-        return {"ok": True, "pack": pack}
+            return {"ok": True, "sampled_out": level == "sample", "stored": False, "pack": None}
+        return {"ok": True, "stored": True, "pack": pack}
 
     @app.get("/api/forensics/{fid}")
     async def api_forensics_get(fid: str):

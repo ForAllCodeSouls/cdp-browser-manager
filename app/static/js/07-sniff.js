@@ -84,6 +84,8 @@
             // 服务端可能发送 null 或非对象帧，直接读 m.type 会抛 TypeError 中断消息处理。
             if (m === null || typeof m !== "object") return;
             if (m.type === "snapshot") {
+                // 离线查看快照期间不被实时快照（如断线重连后的全量快照）覆盖
+                if (snapMode) return;
                 lastSnapshot = m.data || {};
                 filters = lastSnapshot.filters || filters;
                 applySnapshot(lastSnapshot);
@@ -96,10 +98,11 @@
                     wsFrames.unshift(m.data); wsTotal += 1; renderWsFrames();
                 }
             } else if (m.type === "cleared") {
+                if (snapMode) return;  // 离线快照不因实时缓冲被清空而消失
                 allRows = []; hiddenSeqs.clear(); render();
             } else if (m.type === "filters") {
                 filters = (m.data && m.data.filters) || filters;
-                refreshFromServer();
+                if (!snapMode) refreshFromServer();
             }
         };
         ws.onclose = function () { scheduleReconnect(); };
@@ -287,6 +290,10 @@
         const shown = allRows.filter(function (r) { return filterLocal(r, p); });
         const tbody = $("reqBody");
         const rowHtml = function (r) {
+            // seq 必须是有限数字才拼进属性与内联 onclick，杜绝脏数据注入 HTML/脚本。
+            const seqOk = sniffNum(r && r.seq, null);
+            if (seqOk === null) return "";
+            const seq = String(seqOk);
             const st = r.status || (r.failed ? "×" : "…");
             const sc = st >= 500 ? "st-5" : st >= 400 ? "st-4" : st >= 300 ? "st-3" : st >= 200 ? "st-2" : "";
             const sz = r.size ? fmtSize(r.size) : "—";
@@ -294,7 +301,7 @@
             const tg = tagMap[String(r.seq)] || {};
             const origin = r.origin && r.origin !== "page"
                 ? '<span class="src-badge" title="' + esc(r.frame_url || r.origin) + '">' + esc(r.origin) + "</span>" : "";
-            return '<tr data-seq="' + r.seq + '" class="' + (r.seq === selectedSeq ? "sel" : "") + '" onclick="window.__sniff.select(' + r.seq + ')">' +
+            return '<tr data-seq="' + seq + '" class="' + (seqOk === selectedSeq ? "sel" : "") + '" onclick="window.__sniff.select(' + seq + ')">' +
                 '<td class="t" title="' + esc(new Date(r.ts).toLocaleTimeString()) + '">' + esc(hhmmss(r.ts)) + "</td>" +
                 '<td class="ins" title="' + esc(r.inst) + '">' + esc(r.inst || "—") + "</td>" +
                 '<td class="tabx" title="' + esc(r.tab_title || r.tab_url) + '">' + esc(r.tab_title || (r.tab_url || "").slice(0, 30)) + "</td>" +
@@ -491,26 +498,37 @@
             return '<span class="tag"><input type="checkbox" class="ht" value="' + t + '"' + (on ? " checked" : "") + '><b>' + t + "</b></span>";
         }).join("");
     }
+    // 过滤规则写入串行队列：整表保存与脱敏开关即时保存共用，防止两者并发提交整份
+    // 配置、后到者用旧表单/旧内存值把对方刚写入的字段覆盖掉。
+    let filterWriteChain = Promise.resolve();
+    function queueFilterWrite(task) {
+        const run = filterWriteChain.then(task, task);
+        filterWriteChain = run.then(function () {}, function () {});
+        return run;
+    }
     async function saveFilters() {
         const btn = $("btnSaveFilter");
         if (btn && btn.disabled) return;
-        const f = {
-            hide_types: Array.prototype.slice.call(document.querySelectorAll(".ht:checked")).map(function (x) { return x.value; }),
-            hide_status: parseList($("hideStatus").value),
-            hide_keywords: parseList($("hideKw").value),
-            hide_regex: $("hideRegex").value.trim(),
-            only_keywords: parseList($("onlyKw").value),
-            redact_headers: $("fRedact") ? !!$("fRedact").checked : true,
-        };
         const old = btn ? btn.textContent : "";
         if (btn) { btn.disabled = true; btn.textContent = tr("保存中…"); }
         try {
-            const d = await api("/api/sniff/filters", { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()), body: JSON.stringify({ filters: f }) });
-            if (d && d.filters) { filters = d.filters; fillFilterInputs(); }
-            else { filters = Object.assign({}, filters, f); }
-            await refreshFromServer();
-            $("filterBox").style.display = "none";
-            toast(tr("过滤规则已保存"), "ok");
+            // 与脱敏开关的即时保存串行执行，表单在真正写入时才读取，避免两边各提交整份配置互相覆盖。
+            await queueFilterWrite(async function () {
+                const f = {
+                    hide_types: Array.prototype.slice.call(document.querySelectorAll(".ht:checked")).map(function (x) { return x.value; }),
+                    hide_status: parseList($("hideStatus").value),
+                    hide_keywords: parseList($("hideKw").value),
+                    hide_regex: $("hideRegex").value.trim(),
+                    only_keywords: parseList($("onlyKw").value),
+                    redact_headers: $("fRedact") ? !!$("fRedact").checked : true,
+                };
+                const d = await api("/api/sniff/filters", { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()), body: JSON.stringify({ filters: f }) });
+                if (d && d.filters) { filters = d.filters; fillFilterInputs(); }
+                else { filters = Object.assign({}, filters, f); }
+                await refreshFromServer();
+                $("filterBox").style.display = "none";
+                toast(tr("过滤规则已保存"), "ok");
+            });
         } catch (e) {
             toast(tr("保存过滤规则失败: ") + errT(e), "error");
         } finally {
@@ -527,13 +545,16 @@
     }
 
     // ---------- 服务端查询（用于过滤规则变更后重新取带统计的数据） ----------
+    let refreshSeq = 0;   // 查询代次：后发先至的旧响应不得覆盖新结果
     async function refreshFromServer() {
+        const mySeq = ++refreshSeq;
         snapMode = null; // 主动刷新退出快照离线模式
         const p = clientParams();
         const qs = new URLSearchParams();
         Object.keys(p).forEach(function (k) { if (p[k] !== "" && p[k] != null) qs.set(k, p[k]); });
         try {
             const d = await api("/api/sniff/rows?" + qs.toString(), {}, 15000);
+            if (mySeq !== refreshSeq) return;  // 期间又发起了更新的查询，丢弃这次旧响应
             lastSnapshot = d;
             allRows = Array.isArray(d.rows) ? d.rows.slice(0, limit + 400) : [];
             hiddenSeqs.clear(); // 以服务端数据为新基线，实时计数重新累积
@@ -542,6 +563,7 @@
             serverTotal = d.total || 0;
             buildFilterOptions(); render(); renderStats(); renderPager();
         } catch (e) {
+            if (mySeq !== refreshSeq) return;
             // 静默失败会让用户误以为筛选没生效：限频提示（5 秒内只弹一次），不打断重试
             const now = Date.now();
             if (now - errToastAt > 5000) {
@@ -559,17 +581,20 @@
         const want = !!cb.checked;
         redactBusy = true; cb.disabled = true;
         try {
-            const next = Object.assign({}, filters, { redact_headers: want });
-            const d = await api("/api/sniff/filters", {
-                method: "POST",
-                headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
-                body: JSON.stringify({ filters: next }),
+            // 排队执行；真正发请求时才取当前 filters，避免拿着旧快照把刚保存的规则覆盖回去。
+            await queueFilterWrite(async function () {
+                const next = Object.assign({}, filters, { redact_headers: want });
+                const d = await api("/api/sniff/filters", {
+                    method: "POST",
+                    headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+                    body: JSON.stringify({ filters: next }),
+                });
+                filters = Object.assign({}, next, (d && d.filters) || {});
+                cb.checked = filters.redact_headers !== false;
+                await refreshFromServer();
+                if (filters.redact_headers !== false) toast(tr("已开启敏感头脱敏"), "ok");
+                else toast(tr("已关闭脱敏：界面将显示原始 Cookie / Authorization，截图与分享前请留意"), "warn");
             });
-            filters = Object.assign({}, next, (d && d.filters) || {});
-            cb.checked = filters.redact_headers !== false;
-            await refreshFromServer();
-            if (filters.redact_headers !== false) toast(tr("已开启敏感头脱敏"), "ok");
-            else toast(tr("已关闭脱敏：界面将显示原始 Cookie / Authorization，截图与分享前请留意"), "warn");
         } catch (e) {
             cb.checked = !want; // 回滚到实际生效的旧值
             toast(tr("保存脱敏设置失败: ") + errT(e), "error");
@@ -644,6 +669,13 @@
             if (btn) { btn.disabled = false; btn.textContent = old; }
         }
     }
+    // CSV 单元格：防公式注入（= + - @ 制表符/回车开头会被表格软件当公式执行）
+    // 先加前导单引号使其按纯文本处理，再按 RFC 4180 双引号转义。
+    function csvCell(v) {
+        let s = String(v == null ? "" : v);
+        if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+        return '"' + s.replace(/"/g, '""') + '"';
+    }
     function exportCsv() {
         const p = clientParams();
         const shown = allRows.filter(function (r) { return filterLocal(r, p); });
@@ -652,7 +684,7 @@
         const lines = shown.map(function (r) {
             return cols.map(function (c) {
                 let v = r[c]; if (c === "ts") v = new Date(r.ts).toISOString();
-                return '"' + String(v == null ? "" : v).replace(/"/g, '""') + '"';
+                return csvCell(v);
             }).join(",");
         });
         const blob = new Blob(["\ufeff" + head + "\n" + lines.join("\n")], { type: "text/csv;charset=utf-8" });
@@ -875,6 +907,9 @@
     }
     async function replaySelected() {
         if (!selectedSeq) { toast(tr("请先选中一条请求"), "warn"); return; }
+        // 离线快照里的请求是历史数据，服务端实时缓冲里可能已不存在同 seq 的记录：
+        // 重放会打到别的请求上，因此快照模式下禁用重放并明确提示。
+        if (snapMode) { toast(tr("当前为离线快照，不能重放请求；请先点筛选刷新回到实时数据"), "warn"); return; }
         const b = $("btnReplay");
         if (b && b.disabled) return;
         if (b) b.disabled = true;
@@ -1026,6 +1061,7 @@
             rows.forEach(function (r) {
                 if (r.tag || r.note || r.star) tagMap[String(r.seq)] = { tag: r.tag || "", note: r.note || "", star: !!r.star, updated: 0 };
             });
+            refreshSeq += 1;  // 作废进行中的实时查询，避免其回包覆盖刚加载的快照
             snapMode = { id: d.id, name: d.name || d.id };
             allRows = rows;
             hiddenSeqs.clear();

@@ -251,12 +251,11 @@ def _save_filters(filters: dict) -> dict:
     if "redact_headers" in filters:
         rv = filters.get("redact_headers")
         clean["redact_headers"] = not (rv is False or rv in (0, "0", "false", "False"))
+    # 先落盘、成功后才更新内存：写盘失败时内存与磁盘保持一致，并把错误抛给调用方
+    # （路由返回 500 + 前端提示），而不是内存生效、重启后规则又丢失。
     with _FILTERS_LOCK:
+        _m()._save_json(_filter_path(), clean)
         _FILTERS = clean
-        try:
-            _m()._save_json(_filter_path(), clean)
-        except Exception:
-            pass
     return dict(clean)
 
 
@@ -450,12 +449,15 @@ def _compute_timings(timing) -> dict:
         ssl = max(0.0, ssl_e - ssl_s) if ssl_s >= 0 and ssl_e >= 0 else 0.0
         send = max(0.0, snd_e - snd_s) if snd_s >= 0 and snd_e >= 0 else 0.0
         base = snd_e if snd_e >= 0 else (con_e if con_e >= 0 else 0.0)
-        wait = max(0.0, recv_h - base) if recv_h > 0 else 0.0
+        # 首字节（TTFB）以「响应头开始到达」为准；老数据没有该字段时退回 receiveHeadersEnd。
+        recv_s = num("receiveHeadersStart", -1)
+        ttfb_raw = recv_s if 0 < recv_s <= recv_h else recv_h
+        wait = max(0.0, ttfb_raw - base) if ttfb_raw > 0 else 0.0
         total = max(recv_h, dns + connect + send + wait)
         def rd(v):
             return round(min(v, 3600000.0), 1)
         out = {"dns": rd(dns), "connect": rd(connect), "ssl": rd(ssl), "send": rd(send),
-               "wait": rd(wait), "receive": 0.0, "ttfb": rd(recv_h), "total": rd(total)}
+               "wait": rd(wait), "receive": 0.0, "ttfb": rd(ttfb_raw), "total": rd(total)}
         if req_t <= 0:
             out.pop("total", None)
         return out
@@ -465,11 +467,12 @@ def _compute_timings(timing) -> dict:
 
 def _on_response(sid, tid, params):
     resp = params.get("response") or {}
-    rec = _find_pending(sid, tid, params)
-    if rec is None:
-        return None
+    key = (sid, tid, str(params.get("requestId") or ""))
     timings = _compute_timings(resp.get("timing"))
     with _RECORD_LOCK:
+        rec = _PENDING.get(key)
+        if rec is None:
+            return None
         rec["status"] = int(resp.get("status") or 0)
         rec["status_text"] = str(resp.get("statusText") or "")[:80]
         rec["mime"] = str(resp.get("mimeType") or "")[:120]
@@ -483,10 +486,11 @@ def _on_response(sid, tid, params):
 
 
 def _on_finished(sid, tid, params):
-    rec = _find_pending(sid, tid, params)
-    if rec is None:
-        return None
+    key = (sid, tid, str(params.get("requestId") or ""))
     with _RECORD_LOCK:
+        rec = _PENDING.get(key)
+        if rec is None:
+            return None
         enc = params.get("encodedDataLength")
         if enc is not None:
             rec["size"] = int(enc) or rec.get("size", 0)
@@ -506,12 +510,13 @@ def _on_finished(sid, tid, params):
 
 
 def _on_failed(sid, tid, params):
-    rec = _find_pending(sid, tid, params)
-    if rec is None:
-        return None
+    key = (sid, tid, str(params.get("requestId") or ""))
     with _RECORD_LOCK:
+        rec = _PENDING.get(key)
+        if rec is None:
+            return None
         rec["failed"] = str(params.get("errorText") or "error")[:200]
-        _PENDING.pop((sid, tid, str(params.get("requestId") or "")), None)
+        _PENDING.pop(key, None)
     return rec
 
 
@@ -552,7 +557,9 @@ def _ws_public(frame: dict) -> dict:
 def _ws_append(sid, tid, rid, direction, payload, opcode="", error=""):
     text = str(payload if payload is not None else "")
     truncated = len(text) > WS_PAYLOAD_MAX
-    shown = _mask_ws_payload(text[:WS_PAYLOAD_MAX])
+    # 先脱敏再截断：先截断会把落在边界上的密钥 JSON 字符串截成残片，
+    # 脱敏正则因缺少闭合引号匹配不到，反而把密钥前缀泄漏出去。
+    shown = _mask_ws_payload(text)[:WS_PAYLOAD_MAX]
     with _WS_FRAMES_LOCK:
         _WS_SEQ[0] += 1
         frame = {"seq": _WS_SEQ[0], "ts": _now_ms(), "sid": sid, "tid": tid, "rid": rid,
@@ -574,7 +581,7 @@ def _ws_conn_put(sid, tid, rid, **kw):
         while len(_WS_CONN) > 300:
             _WS_CONN.popitem(last=False)
         if "closed" in kw:
-            info["closed"] = True
+            info["closed"] = bool(kw["closed"])
 
 
 def ws_frames(q: dict | None = None) -> dict:
@@ -1690,7 +1697,8 @@ def _inline_har_bodies(pairs, body_max: int) -> dict:
     counts = {"inlined": 0, "truncated": 0, "skipped": 0, "unavailable": 0,
               "budget": 0, "limit": 0, "timeout": 0, "chars": 0}
     budget_left = HAR_BODY_BUDGET
-    deadline = time.time() + HAR_BODY_TIME
+    # 单调时钟：系统时间被调整时不会让截止时间失真或倒退。
+    deadline = time.monotonic() + HAR_BODY_TIME
     calls = 0
     for entry, rec in pairs:
         reason = _har_skip_body(rec)
@@ -1706,13 +1714,15 @@ def _inline_har_bodies(pairs, body_max: int) -> dict:
             entry["_body"] = "limit"
             counts["limit"] += 1
             continue
-        remain = deadline - time.time()
+        remain = deadline - time.monotonic()
         if remain <= 0:
             entry["_body"] = "timeout"
             counts["timeout"] += 1
             continue
         calls += 1
-        timeout = max(0.5, min(5.0, remain))
+        # 每次调用都按当前剩余时间重算超时，不再给下限抬升（旧实现 max(0.5, remain)
+        # 在剩余不足 0.5 秒时仍会多等 0.5 秒，整体超出 HAR_BODY_TIME）。
+        timeout = min(5.0, max(0.01, remain))
         text, note = _har_fetch_body(rec, timeout=timeout)
         if note == "binary":
             entry["_body"] = "skipped-binary"
@@ -1729,7 +1739,8 @@ def _inline_har_bodies(pairs, body_max: int) -> dict:
         if clipped:
             content["text"] = clipped
             if int(content.get("size") or 0) <= 0:
-                content["size"] = len(text)
+                # HAR content.size 按字节计，不是字符数
+                content["size"] = len(text.encode("utf-8"))
             counts["chars"] += len(clipped)
             budget_left -= len(clipped)
         if truncated:
@@ -1739,10 +1750,11 @@ def _inline_har_bodies(pairs, body_max: int) -> dict:
         else:
             entry["_body"] = "inlined"
             counts["inlined"] += 1
-        # 请求体：仅对可能带 body 的方法抓取，与响应体共享预算
+        # 请求体：仅对可能带 body 的方法抓取，与响应体共享预算（同一截止时间）
         method = str(rec.get("method") or "").upper()
-        if method in ("POST", "PUT", "PATCH", "DELETE") and budget_left > 0:
-            post = _har_fetch_post(rec, timeout=timeout)
+        remain_post = deadline - time.monotonic()
+        if method in ("POST", "PUT", "PATCH", "DELETE") and budget_left > 0 and remain_post > 0:
+            post = _har_fetch_post(rec, timeout=min(5.0, max(0.01, remain_post)))
             if post:
                 pclip, pcut = _clip_har_text(post, min(body_max, budget_left))
                 if pclip:
@@ -1780,6 +1792,11 @@ def build_har(q: dict | None = None) -> dict:
     rtype = str(q.get("type") or "").strip()
     status = str(q.get("status") or "").strip()
     method = str(q.get("method") or "").strip().upper()
+    origin = str(q.get("origin") or "").strip()
+    try:
+        min_ms = max(0, int(q.get("min_ms") or 0))
+    except (TypeError, ValueError):
+        min_ms = 0
     include_hidden = _truthy(q.get("include_hidden"))
     inline_bodies = _truthy(q.get("bodies"))
     try:
@@ -1802,6 +1819,11 @@ def build_har(q: dict | None = None) -> dict:
         if rtype and rec.get("type") != rtype:
             continue
         if method and str(rec.get("method", "")).upper() != method:
+            continue
+        # 与 query_rows 的筛选口径保持一致（origin / min_ms 也作用于导出）
+        if origin and str(rec.get("origin") or "page") != origin:
+            continue
+        if min_ms and int(rec.get("duration_ms") or 0) < min_ms:
             continue
         if status:
             st_num = int(rec.get("status") or 0)
@@ -1962,7 +1984,10 @@ def get_body(seq: int) -> dict:
     except Exception as e:
         result["error"] = str(e)[:200]
 
-    _cache_body(seq, result)
+    # 只有真正拿到内容才缓存：抓取超时/瞬时失败（error 非空且两段正文皆空）若也缓存，
+    # 后续再点详情会一直命中错误、直到该条被 LRU 淘汰。
+    if result.get("response") or result.get("request") or not result.get("error"):
+        _cache_body(seq, result)
     return result
 
 
@@ -2002,11 +2027,23 @@ def _extract_body(result) -> str:
         return ""
     if body.get("base64Encoded"):
         import base64
-        try:
-            raw = base64.b64decode(str(text))
-            return "<binary " + str(len(raw)) + " bytes>"
-        except Exception:
-            return "<binary>"
+        raw_text = str(text)
+        # 不整份解码也能算出解码后字节数：避免大载荷额外分配完整解码缓冲。
+        compact = "".join(raw_text.split())
+        size = max(0, (len(compact) * 3) // 4 - compact.count("="))
+        # 小载荷尝试按 UTF-8 文本还原（CDP 对部分文本响应也会以 base64 返回）；
+        # 超大或非文本载荷直接给出字节数占位，不做全量解码。
+        if size <= 256 * 1024:
+            try:
+                decoded = base64.b64decode(compact, validate=True).decode("utf-8")
+                if "\x00" not in decoded:
+                    if len(decoded) > BODY_MAX_CHARS:
+                        return (decoded[:BODY_MAX_CHARS] + "\n…[已截断，原始 "
+                                + str(len(decoded)) + " 字符]")
+                    return decoded
+            except Exception:
+                pass
+        return "<binary " + str(size) + " bytes>"
     text = str(text)
     if len(text) > BODY_MAX_CHARS:
         return text[:BODY_MAX_CHARS] + "\n…[已截断，原始 " + str(len(text)) + " 字符]"
