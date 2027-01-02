@@ -53,6 +53,10 @@
     let selectedSeq = null;
     let detailTab = "overview";
     let ws = null, retryTimer = null;
+    let retryDelay = 1000;      // 指数退避（R29）：1s 起，翻倍至 30s 封顶，带随机抖动
+    const RETRY_MAX = 30000;
+    let retriedStreak = 0;      // 连续失败次数；连接成功后归零
+    const RETRY_STREAK_MAX = 10; // 连续失败达到上限后暂停自动重连，改为手动点「开始采集」
     let limit = 200;
     let hiddenSeqs = new Set(); // 实时推送中已计入「已隐藏」计数的 seq（避免重复计数）
     let detailText = "";      // 当前详情面板文本（复制/下载用）
@@ -79,6 +83,10 @@
         const proto = location.protocol === "https:" ? "wss:" : "ws:";
         const url = keyQuery(proto + "//" + location.host + "/ws/sniff");
         try { ws = new WebSocket(url); } catch (e) { scheduleReconnect(); return; }
+        ws.onopen = function () {
+            retryDelay = 1000;   // 连接稳定后重置退避与失败计数
+            retriedStreak = 0;
+        };
         ws.onmessage = function (ev) {
             let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
             // 服务端可能发送 null 或非对象帧，直接读 m.type 会抛 TypeError 中断消息处理。
@@ -110,7 +118,19 @@
     }
     function scheduleReconnect() {
         if (retryTimer) return;
-        retryTimer = setTimeout(function () { retryTimer = null; connect(); }, 2000);
+        // 指数退避 + 随机抖动：服务重启时多页同时断线，固定 2s 会形成重连风暴；
+        // 连续失败达到上限后暂停自动重连，用户点「开始采集」手动恢复。
+        retriedStreak += 1;
+        if (retriedStreak > RETRY_STREAK_MAX) {
+            setEngine(false, tr("重连失败次数过多，已暂停自动重连；手动切换采集开关可恢复"));
+            return;
+        }
+        const jitter = Math.floor(Math.random() * 500);
+        retryTimer = setTimeout(function () {
+            retryTimer = null;
+            retryDelay = Math.min(RETRY_MAX, retryDelay * 2);
+            connect();
+        }, retryDelay + jitter);
     }
 
     function applySnapshot(snap) {
@@ -1260,6 +1280,12 @@
                 await refreshStatus();
                 ok = true;
                 toast(d.enabled ? tr("已暂停采集") : tr("已开始采集"), "ok");
+                // 手动恢复采集时顺带重置重连计数并补连（暂停重连后的恢复入口）
+                if (!d.enabled && (!ws || ws.readyState > 1)) {
+                    retriedStreak = 0;
+                    retryDelay = 1000;
+                    connect();
+                }
             } catch (e) {
                 toast(tr("切换采集状态失败: ") + errT(e), "error");
             } finally {

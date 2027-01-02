@@ -452,7 +452,7 @@ class CaptureModeTests(unittest.TestCase):
     def test_any_frame_resets_heartbeat(self):
         # screencast 帧与截图帧统一重置计时，避免截图在途时重复发请求。
         self.assertIn("last_frame = time.monotonic()  # 收到实帧，重置补帧计时", self.src)
-        self.assertIn('pending_shots.discard(msg["id"])\n                    data = msg["result"].get("data", "")\n                    last_frame = time.monotonic()', self.src)
+        self.assertIn('pending_shots.discard(msg["id"])\n                    shot_times.pop(msg["id"], None)\n                    data = msg["result"].get("data", "")\n                    last_frame = time.monotonic()', self.src)
 
     def test_stop_screencast_only_in_cast(self):
         self.assertIn("if capture_mode == \"cast\":\n                try:\n                    upstream_send({\"id\": 999, \"method\": \"Page.stopScreencast\"", self.src)

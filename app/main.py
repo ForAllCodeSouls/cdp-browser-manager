@@ -1036,7 +1036,14 @@ async def ws_pump_cleanup(stop, pump_thread, upstream=None):
         try:
             await asyncio.wait_for(run_in_threadpool(_close_up), timeout=1.0)
         except Exception:
-            pass
+            # 线程池排队超时时 close 可能尚未执行：直接对底层 socket 发 shutdown，
+            # 本地系统调用不阻塞，能让阻塞在 recv()/send() 的泵线程立即醒来。
+            try:
+                sock = getattr(upstream, "sock", None)
+                if sock is not None:
+                    sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
     if pump_thread is not None and pump_thread.is_alive():
         await run_in_threadpool(pump_thread.join, 1.0)
 
@@ -5003,6 +5010,7 @@ async def ws_cast(websocket: WebSocket, sid: str, tid: str):
             shot_id = call_id + 2  # captureScreenshot 用递增 id，避免与 ack 混淆
             metrics_id = call_id + 3  # 查询浏览器真实视口尺寸，供前端换算点击坐标
             pending_shots = set()  # 已发出、尚未收到响应的截图 id（首帧 + 多次补帧可能重叠）
+            shot_times = {}        # 截图 id -> 发出时刻（monotonic），用于检测上游僵死
             main_frame = {}  # 记住主 frame id，用于过滤 iframe 的导航事件
             q = profile["quality"]
             # 画质档会把画面缩小（如 960×540），但 CDP 输入坐标用的是浏览器真实
@@ -5033,6 +5041,7 @@ async def ws_cast(websocket: WebSocket, sid: str, tid: str):
                     return False
                 shot_id += 1
                 pending_shots.add(shot_id)
+                shot_times[shot_id] = time.monotonic()
                 try:
                     upstream_send({
                         "id": shot_id,
@@ -5046,6 +5055,7 @@ async def ws_cast(websocket: WebSocket, sid: str, tid: str):
                     return True
                 except Exception:
                     pending_shots.discard(shot_id)
+                    shot_times.pop(shot_id, None)
                     return False
 
             # 首帧兜底：两种模式都先主动抓一帧，避免等 screencast 推帧的空窗。
@@ -5058,6 +5068,10 @@ async def ws_cast(websocket: WebSocket, sid: str, tid: str):
             upstream.settimeout(max(0.05, min(snap_interval, 0.25)))
             while not stop.is_set():
                 now = time.monotonic()
+                # 在途截图僵死检测（R29）：传输层还活着但截图命令持续无响应时，
+                # 名额被占满、画面永远冻结且会话不结束——超时后主动收尾。
+                if pending_shots and max(now - shot_times.get(i, now) for i in pending_shots) > 15.0:
+                    break
                 # 两模式共用定时节奏：Cast 变化推帧走 screencast（更快），
                 # 同时按此间隔兜底抓帧，静止页最长滞后 = snap_interval。
                 if now - last_frame >= snap_interval:
@@ -5123,6 +5137,7 @@ async def ws_cast(websocket: WebSocket, sid: str, tid: str):
                     # Cast 的首帧/保底帧都走这里。收到实帧即重置保底计时，
                     # screencast 帧与截图帧统一对待，避免截图在途时重复发请求。
                     pending_shots.discard(msg["id"])
+                    shot_times.pop(msg["id"], None)
                     data = msg["result"].get("data", "")
                     last_frame = time.monotonic()
 
@@ -5737,44 +5752,53 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
     # 补发事件后的一小段窗口内，前端会批量取历史请求 body；此时优先用缓存回填。
     # 窗口外（正常浏览）仍走上游，保证拿到的是实时数据。
     body_replay_until = [0.0]
+    # 上游死亡唤醒（R29）：目标标签关闭后 pump 断开，前端可能只订阅事件不再发
+    # 命令，主循环必须被唤醒才能进入清理并释放 ws_limited 名额。
+    downstream_gone = asyncio.Event()
 
     def pump():
-        while not stop.is_set():
-            try:
-                raw = upstream.recv()
-            except Exception as e:
-                # 关键：DevTools 空闲时 CDP 长时间无消息，websocket-client
-                # 会在 recv 超时后抛异常。旧实现直接 break 并关闭上游，
-                # 前端遂弹「Debugging connection was closed」。
-                if ws_is_idle_timeout(e):
-                    continue
-                break
-            if raw is None:
-                continue
-            # 边收边缓存可回放事件（在转发给前端之前），供重连/切标签后恢复数据。
-            if event_key is not None and isinstance(raw, str) and _dt_event_is_replayable(raw):
-                _dt_event_put(event_key, raw)
-            # 缓存 getResponseBody 的响应结果，供重连后回填。
-            if body_key is not None and isinstance(raw, str):
+        try:
+            while not stop.is_set():
                 try:
-                    resp_msg = json.loads(raw)
-                    if isinstance(resp_msg, dict) and "id" in resp_msg and "result" in resp_msg:
-                        with pending_lock:
-                            req_id = pending_body_ids.pop(resp_msg["id"], None)
-                        if req_id:
-                            _dt_body_put(body_key, req_id, resp_msg["result"])
+                    raw = upstream.recv()
+                except Exception as e:
+                    # 关键：DevTools 空闲时 CDP 长时间无消息，websocket-client
+                    # 会在 recv 超时后抛异常。旧实现直接 break 并关闭上游，
+                    # 前端遂弹「Debugging connection was closed」。
+                    if ws_is_idle_timeout(e):
+                        continue
+                    break
+                if raw is None or raw == "":
+                    # websocket-client 收到 Close 帧时 recv() 返回 ""（不是 None）：
+                    # 转发会变成一条不存在的空文本消息（CDP 客户端解析 JSON 会报
+                    # 错）；上游已关，直接退出。
+                    break
+                # 边收边缓存可回放事件（在转发给前端之前），供重连/切标签后恢复数据。
+                if event_key is not None and isinstance(raw, str) and _dt_event_is_replayable(raw):
+                    _dt_event_put(event_key, raw)
+                # 缓存 getResponseBody 的响应结果，供重连后回填。
+                if body_key is not None and isinstance(raw, str):
+                    try:
+                        resp_msg = json.loads(raw)
+                        if isinstance(resp_msg, dict) and "id" in resp_msg and "result" in resp_msg:
+                            with pending_lock:
+                                req_id = pending_body_ids.pop(resp_msg["id"], None)
+                            if req_id:
+                                _dt_body_put(body_key, req_id, resp_msg["result"])
+                    except Exception:
+                        pass
+                try:
+                    # CDP 几乎全是文本帧（JSON），但截图/二进制响应按协议可能以
+                    # 二进制帧送达；按类型转发避免 send_text 收到 bytes 抛错断连。
+                    if isinstance(raw, (bytes, bytearray)):
+                        coro = websocket.send_bytes(bytes(raw))
+                    else:
+                        coro = websocket.send_text(raw)
+                    asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=3)
                 except Exception:
-                    pass
-            try:
-                # CDP 几乎全是文本帧（JSON），但截图/二进制响应按协议可能以
-                # 二进制帧送达；按类型转发避免 send_text 收到 bytes 抛错断连。
-                if isinstance(raw, (bytes, bytearray)):
-                    coro = websocket.send_bytes(bytes(raw))
-                else:
-                    coro = websocket.send_text(raw)
-                asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=3)
-            except Exception:
-                break
+                    break
+        finally:
+            loop.call_soon_threadsafe(downstream_gone.set)
 
     async def heartbeat():
         """定期发 WebSocket ping 帧，维持链路活跃，减少被中间层空闲超时掐断。
@@ -5823,9 +5847,19 @@ async def cdp_devtools_ws(websocket: WebSocket, port: int, rest: str):
         pump_thread = ws_pump_start(pump, "devtools-pump")
         if DT_WS_HEARTBEAT_ENABLED:
             heartbeat_task = asyncio.create_task(heartbeat())
-        while True:
+        while not downstream_gone.is_set():
+            recv_task = asyncio.ensure_future(websocket.receive())
+            gone_task = asyncio.ensure_future(downstream_gone.wait())
+            done, pending = await asyncio.wait(
+                {recv_task, gone_task}, return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.wait(pending)
+            if gone_task in done:
+                break
             try:
-                msg = await websocket.receive()
+                msg = recv_task.result()
             except Exception:
                 break
             if msg.get("type") == "websocket.disconnect":
@@ -5975,28 +6009,36 @@ async def novnc_ws_proxy(websocket: WebSocket, port: int):
     pump_thread = None
     stop = threading.Event()
     loop = asyncio.get_running_loop()
+    # 上游死亡唤醒（R29）：VNC 容器退出后 pump 断开，但浏览器可能不再发消息，
+    # 主循环必须被唤醒才能进入清理，否则连接和 ws_limited 名额一直占着。
+    downstream_gone = asyncio.Event()
 
     def pump():
-        while not stop.is_set():
-            try:
-                raw = upstream.recv()
-            except Exception as e:
-                # 静态 VNC 画面可能几十秒无更新；读超时必须继续等待。
-                if ws_is_idle_timeout(e):
-                    continue
-                break
-            if raw is None:
-                continue
-            try:
-                # binary 模式下 recv 返回 bytes；base64 模式下返回 str。
-                # 按类型回发对应帧，避免把 base64 文本错当二进制帧。
-                if isinstance(raw, (bytes, bytearray)):
-                    coro = websocket.send_bytes(bytes(raw))
-                else:
-                    coro = websocket.send_text(raw)
-                asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=3)
-            except Exception:
-                break
+        try:
+            while not stop.is_set():
+                try:
+                    raw = upstream.recv()
+                except Exception as e:
+                    # 静态 VNC 画面可能几十秒无更新；读超时必须继续等待。
+                    if ws_is_idle_timeout(e):
+                        continue
+                    break
+                if raw is None or raw == "":
+                    # websocket-client 收到 Close 帧时 recv() 返回 ""（不是 None）：
+                    # 转发会变成一条不存在的空文本消息；上游已关，直接退出。
+                    break
+                try:
+                    # binary 模式下 recv 返回 bytes；base64 模式下返回 str。
+                    # 按类型回发对应帧，避免把 base64 文本错当二进制帧。
+                    if isinstance(raw, (bytes, bytearray)):
+                        coro = websocket.send_bytes(bytes(raw))
+                    else:
+                        coro = websocket.send_text(raw)
+                    asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=3)
+                except Exception:
+                    break
+        finally:
+            loop.call_soon_threadsafe(downstream_gone.set)
 
     try:
         upstream_opts = dict(timeout=10, suppress_origin=True)
@@ -6008,9 +6050,19 @@ async def novnc_ws_proxy(websocket: WebSocket, port: int):
         )
         upstream.settimeout(1)
         pump_thread = ws_pump_start(pump, "novnc-pump")
-        while not stop.is_set():
+        while not stop.is_set() and not downstream_gone.is_set():
+            recv_task = asyncio.ensure_future(websocket.receive())
+            gone_task = asyncio.ensure_future(downstream_gone.wait())
+            done, pending = await asyncio.wait(
+                {recv_task, gone_task}, return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.wait(pending)
+            if gone_task in done:
+                break
             try:
-                msg = await websocket.receive()
+                msg = recv_task.result()
             except Exception:
                 break
             if msg.get("type") == "websocket.disconnect":
@@ -6268,6 +6320,24 @@ async def ws_inspect(websocket: WebSocket, sid: str, tid: str):
     send_lock = threading.Lock()
     loop = asyncio.get_running_loop()
     call_id = [100]
+    # 下游发送背压（R29）：fire-and-forget 的发送协程在浏览器读取缓慢时会无界堆积。
+    # 有界跟踪：事件超过上限直接丢弃（可丢），结果等待后仍满才丢弃并在清理时全部取消。
+    pending_sends = set()
+
+    def _send_done(fut):
+        pending_sends.discard(fut)
+
+    def downstream_send(coro, droppable=True):
+        if droppable and len(pending_sends) >= 128:
+            return None  # 下游积压：丢弃事件帧，绝不让待发送协程无界增长
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        pending_sends.add(fut)
+        fut.add_done_callback(_send_done)
+        return fut
+
+    # 上游死亡唤醒（R29）：pump 退出后主循环不能永远卡在 receive_text 上
+    # 等浏览器发消息——被检查的标签页关闭后浏览器可能只订阅事件。
+    downstream_gone = asyncio.Event()
 
     def upstream_send(payload: dict) -> None:
         with send_lock:
@@ -6293,57 +6363,76 @@ async def ws_inspect(websocket: WebSocket, sid: str, tid: str):
         audit("inspect.open", sid, detail="domain=" + domain)
 
         def pump():
-            while not stop.is_set():
-                try:
-                    raw = upstream.recv()
-                except Exception as e:
-                    # 只放行空闲超时；真正断开时退出，避免 100% CPU 空转。
-                    if ws_is_idle_timeout(e):
+            try:
+                while not stop.is_set():
+                    try:
+                        raw = upstream.recv()
+                    except Exception as e:
+                        # 只放行空闲超时；真正断开时退出，避免 100% CPU 空转。
+                        if ws_is_idle_timeout(e):
+                            continue
+                        break
+                    try:
+                        msg = json.loads(raw)
+                    except Exception:
                         continue
-                    break
-                try:
-                    msg = json.loads(raw)
-                except Exception:
-                    continue
-                # 同上：非对象帧直接丢弃，否则 msg.get / "id" in msg 抛异常会让
-                # 帧泵线程静默退出（前端收不到 result，命令全部超时）。
-                if not isinstance(msg, dict):
-                    continue
-                if "id" in msg:
-                    # 命令响应：转发给前端（用于 getResponseBody / getMetrics 等主动调用）
-                    asyncio.run_coroutine_threadsafe(
-                        websocket.send_json({"type": "result", "msg": msg}), loop
-                    )
-                    continue
-                method = msg.get("method", "")
-                params = msg.get("params", {})
-                # 按域过滤，只推前端订阅的事件，避免画面帧等无关流量。
-                keep = False
-                if domain == "all":
-                    # 全功能模式：前端按 method 分发给九个面板，后端不再过滤。
-                    keep = True
-                elif domain in ("network", "network-quiet") and method.startswith("Network."):
-                    keep = True
-                elif domain == "console" and (
-                    method in ("Runtime.consoleAPICalled", "Runtime.exceptionThrown",
-                               "Log.entryAdded")
-                ):
-                    keep = True
-                elif domain == "performance" and method == "Performance.metrics":
-                    keep = True
-                if keep:
-                    asyncio.run_coroutine_threadsafe(
-                        websocket.send_json({"type": "event", "method": method, "params": params}),
-                        loop,
-                    )
+                    # 同上：非对象帧直接丢弃，否则 msg.get / "id" in msg 抛异常会让
+                    # 帧泵线程静默退出（前端收不到 result，命令全部超时）。
+                    if not isinstance(msg, dict):
+                        continue
+                    if "id" in msg:
+                        # 命令响应：转发给前端（用于 getResponseBody / getMetrics 等主动调用）。
+                        # 结果帧不轻易丢：下游积压时最多等 1s，仍满才放弃。
+                        fut = downstream_send(
+                            websocket.send_json({"type": "result", "msg": msg}), droppable=False)
+                        if fut is None:
+                            continue
+                        try:
+                            fut.result(timeout=1.0)
+                        except Exception:
+                            break
+                        continue
+                    method = msg.get("method", "")
+                    params = msg.get("params", {})
+                    # 按域过滤，只推前端订阅的事件，避免画面帧等无关流量。
+                    keep = False
+                    if domain == "all":
+                        # 全功能模式：前端按 method 分发给九个面板，后端不再过滤。
+                        keep = True
+                    elif domain in ("network", "network-quiet") and method.startswith("Network."):
+                        keep = True
+                    elif domain == "console" and (
+                        method in ("Runtime.consoleAPICalled", "Runtime.exceptionThrown",
+                                   "Log.entryAdded")
+                    ):
+                        keep = True
+                    elif domain == "performance" and method == "Performance.metrics":
+                        keep = True
+                    if keep:
+                        downstream_send(
+                            websocket.send_json({"type": "event", "method": method, "params": params}))
+            finally:
+                loop.call_soon_threadsafe(downstream_gone.set)
 
         pump_thread = ws_pump_start(pump, "inspect-pump")
 
         # 前端 → CDP：转发命令（如 Network.getResponseBody 取响应体）。
-        while True:
+        # 同时等待下游消息与「上游已死」事件：被检查标签页关闭后，浏览器可能
+        # 只订阅事件不再发命令，此时必须由 pump 退出事件唤醒清理，释放名额。
+        while not downstream_gone.is_set():
+            recv_task = asyncio.ensure_future(websocket.receive_text())
+            gone_task = asyncio.ensure_future(downstream_gone.wait())
+            done, pending = await asyncio.wait(
+                {recv_task, gone_task}, return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            if gone_task in done:
+                break
             try:
-                text = await websocket.receive_text()
+                text = recv_task.result()
             except WebSocketDisconnect:
+                break
+            except Exception:
                 break
             try:
                 req = json.loads(text)
@@ -6376,6 +6465,9 @@ async def ws_inspect(websocket: WebSocket, sid: str, tid: str):
             pass
     finally:
         await ws_pump_cleanup(stop, pump_thread, upstream)
+        # 清理在途下游发送，避免其与 websocket.close() 并发交错
+        for fut in list(pending_sends):
+            fut.cancel()
 
 
 # ---- 批量执行 CDP 命令：对多个实例/标签下发同一 Runtime.evaluate ----
