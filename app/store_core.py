@@ -8,6 +8,7 @@
 - 路由通过模块末尾的 `register(app)` 统一注册到 FastAPI 实例（不在 import 时绑定）。
 """
 
+import json
 import os
 import sys
 import time
@@ -44,6 +45,12 @@ def _m():
 # 录制脚本共用）。沿用 DATA_DIR 挂载，容器重建不丢；_STORE_LOCK 保证读写原子。
 # M-46：数据目录由本模块按同一公式自持，import 期不再访问 main（独立导入前提）。
 DATA_DIR = Path(os.environ.get("DATA_DIR", str(Path(__file__).resolve().parent / "data")))
+# 库级容量上限：持续新增不同 ID 会让整文件 JSON 无限膨胀，读改写成本随之恶化
+TAGS_MAX = 500
+SNIPPETS_MAX = 200
+TEMPLATES_MAX = 100
+RECORDINGS_MAX = 200
+TEMPLATE_CONFIG_MAX_BYTES = 64 * 1024
 STORE_FILES = {
     "audit": DATA_DIR / "audit_log.json",
     "tags": DATA_DIR / "instance_tags.json",
@@ -177,8 +184,14 @@ def _audit_append_locked(action: str, sid: str, host: str, detail: str) -> None:
                 "detail": mask(detail[:300]),
             })
             saved_rows = rows[-2000:]
-            _m()._save_json(STORE_FILES["audit"], saved_rows)
-        _anchor_after_write(saved_rows)
+            if not _m()._save_json(STORE_FILES["audit"], saved_rows):
+                # 落盘失败时绝不能更新锚点：否则锚点指向从未持久化的记录，
+                # 下次校验必然 mismatch 且无法自愈。锁内告警后直接返回。
+                _m().log.warning("审计日志落盘失败，跳过锚点更新（本次记录未持久化）")
+                return
+            # 锚点更新放进同一存储临界区：与审计清空（先清日志再重置锚点）
+            # 共享锁顺序，避免并发下锚点收到旧快照或被清空操作覆盖。
+            _anchor_after_write(saved_rows)
     except Exception as e:
         _m().log.warning("审计日志写入失败: %s", e)
 
@@ -218,13 +231,18 @@ async def api_audit_get(limit: int = 200):
 async def api_audit_clear(request: Request):
     # 清单 29：清空审计默认属于高危操作，需要二次审批码（X-Approval-Id/Code）。
     _m().require_approval(request, "audit.clear", "审计日志")
-    _save_or_500("audit", [])
     sec = _security()
-    if sec is not None:
-        try:
-            sec.audit_anchor_reset()
-        except Exception:
-            pass
+    with _m()._STORE_LOCK:
+        # 清空日志与重置锚点必须在同一存储临界区：追加线程也要先拿同一把
+        # 锁（见 _audit_append_locked），否则「清空后、重置前」插入的新记录
+        # 会拿到随即被作废的锚点，校验永远 mismatch。
+        if not _m()._save_json(STORE_FILES["audit"], []):
+            raise HTTPException(status_code=500, detail=SAVE_FAILED_DETAIL)
+        if sec is not None:
+            try:
+                sec.audit_anchor_reset()
+            except Exception:
+                pass
     return {"ok": True}
 
 
@@ -243,6 +261,8 @@ async def api_tags_set(sid: str, request: Request):
     # （"ab" → ["a","b"]），数字/布尔则 TypeError → 500。写接口入口即拒绝。
     if not isinstance(raw_tags, list):
         raise HTTPException(status_code=400, detail="tags 必须是数组")
+    if sid not in tags and len(tags) >= TAGS_MAX:
+        raise HTTPException(status_code=400, detail=f"最多保存 {TAGS_MAX} 条实例标签")
     entry = {
         "label": str(body.get("label") or "")[:80],
         "tags": [str(x)[:30] for x in raw_tags][:20],
@@ -255,9 +275,12 @@ async def api_tags_set(sid: str, request: Request):
 
 async def api_tags_delete(sid: str):
     tags = _load_dict("tags")
+    # 未命中不写盘：存量文件是坏结构时，无意义的整文件覆盖会把原数据抹成空
+    if sid not in tags:
+        return {"ok": True, "removed": False}
     tags.pop(sid, None)
     _save_or_500("tags", tags)
-    return {"ok": True}
+    return {"ok": True, "removed": True}
 
 
 # ---- 脚本片段库 ----
@@ -276,6 +299,8 @@ async def api_snippets_save(request: Request):
     }
     idx = next((i for i, x in enumerate(items)
                 if isinstance(x, dict) and x.get("id") == item["id"]), -1)
+    if idx < 0 and sum(1 for x in items if isinstance(x, dict)) >= SNIPPETS_MAX:
+        raise HTTPException(status_code=400, detail=f"最多保存 {SNIPPETS_MAX} 条代码片段")
     if idx >= 0:
         items[idx] = item
     else:
@@ -285,10 +310,14 @@ async def api_snippets_save(request: Request):
 
 
 async def api_snippets_delete(sid: str):
-    items = [x for x in _load_list("snippets")
-             if not isinstance(x, dict) or x.get("id") != sid]
-    _save_or_500("snippets", items)
-    return {"ok": True}
+    items = _load_list("snippets")
+    kept = [x for x in items
+            if not isinstance(x, dict) or x.get("id") != sid]
+    # 未命中不写盘：避免坏结构文件被无意义的整文件覆盖抹成空列表
+    if len(kept) == len(items):
+        return {"ok": True, "removed": False}
+    _save_or_500("snippets", kept)
+    return {"ok": True, "removed": True}
 
 
 # ---- 实例配置模板 ----
@@ -299,13 +328,22 @@ async def api_templates_get():
 async def api_templates_save(request: Request):
     body = await _m().parse_json_body(request)
     items = _load_list("templates")
+    cfg = body.get("config") or {}
+    if not isinstance(cfg, dict):
+        raise HTTPException(status_code=400, detail="config 必须是对象")
+    # 模板配置整体序列化限长：单字段截断会破坏结构语义，按整包上限拒绝
+    cfg_raw = json.dumps(cfg, ensure_ascii=False)
+    if len(cfg_raw.encode("utf-8")) > TEMPLATE_CONFIG_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="模板配置超过大小上限")
     item = {
         "id": str(body.get("id") or uuid.uuid4().hex),
         "name": str(body.get("name") or "未命名模板")[:60],
-        "config": body.get("config") or {},
+        "config": cfg,
     }
     idx = next((i for i, x in enumerate(items)
                 if isinstance(x, dict) and x.get("id") == item["id"]), -1)
+    if idx < 0 and sum(1 for x in items if isinstance(x, dict)) >= TEMPLATES_MAX:
+        raise HTTPException(status_code=400, detail=f"最多保存 {TEMPLATES_MAX} 条实例模板")
     if idx >= 0:
         items[idx] = item
     else:
@@ -315,10 +353,13 @@ async def api_templates_save(request: Request):
 
 
 async def api_templates_delete(tid: str):
-    items = [x for x in _load_list("templates")
-             if not isinstance(x, dict) or x.get("id") != tid]
-    _save_or_500("templates", items)
-    return {"ok": True}
+    items = _load_list("templates")
+    kept = [x for x in items
+            if not isinstance(x, dict) or x.get("id") != tid]
+    if len(kept) == len(items):
+        return {"ok": True, "removed": False}
+    _save_or_500("templates", kept)
+    return {"ok": True, "removed": True}
 
 
 # ---- 录制脚本（前端事件序列，后端只存取） ----
@@ -404,16 +445,21 @@ async def api_recordings_save(request: Request):
     if idx >= 0:
         items[idx] = item
     else:
+        if sum(1 for x in items if isinstance(x, dict)) >= RECORDINGS_MAX:
+            raise HTTPException(status_code=400, detail=f"最多保存 {RECORDINGS_MAX} 条录制脚本")
         items.append(item)
     _save_or_500("recordings", items)
     return {"ok": True, "item": item}
 
 
 async def api_recordings_delete(rid: str):
-    items = [x for x in _load_list("recordings")
-             if not isinstance(x, dict) or x.get("id") != rid]
-    _save_or_500("recordings", items)
-    return {"ok": True}
+    items = _load_list("recordings")
+    kept = [x for x in items
+            if not isinstance(x, dict) or x.get("id") != rid]
+    if len(kept) == len(items):
+        return {"ok": True, "removed": False}
+    _save_or_500("recordings", kept)
+    return {"ok": True, "removed": True}
 
 
 def register(app):

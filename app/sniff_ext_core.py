@@ -9,6 +9,7 @@
 """
 
 import difflib
+import errno
 import hashlib
 import json
 import os
@@ -253,6 +254,10 @@ def create_snapshot(body: dict) -> dict:
                 pass
             raise HTTPException(status_code=500,
                                 detail="快照配额清理失败（旧文件无法删除），请检查数据目录权限")
+        if not (d / (snap_id + ".json")).exists():
+            # 系统时钟回拨时新文件 mtime 可能最旧，会被配额清理误淘汰；
+            # 返回一个加载 404 的 id 不如显式失败。
+            raise HTTPException(status_code=500, detail="快照写入后被配额清理移除，请重试")
     _m().audit("sniff.snapshot", detail=f"{snap_id} {len(rows)} 条")
     return {"ok": True, "id": snap_id, "name": name, "count": len(rows), "bytes": len(raw)}
 
@@ -276,7 +281,9 @@ def _enforce_snap_limits() -> bool:
         try:
             oldest.unlink()
         except OSError:
-            pass
+            # 删不掉就停止清理：继续删别的只会白白多删仍有效的旧快照，
+            # 而最终复扫仍会发现超额并回滚本次创建。
+            break
     rest = _snap_files()
     if len(rest) > SNAP_MAX:
         return False
@@ -294,7 +301,23 @@ def load_snapshot(snap_id: str) -> dict:
             raise HTTPException(status_code=404, detail="快照不存在")
         if p.stat().st_size > SNAP_BYTES:
             raise HTTPException(status_code=413, detail="快照文件超过读取上限")
-        data = json.loads(p.read_text(encoding="utf-8"))
+        # O_NOFOLLOW 打开（Linux）：check 与 read 之间目录项被换成软链接也读不出目录外文件。
+        # Windows 无此标志（getattr 回退 0），保留上面的前置 is_symlink 检查。
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(p), flags)
+        except OSError as e:
+            if getattr(os, "O_NOFOLLOW", 0) and e.errno == errno.ELOOP:
+                raise HTTPException(status_code=404, detail="快照不存在") from e
+            raise
+        try:
+            with os.fdopen(fd, "rb") as fh:
+                raw = fh.read(SNAP_BYTES + 1)
+        except Exception:
+            raise
+        if len(raw) > SNAP_BYTES:
+            raise HTTPException(status_code=413, detail="快照文件超过读取上限")
+        data = json.loads(raw.decode("utf-8"))
     except HTTPException:
         raise
     except Exception:

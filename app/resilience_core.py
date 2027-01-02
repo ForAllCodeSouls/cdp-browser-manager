@@ -73,6 +73,8 @@ DEFAULTS = {
 _ENABLED = not _env_bool("RESILIENCE_DISABLED", False)
 CONFIG_NAME = "resilience_config.json"
 _cfg_lock = threading.RLock()  # 可重入：update_config 持锁期间 _normalize_value 会再次进入
+# 清理全程串行：扫描/选择/删除共用一把锁，防并发越过目标多删
+_PRUNE_LOCK = threading.Lock()
 _cfg = dict(DEFAULTS)
 _last_check = 0.0
 _last_action = ""
@@ -304,34 +306,52 @@ def disk_state() -> dict:
 
 
 def prune_disposable(target_bytes: int = None) -> dict:
-    """按最旧优先清理可丢弃文件，直到总占用低于 target_bytes。"""
-    with _cfg_lock:
-        c = dict(_cfg)
-    limit = target_bytes if target_bytes is not None else int(c["disk_max_mb"] * 1024 * 1024 * 0.8)
-    total, _ = _dir_usage()
-    if total <= limit:
-        return {"removed": [], "freed_bytes": 0, "used_bytes": total, "max_bytes": limit}
-    cands = []
-    for p in _iter_disposable():
-        try:
-            cands.append((p.stat().st_mtime, p.stat().st_size, p))
-        except OSError:
-            continue
-    cands.sort(key=lambda x: x[0])
-    removed, freed = [], 0
-    for _, sz, p in cands:
-        if total - freed <= limit:
-            break
-        try:
-            p.unlink()
-            freed += sz
-            removed.append(str(p.name))
-        except OSError:
-            continue
-    if removed:
-        _m().audit("resilience.prune", detail=f"清理 {len(removed)} 个旧文件，释放 {freed} 字节")
-    return {"removed": removed[:50], "removed_count": len(removed),
-            "freed_bytes": freed, "used_bytes": max(0, total - freed), "max_bytes": limit}
+    """按最旧优先清理可丢弃文件，直到总占用低于 target_bytes。
+
+    全程持 _PRUNE_LOCK：并发调用各自基于同一份用量判定「删一个就够」时，
+    会沿旧估算继续多删可弃置文件（越过目标）。
+    """
+    with _PRUNE_LOCK:
+        with _cfg_lock:
+            c = dict(_cfg)
+        limit = target_bytes if target_bytes is not None else int(c["disk_max_mb"] * 1024 * 1024 * 0.8)
+        total, _ = _dir_usage()
+        if total <= limit:
+            return {"removed": [], "freed_bytes": 0, "used_bytes": total, "max_bytes": limit}
+        cands = []
+        for p in _iter_disposable():
+            try:
+                cands.append((p.stat().st_mtime, p.stat().st_size, p))
+            except OSError:
+                continue
+        cands.sort(key=lambda x: x[0])
+        removed, freed, failed = [], 0, 0
+        for _, sz, p in cands:
+            if total - freed <= limit:
+                break
+            try:
+                p.unlink()
+                freed += sz
+                removed.append(str(p.name))
+            except FileNotFoundError:
+                # 已被并发删除：既不算成功也不算失败
+                continue
+            except OSError:
+                failed += 1
+                continue
+        if removed:
+            _m().audit("resilience.prune", detail=f"清理 {len(removed)} 个旧文件，释放 {freed} 字节")
+        if removed:
+            # 删除后重扫真实用量：扫描时的 est 已可能因并发写入失真
+            try:
+                used_final, _ = _dir_usage()
+            except Exception:
+                used_final = max(0, total - freed)
+        else:
+            used_final = max(0, total - freed)
+        return {"removed": removed[:50], "removed_count": len(removed),
+                "freed_bytes": freed, "used_bytes": used_final, "max_bytes": limit,
+                "failed_count": failed}
 
 
 # ---- 3. 健康度三态 + 4. CDP 就绪主动探针 ----
