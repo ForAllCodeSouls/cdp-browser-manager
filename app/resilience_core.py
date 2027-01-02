@@ -317,7 +317,8 @@ def prune_disposable(target_bytes: int = None) -> dict:
         limit = target_bytes if target_bytes is not None else int(c["disk_max_mb"] * 1024 * 1024 * 0.8)
         total, _ = _dir_usage()
         if total <= limit:
-            return {"removed": [], "freed_bytes": 0, "used_bytes": total, "max_bytes": limit}
+            return {"removed": [], "freed_bytes": 0, "used_bytes": total,
+                    "max_bytes": limit, "failed_count": 0}
         cands = []
         for p in _iter_disposable():
             try:
