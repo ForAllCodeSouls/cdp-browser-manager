@@ -27,7 +27,9 @@ ok(syntaxBootOk, "06-boot.js 语法完整（无多余闭合括号）");
 
 console.log("[第2轮] 健康面板轮询保留正在编辑的输入");
 {
-  const dom = new JSDOM('<div id="resilienceBody"></div>', { url: "https://example.test/", runScripts: "outside-only" });
+  // 面板打开态外壳：loadResilience 只在面板打开时回写（关闭后丢弃迟到响应）
+  const dom = new JSDOM('<div id="resilienceMask" class="mask open"><div id="resilienceBody"></div></div>',
+    { url: "https://example.test/", runScripts: "outside-only" });
   const w = dom.window;
   w.api = async () => ({
     memory: {}, disk: {}, health: { counts: {}, instances: [] },

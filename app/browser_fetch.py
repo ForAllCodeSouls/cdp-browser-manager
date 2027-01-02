@@ -28,6 +28,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -75,12 +76,24 @@ def detect_platform(override=""):
     return PLATFORM_ALIASES.get((sys.platform, machine), "linux64")
 
 
+_META_MAX_BYTES = 4 * 1024 * 1024   # 元数据 JSON 响应体上限，防异常大响应占满内存
+_ZIP_MAX_BYTES = int(os.environ.get("BROWSER_DOWNLOAD_MAX_BYTES", str(1024 * 1024 * 1024)))
+
+
 def _http_get(url, timeout=30):
     if not url.lower().startswith("https://"):
         raise ValueError("仅允许 https:// 下载源: " + str(url))
     req = urllib.request.Request(url, headers={"User-Agent": "cdp-browser-manager-fetch/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    # 复用禁止降级重定向的 opener：默认处理器会把 https 重定向到 http 照样跟随。
+    opener = urllib.request.build_opener(_HttpsOnlyRedirect())
+    with opener.open(req, timeout=timeout) as resp:
+        cl = int(resp.headers.get("Content-Length") or 0)
+        if cl > _META_MAX_BYTES:
+            raise ValueError("元数据响应过大: %d 字节" % cl)
+        data = resp.read(_META_MAX_BYTES + 1)
+        if len(data) > _META_MAX_BYTES:
+            raise ValueError("元数据响应超过 %d 字节上限" % _META_MAX_BYTES)
+        return data
 
 
 def fetch_cftt_meta(url=CFTT_LAST_KNOWN):
@@ -216,16 +229,24 @@ def download_zip(url, dest, timeout=60, progress=None):
     part = dest.with_suffix(dest.suffix + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": "cdp-browser-manager-fetch/1.0"})
     opener = urllib.request.build_opener(_HttpsOnlyRedirect())
+    # 整次下载总时限：单次读取超时管不住「服务器持续慢慢吐数据」的长连接。
+    deadline = time.monotonic() + max(300.0, float(timeout or 0) * 10)
     try:
         with opener.open(req, timeout=timeout) as resp, open(str(part), "wb") as f:
             total = int(resp.headers.get("Content-Length") or 0)
+            if total > _ZIP_MAX_BYTES:
+                raise ValueError("下载文件过大: %d 字节（上限 %d）" % (total, _ZIP_MAX_BYTES))
             done = 0
             while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("下载超时（超过总时限）")
                 block = resp.read(1 << 20)
                 if not block:
                     break
-                f.write(block)
                 done += len(block)
+                if done > _ZIP_MAX_BYTES:
+                    raise ValueError("下载文件超过 %d 字节上限" % _ZIP_MAX_BYTES)
+                f.write(block)
                 if progress:
                     progress(done, total)
         os.replace(str(part), str(dest))
@@ -248,7 +269,8 @@ def list_installed(out_dir):
         mdir = root / mode
         if not mdir.is_dir():
             continue
-        for vdir in sorted(mdir.iterdir(), key=lambda p: version_sort_key(p.name)):
+        # 与文档/调用方预期一致：按版本号数值降序，最新在前
+        for vdir in sorted(mdir.iterdir(), key=lambda p: version_sort_key(p.name), reverse=True):
             if not vdir.is_dir():
                 continue
             exe_rel = MODE_KEYS[mode]["exe"]

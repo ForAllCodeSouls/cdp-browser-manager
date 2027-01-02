@@ -136,24 +136,36 @@ def schedule_run(job: dict) -> None:
                 raise ValueError("eval 任务没有有效目标：targets 为空或元素不是 {sid, tid} 对象")
             # R3-09：整个 eval 有 wall-clock 预算；cdp_command 自身连接/响应各有
             # 6s 超时，这里再加 job 级 deadline，防止 50 个 target 串行累计过长。
-            deadline = time.time() + SCHEDULE_CMD_TIMEOUT
+            # 用单调时钟，并把剩余预算透传给每次 CDP 调用（返回后再复核）。
+            deadline = time.monotonic() + SCHEDULE_CMD_TIMEOUT
             for t in targets:
-                if time.time() >= deadline:
+                remain = deadline - time.monotonic()
+                if remain <= 0:
                     _m().log.warning("定时任务 eval 超时，提前结束: %s", name)
                     raise RuntimeError(
                         "eval 任务超时，仅下发 %d/%d 个目标" % (sent, len(targets)))
+                # 仅当剩余预算已小于单条默认 6s 超时才收紧透传，其余保持原有调用形态。
                 _m().cdp_command(t.get("sid", ""), t.get("tid", ""), "Runtime.evaluate",
-                            {"expression": job.get("expression", ""), "returnByValue": True})
+                            {"expression": job.get("expression", ""), "returnByValue": True},
+                            **({"timeout": remain} if remain < 6.0 else {}))
                 sent += 1
             if not sent:
                 raise RuntimeError("eval 任务所有目标都未下发（执行超时或目标无效）")
+            if time.monotonic() > deadline:
+                # 末条调用跨过了预算（例如命令实现忽略了 timeout）：不能记成功。
+                raise RuntimeError(
+                    "eval 任务超时（已下发 %d/%d 个目标）" % (sent, len(targets)))
         else:
             raise ValueError(f"未知任务类型: {action}")
     except Exception as e:
         error = f"{type(e).__name__}: {e}"
         _m().log.warning("定时任务 %s(%s) 执行失败: %s", name, jid, error)
-        _m().audit("schedule.fail", sid=str(job.get("sid") or ""),
-                   detail=f"{name}: {error}"[:300])
+        # 审计本身失败不得阻断下面的失败状态回写（否则面板看不到本轮失败）。
+        try:
+            _m().audit("schedule.fail", sid=str(job.get("sid") or ""),
+                       detail=f"{name}: {error}"[:300])
+        except Exception as ae:
+            _m().log.debug("定时任务失败审计写入失败: %s", ae)
         # P1-3：失败分级保留——自动打包失败窗口内的抓包/审计/CDP 调用序列。
         # 取证失败绝不影响原定时任务的状态回写。
         try:
@@ -268,11 +280,16 @@ def _next_run_for(job: dict, now: float) -> float:
     cron = str(job.get("cron") or "").strip()
     if cron:
         ac = _auto()
-        if ac is not None:
+        if ac is None:
+            _m().log.warning("定时任务 %s 配置了 cron，但自动化模块不可用，暂按间隔调度",
+                             job.get("id"))
+        else:
             try:
                 return ac.cron_next(cron, now)
-            except Exception:
-                pass
+            except Exception as e:
+                # 不静默切换规则：记下调度错误，面板与日志可追溯；暂按间隔兜底继续运行。
+                _m().log.warning("定时任务 %s 的 cron 计算失败（%s），暂按间隔调度: %s",
+                                 job.get("id"), cron[:60], e)
     return now + _job_interval(job)
 
 
@@ -280,14 +297,30 @@ def schedule_tick() -> None:
     """领取到期任务并回写调度字段；到期判定与占位在同一临界区，防并发重复执行。"""
     pending = []
     submitted = []
+    prev_next = {}
 
     def rollback():
         with _running_lock:
             for jid in pending:
                 if jid in _running_ids:
                     _running_ids.remove(jid)
-                    _ACTIVE["count"] -= 1
+                _ACTIVE["count"] = max(0, _ACTIVE["count"] - 1)
             pending.clear()
+
+    def rearm(jid, nr):
+        """启动失败的任务把到期时间回退到原值，避免白吞一次执行机会。"""
+        try:
+            with SCHEDULE_LOCK:
+                items = _load_jobs()
+                for it in items:
+                    if isinstance(it, dict) and it.get("id") == jid:
+                        it["next_run"] = nr
+                        break
+                else:
+                    return
+                _m().store_save("schedules", items)
+        except Exception as e:
+            _m().log.debug("定时任务 %s 回退到期时间失败: %s", jid, e)
 
     try:
         with SCHEDULE_LOCK:
@@ -313,24 +346,40 @@ def schedule_tick() -> None:
                     _ACTIVE["peak"] = max(_ACTIVE["peak"], _ACTIVE["count"])
                 pending.append(jid)
                 submitted.append(job)
+                prev_next[jid] = _job_next_run(job)
                 job["next_run"] = _next_run_for(job, now)
                 job["last_run"] = now
-            if submitted and not _m().store_save("schedules", jobs):
-                _m().log.warning("定时任务调度字段回写失败：数据目录不可写")
+            if submitted:
+                # 先持久化领取再执行：落盘失败时磁盘仍是旧的到期时间，若照常执行，
+                # 下一轮 tick 会把同一任务再次领出来（重复触发），所以失败即回滚不执行。
+                try:
+                    # store_save 契约：成功 True / 失败 False；只把显式 False 当失败，
+                    # 兼容返回 None 的既有桩实现。
+                    saved = _m().store_save("schedules", jobs) is not False
+                except Exception as e:
+                    saved = False
+                    _m().log.warning("定时任务调度字段回写异常：%s", e)
+                if not saved:
+                    _m().log.warning("定时任务调度字段回写失败：数据目录不可写")
+                    rollback()
+                    return
         for job in submitted:
+            # 逐条启动：某一条启动失败不能拖垮本批其余任务。
             # 用 threading.Thread 保留测试 patch 后的同步执行语义。
             jid = job.get("id")
             try:
                 threading.Thread(target=_schedule_run_tracked, args=(job,),
                                  daemon=True, name=f"sched-job-{jid}").start()
-            except Exception:
+            except Exception as e:
+                _m().log.warning("定时任务 %s 启动执行线程失败: %s", jid, e)
                 with _running_lock:
                     if jid in _running_ids:
                         _running_ids.remove(jid)
-                        _ACTIVE["count"] -= 1
-                    if jid in pending:
-                        pending.remove(jid)
-                raise
+                        _ACTIVE["count"] = max(0, _ACTIVE["count"] - 1)
+                if jid in pending:
+                    pending.remove(jid)
+                rearm(jid, prev_next.get(jid, 0.0))
+                continue
             if jid in pending:
                 pending.remove(jid)
     except Exception:

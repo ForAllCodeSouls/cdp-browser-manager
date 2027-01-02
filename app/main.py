@@ -3695,11 +3695,23 @@ def _record_cdp_call(sid: str, tid: str, method: str, ok: bool,
         pass
 
 
-def cdp_command(sid: str, target_id: str, method: str, params: dict) -> dict:
-    """通过 CDP WebSocket 向指定标签下发命令，等待对应 id 的响应。"""
+def cdp_command(sid: str, target_id: str, method: str, params: dict,
+                timeout: float = 0) -> dict:
+    """通过 CDP WebSocket 向指定标签下发命令，等待对应 id 的响应。
+
+    timeout>0 时把连接与等待的预算收紧到 min(6s, timeout)，供定时任务把
+    剩余总预算透传进来；默认 0 保持原有 6s 行为。
+    """
     import websocket
 
     started = time.time()
+    try:
+        budget = float(timeout or 0)
+    except (TypeError, ValueError):
+        budget = 0.0
+    if not (budget > 0):  # 含 NaN / 负数，按默认 6s
+        budget = 6.0
+    budget = max(0.2, min(6.0, budget))
     try:
         _resilience().touch_instance(sid)
     except Exception:
@@ -3718,12 +3730,12 @@ def cdp_command(sid: str, target_id: str, method: str, params: dict) -> dict:
     ws = None
     try:
         ws = websocket.create_connection(
-            url, timeout=6, suppress_origin=True
+            url, timeout=budget, suppress_origin=True
         )
         call_id = 1
         ws.send(json.dumps({"id": call_id, "method": method, "params": params or {}}))
-        deadline = time.time() + 6
-        while time.time() < deadline:
+        deadline = time.monotonic() + budget
+        while time.monotonic() < deadline:
             try:
                 msg = json.loads(ws.recv())
             except Exception:

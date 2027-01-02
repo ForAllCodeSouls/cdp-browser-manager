@@ -22,6 +22,7 @@ from pathlib import Path
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 if __package__:
     from .deps import get_deps, fallback_main
@@ -71,7 +72,7 @@ DEFAULTS = {
 }
 _ENABLED = not _env_bool("RESILIENCE_DISABLED", False)
 CONFIG_NAME = "resilience_config.json"
-_cfg_lock = threading.Lock()
+_cfg_lock = threading.RLock()  # 可重入：update_config 持锁期间 _normalize_value 会再次进入
 _cfg = dict(DEFAULTS)
 _last_check = 0.0
 _last_action = ""
@@ -81,6 +82,13 @@ _batch_cv = threading.Condition()
 _batch_active = 0
 _restart_stamps = collections.defaultdict(collections.deque)
 _restart_specs = {}
+# 替代实例 sid -> 原限频桶键：无名 ephemeral 实例每次重建都换 sid，若按新 sid 计数
+# 限频形同虚设（会无限拉起），所以整条重建链共用最初那个桶。
+_restart_keys = {}
+# 同一退出事件的重复上报去重：sid -> 最近一次处理时间。
+_restart_handled = {}
+_RESTART_DEDUPE_SEC = 30.0
+_RESTART_KEYS_MAX = 2000
 _restart_lock = threading.Lock()
 
 # 只允许清理 disposable 目录里的旧文件，绝不触碰配置、审计、用户目录。
@@ -142,24 +150,37 @@ def update_config(patch: dict) -> dict:
     global _cfg
     if not isinstance(patch, dict):
         raise HTTPException(status_code=400, detail="配置必须是 JSON 对象")
+    save_err = None
+    # 读-改-写全程持锁：两个并发更新不会各自拿到同一份旧快照后互相覆盖字段。
     with _cfg_lock:
         cur = dict(_cfg)
-    for k, v in patch.items():
-        if k in DEFAULTS:
-            cur[k] = _normalize_value(k, v)
-    # 顺序不变量统一收敛
-    cur["mem_drain_pct"] = max(cur["mem_warn_pct"], cur["mem_drain_pct"])
-    cur["mem_reject_pct"] = max(cur["mem_drain_pct"], cur["mem_reject_pct"])
-    with _cfg_lock:
+        for k, v in patch.items():
+            if k in DEFAULTS:
+                cur[k] = _normalize_value(k, v)
+        # 顺序不变量统一收敛
+        cur["mem_drain_pct"] = max(cur["mem_warn_pct"], cur["mem_drain_pct"])
+        cur["mem_reject_pct"] = max(cur["mem_drain_pct"], cur["mem_reject_pct"])
         _cfg = cur
-    try:
-        p = _config_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, p)
-    except Exception as e:
-        _m().log.warning("保存资源治理配置失败: %s", e)
+        try:
+            p = _config_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            # 独立临时文件：并发/上次异常遗留的 .tmp 不会互相截断
+            tmp = p.with_name(p.name + ".%d.%s.tmp" % (os.getpid(), uuid.uuid4().hex[:8]))
+            try:
+                tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, p)
+            finally:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except Exception:
+                    pass
+        except Exception as e:
+            save_err = e
+            _m().log.warning("保存资源治理配置失败: %s", e)
+    if save_err is not None:
+        # 落盘失败要显式告知调用方（路由返回 500），不能让前端显示「已保存」而重启后丢失。
+        raise HTTPException(status_code=500, detail="保存资源治理配置失败: %s" % save_err)
     _m().audit("resilience.config", detail=",".join(f"{k}={cur[k]}" for k in sorted(patch) if k in DEFAULTS))
     return dict(cur)
 
@@ -442,8 +463,9 @@ def graceful_shutdown() -> None:
     except Exception:
         pass
     try:
-        with _cfg_lock:
-            ttl = _cfg["idle_ttl_sec"]
+        # 这里可能运行在信号处理上下文里：不能取锁（主线程被信号打断时若正持锁，
+        # 非重入锁会自锁）。单个配置项读取本身是原子的，直接读。
+        ttl = _cfg.get("idle_ttl_sec", 0)
         if ttl > 0:
             drain_idle(force=False, limit=3)
     except Exception:
@@ -514,9 +536,19 @@ def note_unexpected_exit(sid: str, item: dict) -> bool:
     if not c["auto_restart"] or _m()._lr().is_local():
         return False
     _remember_spec(sid, item)
-    key = str(item.get("profile_name") or sid)
     now = time.time()
     with _restart_lock:
+        # 同一退出事件可能被并发巡检重复上报：短窗口内只处理一次，
+        # 否则一次退出会多拉起实例并多扣限频额度。
+        last = _restart_handled.get(sid)
+        if last is not None and now - last < _RESTART_DEDUPE_SEC:
+            return False
+        _restart_handled[sid] = now
+        if len(_restart_handled) > 4000:
+            for k in [k for k, ts in _restart_handled.items() if now - ts >= _RESTART_DEDUPE_SEC]:
+                _restart_handled.pop(k, None)
+        # 上一轮重建出来的替代实例：沿用原桶键，整条重建链共用同一限频额度。
+        key = _restart_keys.pop(sid, None) or str(item.get("profile_name") or sid)
         q = _restart_stamps[key]
         while q and now - q[0] > c["auto_restart_window_sec"]:
             q.popleft()
@@ -540,13 +572,23 @@ def _do_restart(key: str, old_sid: str, spec: dict) -> None:
         name = str(spec.get("profile_name") or "")
         if mode == "persistent" and not name:
             return
+        with _restart_lock:
+            # 替代实例再意外退出时仍计入原限频桶；成功拉起前先登记，失败则撤回。
+            _restart_keys[new_sid] = key
+            if len(_restart_keys) > _RESTART_KEYS_MAX:
+                _restart_keys.pop(next(iter(_restart_keys)), None)
         browser_mode = spec.get("browser_mode") or "full"
-        _m().start_browser_instance(
-            new_sid, mode, name, browser_mode, spec.get("vnc_refresh"),
-            spec.get("proxy") or "", spec.get("browser_launcher") or "chrome",
-            browser_stealth=bool(spec.get("browser_stealth")),
-            timezone=spec.get("timezone") or "",
-        )
+        try:
+            _m().start_browser_instance(
+                new_sid, mode, name, browser_mode, spec.get("vnc_refresh"),
+                spec.get("proxy") or "", spec.get("browser_launcher") or "chrome",
+                browser_stealth=bool(spec.get("browser_stealth")),
+                timezone=spec.get("timezone") or "",
+            )
+        except Exception:
+            with _restart_lock:
+                _restart_keys.pop(new_sid, None)
+            raise
         _m().audit("resilience.auto_restart", sid=new_sid,
                    detail=f"自动拉起替代 {old_sid[:8]}（{key[:40]}）")
     except Exception as e:
@@ -561,7 +603,9 @@ def check_once() -> dict:
     d = disk_state()
     actions = []
     if m["level"] in ("drain", "reject"):
-        r = drain_idle(force=(m["level"] == "reject" and _cfg["idle_ttl_sec"] > 0))
+        # 水位自动排空同样只回收「确实空闲超过 TTL」的实例：旧实现在 reject 时传
+        # force=True 会跳过空闲判断，把仍在活跃使用的实例也停掉。
+        r = drain_idle(force=False)
         if r.get("stopped"):
             actions.append(f"排空 {len(r['stopped'])} 个空闲实例")
             _m().audit("resilience.watermark", detail=f"内存 {m['pct']}% → " + actions[-1])
@@ -614,7 +658,9 @@ def register(app):
     @app.middleware("http")
     async def _batch_gate(request, call_next):
         if request.method == "POST" and request.url.path == "/api/batch/exec":
-            if not acquire_batch_slot():
+            # 满槽时 acquire_batch_slot 会同步等待最多 30s：直接写在 async 中间件里
+            # 会卡住整个事件循环（已占槽的请求也没法跑完释放）。放到工作线程等待。
+            if not await run_in_threadpool(acquire_batch_slot):
                 return JSONResponse({"detail": "批量任务繁忙，请稍后重试"}, status_code=429)
             try:
                 return await call_next(request)
